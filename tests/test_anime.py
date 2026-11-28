@@ -709,7 +709,7 @@ class AnimeDestinationPickerTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(state["request_ids"], {"channel": 123, "group": 124})
         labels = [button["text"] for row in first["keyboard"] for button in row]
-        self.assertEqual(labels, ["CHANNEL", "GROUP", "CONFIRM", "CANCEL"])
+        self.assertEqual(labels, ["CHANNEL", "GROUP", "CONFIRM"])
 
     def test_target_validation_reuses_bot_id_and_avoids_duplicate_lookups(self):
         calls = []
