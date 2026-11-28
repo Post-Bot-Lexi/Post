@@ -255,7 +255,7 @@ class ChangeQualityProgressTests(unittest.TestCase):
         change._destination_prompt(fake_tg, 12345, state, "Choose a destination.")
         self.assertEqual([method for method, _ in calls], ["sendMessage"])
         self.assertEqual(state["destination_prompt_message_id"], 777)
-        self.assertEqual([[button["text"] for button in row] for row in calls[0][1]["reply_markup"]["keyboard"]], [["CHANNEL", "GROUP"], ["CONFIRM", "CANCEL"]])
+        self.assertEqual([[button["text"] for button in row] for row in calls[0][1]["reply_markup"]["keyboard"]], [["CHANNEL", "GROUP"], ["CONFIRM"]])
 
     def test_multiple_quality_mode_is_offered_and_selected_explicitly(self):
         uid = 12345
