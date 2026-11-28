@@ -207,10 +207,8 @@ def _prompt(tg, uid, state, text, reply_markup=None):
                 _dismiss_reply_keyboard(tg, uid)
             return result if result.get("ok") else {"ok": True, "result": {"message_id": progress_mid}}
         print(f"FORWARD PANEL EDIT FAILED uid={uid} message_id={progress_mid}: {result}", flush=True)
-        # Do not leave the failed old panel visible beside the replacement.
-        _delete(tg, uid, progress_mid)
-        state["progress_message_id"] = 0
-        state["bot_messages"] = [int(mid) for mid in state.get("bot_messages") or [] if int(mid or 0) != progress_mid]
+        # Keep the failed panel ID; avoid stacking a replacement message.
+        return result
     if reply_markup is None:
         payload["reply_markup"] = {"remove_keyboard": True}
     elif reply_markup == {"remove_keyboard": True}:
