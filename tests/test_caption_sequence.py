@@ -19,7 +19,9 @@ class CaptionSequenceRegression(unittest.TestCase):
         loop_source = ast.get_source_segment(source, loop)
         self.assertIn("if index == 2:", loop_source)
         self.assertIn("Episode: {0count}", loop_source)
-        self.assertLess(loop_source.index("if index == 2:"), loop_source.index("return True"))
+        episode_block = loop_source.index("if index == 2:")
+        episode_send = loop_source.index("Episode: {0count}")
+        self.assertLess(episode_block, episode_send)
 
 if __name__ == "__main__":
     unittest.main()
