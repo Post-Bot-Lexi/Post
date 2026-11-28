@@ -1,0 +1,300 @@
+"""Owner-only helper for promoting a bounded list of users in one selected chat.
+
+Telegram's Bot API cannot reliably resolve arbitrary personal @usernames to user IDs.
+Numeric IDs are accepted directly; unresolved usernames can be completed with Telegram's
+native user picker before the chat picker is shown.
+"""
+import re
+import threading
+
+_LOCK = threading.RLock()
+_STATES = {}
+_USERS_REQUEST_ID = 93103
+_BOTS_REQUEST_ID = 93104
+_CHANNEL_REQUEST_ID = 93101
+_GROUP_REQUEST_ID = 93102
+
+
+def _normalize_action_text(value):
+    # Reply-keyboard labels may be rendered in Unicode small-caps by the
+    # project's text styling. Telegram sends those exact glyphs back as text,
+    # so normalize them before matching confirmation/cancel actions.
+    small_caps = str.maketrans({
+        "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e", "ғ": "f", "ɢ": "g",
+        "ʜ": "h", "ɪ": "i", "ᴊ": "j", "ᴋ": "k", "ʟ": "l",
+        "ᴍ": "m", "ɴ": "n", "ᴏ": "o", "ᴘ": "p", "ʀ": "r",
+        "ꜱ": "s", "ᴛ": "t", "ᴜ": "u", "ᴠ": "v", "ᴡ": "w",
+        "x": "x", "ʏ": "y", "ᴢ": "z",
+    })
+    normalized = str(value or "").translate(small_caps).casefold()
+    return "".join(character for character in normalized if character.isalnum())
+
+
+def _send(tg, uid, text, markup=None):
+    payload = {"chat_id": int(uid), "text": str(text)}
+    # Keep addadmin prompts/reports as their own messages. In panel mode this
+    # prevents sendMessage from being rewritten into editMessageText.
+    payload["reply_markup"] = markup if markup is not None else {"remove_keyboard": True}
+    response = tg("sendMessage", payload)
+    description = str((response or {}).get("description") or "")
+    has_chat_picker = isinstance(markup, dict) and isinstance(markup.get("keyboard"), list) and any(
+        isinstance(button, dict) and isinstance(button.get("request_chat"), dict)
+        for row in markup.get("keyboard") or [] for button in row or []
+    )
+    if not (response or {}).get("ok") and "USER_RIGHTS_MISSING" in description and has_chat_picker:
+        fallback = {
+            "chat_id": int(uid),
+            "text": (
+                "Telegram could not show the chat picker. Please retry /addadmin or "
+                "select the target chat again from Telegram's chat picker."
+            ),
+            "reply_markup": {"remove_keyboard": True},
+        }
+        return tg("sendMessage", fallback)
+    return response
+
+
+def _remove(tg, uid, mid):
+    if mid:
+        try:
+            tg("deleteMessage", {"chat_id": int(uid), "message_id": int(mid)})
+        except Exception:
+            pass
+
+
+def _parse_recipients(raw, tg=None):
+    entries = [part.strip() for part in re.split(r"[\n,;]+", str(raw or "")) if part.strip()]
+    if len(entries) > 25:
+        raise ValueError("Maximum 25 usernames can be added at once.")
+    names, invalid, seen = [], [], set()
+    for entry in entries:
+        name = entry.strip().lstrip("@")
+        if not re.fullmatch(r"[A-Za-z0-9_]{5,32}", name) or re.fullmatch(r"\d+", name):
+            invalid.append(entry)
+            continue
+        if name.casefold() not in seen:
+            seen.add(name.casefold())
+            names.append(name)
+    if invalid:
+        raise ValueError("Send usernames only (example: @username). Invalid: " + ", ".join(invalid[:8]))
+    return names, []
+
+
+def _username_refs(raw, tg=None):
+    return {}
+
+
+def _users_picker(max_quantity=10):
+    quantity = max(1, min(10, int(max_quantity)))
+    return {
+        "keyboard": [[{
+            "text": "Select Users",
+            "request_users": {
+                "request_id": _USERS_REQUEST_ID,
+                "user_is_bot": False,
+                "max_quantity": quantity,
+                "request_name": True,
+                "request_username": True,
+            },
+        }, {
+            "text": "Select Bots",
+            "request_users": {
+                "request_id": _BOTS_REQUEST_ID,
+                "user_is_bot": True,
+                "max_quantity": quantity,
+                "request_name": True,
+                "request_username": True,
+            },
+        }]],
+        "resize_keyboard": True,
+        "one_time_keyboard": True,
+    }
+
+
+def _chat_picker():
+    # Chat selection is only a locator. Actual promotion and rights validation
+    # are performed by the configured MTProto user account.
+    return {
+        "keyboard": [[{
+            "text": "channel",
+            "request_chat": {
+                "request_id": _CHANNEL_REQUEST_ID,
+                "chat_is_channel": True,
+            },
+        }, {
+            "text": "group",
+            "request_chat": {
+                "request_id": _GROUP_REQUEST_ID,
+                "chat_is_channel": False,
+            },
+        }]],
+        "resize_keyboard": True,
+        "one_time_keyboard": True,
+    }
+
+def _promote_all(uid, tg, state):
+    # Promotion is exclusively performed through the logged-in MTProto account.
+    # No Bot API promotion fallback is attempted.
+    try:
+        from mtproto_admin import promote_accounts
+    except Exception as exc:
+        return ["MTProto promotion module is unavailable: {}".format(str(exc)[:180])]
+    targets = list(dict.fromkeys((state.get("user_ids") or []) + (state.get("bot_ids") or [])))
+    bot_ids = set(state.get("bot_ids") or [])
+    try:
+        report = promote_accounts(
+            chat_id=int(state["chat_id"]),
+            target_names=targets,
+            bot_names=bot_ids,
+            user_refs=state.get("user_refs") or {},
+        )
+    except Exception as exc:
+        return ["MTProto promotion process stopped: {}".format(str(exc)[:220])]
+    return list(report or ["No promotion results returned."])
+
+def handle_message(msg, tg, is_admin, admin_ids):
+    chat = msg.get("chat") or {}
+    uid = int((msg.get("from") or {}).get("id") or 0)
+    cid = int(chat.get("id") or 0)
+    mid = int(msg.get("message_id") or 0)
+    text = str(msg.get("text") or "").strip()
+    command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text.startswith("/") else ""
+    if command == "/addadmin":
+        if chat.get("type") != "private" or uid not in admin_ids or not is_admin(uid):
+            if cid:
+                _send(tg, cid, "Only configured admins can use /addadmin in the bot's private chat.")
+            return True
+        with _LOCK:
+            _STATES[uid] = {"step": "recipients"}
+        _send(
+            tg, uid,
+            "Send up to 25 Telegram usernames (@username), one per line or separated by commas. "
+            "Numeric IDs are not accepted; use public usernames only.",
+            {"remove_keyboard": True},
+        )
+        _remove(tg, cid, mid)
+        return True
+
+    if chat.get("type") != "private" or uid not in admin_ids or not is_admin(uid):
+        return False
+    with _LOCK:
+        state = _STATES.get(uid)
+        if not state:
+            return False
+        if command in {"/cancel", "/stop"} or text.lower() == "cancel":
+            _STATES.pop(uid, None)
+            _send(tg, uid, "Admin promotion cancelled.", {"remove_keyboard": True})
+            _remove(tg, cid, mid)
+            return True
+
+        shared_users = msg.get("users_shared") or {}
+        if state.get("step") == "users_picker" and shared_users.get("request_id") in {_USERS_REQUEST_ID, _BOTS_REQUEST_ID}:
+            request_id = shared_users.get("request_id")
+            shared = shared_users.get("users") or [
+                {"user_id": value} for value in (shared_users.get("user_ids") or [])
+            ]
+            seen = set(state.get("user_ids") or []) | set(state.get("bot_ids") or [])
+            destination = "bot_ids" if request_id == _BOTS_REQUEST_ID else "user_ids"
+            for item in shared:
+                if isinstance(item, dict):
+                    try:
+                        value = int(item.get("user_id") or item.get("id") or 0)
+                    except (TypeError, ValueError):
+                        value = 0
+                    if value and value > 0 and value not in seen and len(seen) < 25:
+                        state.setdefault(destination, []).append(value)
+                        username = str(item.get("username") or "").strip().lstrip("@")
+                        if username and re.fullmatch(r"[A-Za-z0-9_]{5,32}", username):
+                            state.setdefault("user_refs", {})[str(value)] = username
+                        seen.add(value)
+            if not (state.get("user_ids") or state.get("bot_ids")):
+                _send(tg, uid, "No accounts were selected. Choose Select Users or Select Bots, or send numeric IDs.", _users_picker())
+                return True
+            state["step"] = "chat_picker"
+            selected_count = len(state.get("user_ids") or []) + len(state.get("bot_ids") or [])
+            _send(
+                tg, uid,
+                "{} account(s) selected. Select the channel or group where they should become administrators.".format(selected_count),
+                _chat_picker(),
+            )
+            _remove(tg, cid, mid)
+            return True
+
+        if state.get("step") == "recipients":
+            try:
+                names, unresolved = _parse_recipients(text, tg)
+            except ValueError as exc:
+                _send(tg, uid, str(exc))
+                _remove(tg, cid, mid)
+                return True
+            if not names:
+                _send(tg, uid, "No valid usernames found. Try again.")
+                _remove(tg, cid, mid)
+                return True
+            state["user_ids"] = names
+            state["bot_ids"] = []
+            state["user_refs"] = {}
+            state["unresolved"] = []
+            state["step"] = "chat_picker"
+            _send(tg, uid, "Select the channel or group where these usernames should become administrators. The MTProto account will perform the promotion.", _chat_picker())
+            _remove(tg, cid, mid)
+            return True
+
+        shared_chat = msg.get("chat_shared") or {}
+        request_id = shared_chat.get("request_id")
+        if state.get("step") == "chat_picker" and request_id in {_CHANNEL_REQUEST_ID, _GROUP_REQUEST_ID} and shared_chat.get("chat_id"):
+            selected_id = int(shared_chat["chat_id"])
+            info = tg("getChat", {"chat_id": selected_id})
+            target = (info.get("result") or {}) if info.get("ok") else {}
+            expected = "channel" if request_id == _CHANNEL_REQUEST_ID else "group"
+            actual = str(target.get("type") or "")
+            if info.get("ok") and ((expected == "channel" and actual != "channel") or (
+                expected == "group" and actual not in {"group", "supergroup"}
+            )):
+                _send(tg, uid, "Telegram did not return a valid {}. Please select again.".format(expected), _chat_picker())
+                return True
+            if info.get("ok") and actual == "group":
+                _send(tg, uid, "This is a basic group. Convert it to a supergroup first, then select it again.", _chat_picker())
+                return True
+            # Bot API getChat may fail when the main bot is not a member. The
+            # selected chat is still valid as a locator; MTProto verifies access
+            # and administrator rights at execution time.
+            selected_type = actual if info.get("ok") else ("channel" if expected == "channel" else "supergroup")
+            state.update({
+                "step": "confirm",
+                "chat_id": selected_id,
+                "chat_type": selected_type,
+                "chat_title": str(target.get("title") or target.get("username") or "Selected chat ({})".format(selected_id)),
+            })
+            all_ids = (state.get("user_ids") or []) + (state.get("bot_ids") or [])
+            names = ", ".join("@" + str(value).lstrip("@") for value in all_ids)
+            _send(
+                tg, uid,
+                "Review before promoting:\nChat: {}\nUsernames: {}\n\nMTProto will grant the permissions your logged-in account is authorized to delegate. "
+                "Tap Confirm to continue or Cancel to stop.".format(state["chat_title"], names),
+                {"keyboard": [["Confirm", "Cancel"]], "resize_keyboard": True, "one_time_keyboard": True},
+            )
+            _remove(tg, cid, mid)
+            return True
+
+        if state.get("step") == "confirm":
+            action = _normalize_action_text(text)
+            if action in {"cancel", "stop"}:
+                _STATES.pop(uid, None)
+                _send(tg, uid, "Admin promotion cancelled.", {"remove_keyboard": True})
+                _remove(tg, cid, mid)
+                return True
+            if action != "confirm":
+                _send(tg, uid, "Tap Confirm or Cancel.")
+                _remove(tg, cid, mid)
+                return True
+            _send(tg, uid, "Processing administrator promotions...")
+            try:
+                results = _promote_all(uid, tg, state)
+            except Exception as exc:
+                results = ["Promotion process stopped: {}".format(str(exc)[:220])]
+            _STATES.pop(uid, None)
+            _send(tg, uid, "ADMIN PROMOTION REPORT\n" + "\n".join(results), {"remove_keyboard": True})
+            _remove(tg, cid, mid)
+            return True
+    return False

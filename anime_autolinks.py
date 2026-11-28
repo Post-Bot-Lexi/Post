@@ -1,0 +1,306 @@
+"""MTProto automation for collecting links from the five community file bots."""
+import asyncio
+import logging
+import os
+import random
+import re
+import time
+
+from telethon import TelegramClient
+from telethon.sessions import StringSession
+
+log = logging.getLogger("anime_autolinks")
+
+HELPER_BOTS = (
+    "LexiAnimeBot",
+    "LuffyFile_Robot",
+    "Titania_RoBot",
+    "IzumiFileRobot",
+    "LexiAnimeFileBot",
+)
+DEFAULT_LINKS_CHANNEL = -1005822555597
+PROMPT_TIMEOUT = 10
+COUNT_TIMEOUT = 30
+MAX_COUNT_RETRIES = 2
+
+
+def _read_settings():
+    api_id = int(os.environ.get("API_ID", "").strip())
+    api_hash = os.environ.get("API_HASH", "").strip()
+    session = os.environ.get("MT_SESSION", "").strip()
+    if not api_hash or not session:
+        raise RuntimeError("Set API_ID, API_HASH, and MT_SESSION in Render environment.")
+    # Fixed dedicated output channel requested for AnimeT link generation.
+    channel = DEFAULT_LINKS_CHANNEL
+    return api_id, api_hash, session, channel
+
+
+def _message_text(message):
+    return str(getattr(message, "message", None) or getattr(message, "text", None) or "")
+
+
+def _is_service_or_empty(message):
+    if getattr(message, "action", None):
+        return True
+    return not (_message_text(message).strip() or getattr(message, "media", None))
+
+
+def _link_messages(messages, bot_username):
+    username = re.escape(bot_username.lstrip("@").lower())
+    pattern = re.compile(r"https?://t\.me/" + username + r"\?start=[^\s<>]+", re.I)
+    return [m for m in messages if pattern.search(_message_text(m))]
+
+
+async def _find_prompt(client, bot, sent_at):
+    deadline = time.monotonic() + PROMPT_TIMEOUT
+    while time.monotonic() < deadline:
+        history = await client.get_messages(bot, limit=12)
+        for message in history:
+            if message.date and message.date.timestamp() < sent_at - 1:
+                continue
+            text = _message_text(message).lower()
+            if "send me the anime episode" in text or "send me the anime" in text:
+                return message
+        await asyncio.sleep(0.5)
+    return None
+
+
+async def _find_count_panel(client, bot, sent_at, expected):
+    deadline = time.monotonic() + COUNT_TIMEOUT
+    latest = None
+    while time.monotonic() < deadline:
+        history = await client.get_messages(bot, limit=20)
+        for message in history:
+            if message.date and message.date.timestamp() < sent_at - 1:
+                continue
+            text = _message_text(message)
+            match = re.search(r"Files added\s*:\s*(\d+)", text, re.I)
+            if match:
+                latest = message
+                if int(match.group(1)) == expected:
+                    return message, int(match.group(1))
+        await asyncio.sleep(0.75)
+    if latest:
+        match = re.search(r"Files added\s*:\s*(\d+)", _message_text(latest), re.I)
+        return latest, int(match.group(1)) if match else None
+    return None, None
+
+
+async def _start_collecting(client, bot):
+    sent_at = time.time()
+    await client.send_message(bot, "/anime")
+    prompt = await _find_prompt(client, bot, sent_at)
+    return sent_at, prompt
+
+
+async def _collect_for_bot(client, bot, assigned, status_callback):
+    expected = len(assigned)
+    if not expected:
+        return []
+    last_error = None
+    for attempt in range(MAX_COUNT_RETRIES + 1):
+        try:
+            sent_at, prompt = await _start_collecting(client, bot)
+            if prompt is None:
+                raise RuntimeError(f"{bot}: no /anime prompt within {PROMPT_TIMEOUT}s")
+            for source_message in assigned:
+                await client.forward_messages(bot, source_message)
+                await asyncio.sleep(0.12)
+            panel, actual = await _find_count_panel(client, bot, sent_at, expected)
+            if panel is None or actual != expected:
+                last_error = RuntimeError(
+                    f"{bot}: expected {expected} collected messages, panel reported {actual!r}"
+                )
+                log.warning("%s count mismatch on attempt %s: expected %s, got %s",
+                            bot, attempt + 1, expected, actual)
+                continue
+            button = None
+            for row in (getattr(panel, "buttons", None) or []):
+                for candidate in row:
+                    if "generate links" in str(candidate.text or "").lower():
+                        button = candidate
+                        break
+                if button:
+                    break
+            if button is None:
+                raise RuntimeError(f"{bot}: count panel has no Generate Links button")
+            await button.click()
+            status_callback(f"{bot}: generation started ({expected} items).")
+            return [bot, expected, panel.id, sent_at]
+        except Exception as exc:
+            last_error = exc
+            log.exception("Collection attempt %s failed for %s", attempt + 1, bot)
+    raise RuntimeError(str(last_error or f"{bot}: collection failed"))
+
+
+async def _wait_generation(client, bot, expected, started_at, links_channel):
+    deadline = time.monotonic() + max(180, expected * 30)
+    while time.monotonic() < deadline:
+        history = await client.get_messages(bot, limit=12)
+        complete = False
+        for message in history:
+            if message.date and message.date.timestamp() < started_at - 1:
+                continue
+            text = _message_text(message)
+            match = re.search(r"Anime links completed\s*:\s*(\d+)\s*/\s*(\d+)", text, re.I)
+            if match and int(match.group(1)) == expected and int(match.group(2)) == expected:
+                complete = True
+                break
+        if complete:
+            latest = await client.get_messages(links_channel, limit=1)
+            return int(latest[0].id) if latest else 0
+        await asyncio.sleep(2)
+    raise TimeoutError(f"{bot}: generation did not report {expected}/{expected} completion")
+
+
+async def _run(client, source_chat, first_id, last_id, links_channel, status_callback):
+    if first_id <= 0 or last_id < first_id:
+        raise ValueError("The source message range is invalid.")
+    if last_id - first_id + 1 > 10000:
+        raise ValueError("Maximum source range is 10,000 message IDs.")
+
+    source = await client.get_entity(source_chat)
+    messages = []
+    async for message in client.iter_messages(
+        source, min_id=first_id - 1, max_id=last_id + 1, reverse=True
+    ):
+        if first_id <= int(message.id) <= last_id and not _is_service_or_empty(message):
+            messages.append(message)
+    if not messages:
+        raise RuntimeError("No usable messages were found in the selected source range.")
+
+    # Snapshot the dedicated output channel before any bot can generate links.
+    before = await client.get_messages(links_channel, limit=1)
+    before_id = int(before[0].id) if before else 0
+
+    # Shuffle once, then balance the random order across responding bots.
+    random.shuffle(messages)
+    sent_at_by_bot = {}
+    responders = []
+    # Start all five /anime sessions together so the ten-second timeout is
+    # shared, not multiplied by five sequential waits.
+    prompt_results = await asyncio.gather(
+        *(_start_collecting(client, bot) for bot in HELPER_BOTS),
+        return_exceptions=True,
+    )
+    for bot, result in zip(HELPER_BOTS, prompt_results):
+        if isinstance(result, Exception):
+            log.warning("%s prompt request failed: %s", bot, result)
+            status_callback(f"{bot}: prompt request failed; skipped.")
+            continue
+        sent_at, prompt = result
+        if prompt is not None:
+            responders.append(bot)
+            sent_at_by_bot[bot] = sent_at
+            status_callback(f"{bot}: ready.")
+        else:
+            status_callback(f"{bot}: prompt timed out; skipped.")
+
+    if not responders:
+        raise RuntimeError("None of the five helper bots responded within 10 seconds.")
+
+    allocation = {bot: [] for bot in responders}
+    for message in messages:
+        minimum = min(len(allocation[bot]) for bot in responders)
+        choices = [bot for bot in responders if len(allocation[bot]) == minimum]
+        allocation[random.choice(choices)].append(message)
+    for bot in responders:
+        if not allocation[bot]:
+            await client.send_message(bot, "/cancel")
+
+    # Each responding bot is already in its /anime collection session.
+    # Collection and count validation are retried before generation is clicked.
+    ready = []
+    for bot in responders:
+        assigned = allocation[bot]
+        if not assigned:
+            continue
+        expected = len(assigned)
+        last_error = None
+        for attempt in range(MAX_COUNT_RETRIES + 1):
+            if attempt:
+                sent_at, prompt = await _start_collecting(client, bot)
+                if prompt is None:
+                    last_error = RuntimeError(f"{bot}: retry prompt timeout")
+                    continue
+            else:
+                sent_at = sent_at_by_bot[bot]
+            try:
+                for source_message in assigned:
+                    await client.forward_messages(bot, source_message)
+                    await asyncio.sleep(0.12)
+                panel, actual = await _find_count_panel(client, bot, sent_at, expected)
+                if panel is None or actual != expected:
+                    last_error = RuntimeError(f"{bot}: expected {expected}, panel count was {actual!r}")
+                    status_callback(f"{bot}: count mismatch ({actual}/{expected}); retry {attempt + 1}.")
+                    continue
+                button = None
+                for row in (getattr(panel, "buttons", None) or []):
+                    for candidate in row:
+                        if "generate links" in str(candidate.text or "").lower():
+                            button = candidate
+                            break
+                    if button:
+                        break
+                if not button:
+                    last_error = RuntimeError(f"{bot}: Generate Links button missing")
+                    continue
+                await button.click()
+                ready.append((bot, expected, sent_at))
+                status_callback(f"{bot}: confirmed {expected}/{expected}; generation started.")
+                break
+            except Exception as exc:
+                last_error = exc
+                log.exception("Helper bot %s retry %s failed", bot, attempt + 1)
+        else:
+            raise RuntimeError(f"Failed to collect exact count from {bot}: {last_error}")
+
+    expected_total = sum(count for _, count, _ in ready)
+    status_callback(f"All helper bots accepted {expected_total} messages; waiting for generation.")
+
+    for bot, expected, started_at in ready:
+        await _wait_generation(client, bot, expected, started_at, links_channel)
+
+    latest = await client.get_messages(links_channel, limit=1)
+    last_id = int(latest[0].id) if latest else 0
+    new_messages = []
+    if last_id > before_id:
+        async for message in client.iter_messages(
+            links_channel, min_id=before_id, max_id=last_id + 1, reverse=True
+        ):
+            new_messages.append(message)
+    generated = []
+    for bot, expected, _started in ready:
+        matches = _link_messages(new_messages, bot)
+        if len(matches) < expected:
+            raise RuntimeError(f"{bot}: completion confirmed, but only {len(matches)}/{expected} link posts were found.")
+        generated.extend(matches[:expected])
+    generated_ids = sorted({int(message.id) for message in generated})
+    if len(generated_ids) != expected_total:
+        raise RuntimeError(f"Expected {expected_total} generated link posts, collected {len(generated_ids)}.")
+    generated_payloads = []
+    # Preserve each bot's input order so the channel link can be paired with
+    # its original episode/quality metadata even when the bot's link caption
+    # contains only the anime title.
+    for bot, expected, _started in ready:
+        assigned = allocation[bot]
+        matches = _link_messages(new_messages, bot)[:expected]
+        for link_message, source_message in zip(matches, assigned):
+            generated_payloads.append({
+                "message_id": int(link_message.id),
+                "text": _message_text(link_message) + "\\n" + _message_text(source_message),
+            })
+    status_callback(f"Generated and verified {len(generated_ids)}/{expected_total} links; captured channel messages directly.")
+    return links_channel, generated_ids[0], generated_ids[-1], links_channel, generated_ids, generated_payloads
+
+
+async def run_range(source_chat, first_id, last_id, status_callback):
+    api_id, api_hash, session, links_channel = _read_settings()
+    client = TelegramClient(StringSession(session), api_id, api_hash)
+    await client.connect()
+    try:
+        if not await client.is_user_authorized():
+            raise RuntimeError("MT_SESSION is not authorized. Regenerate it locally; do not paste it into chat.")
+        return await _run(client, source_chat, int(first_id), int(last_id), links_channel, status_callback)
+    finally:
+        await client.disconnect()

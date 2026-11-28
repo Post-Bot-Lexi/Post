@@ -1,0 +1,156 @@
+"""MTProto-backed administrator promotion for /addadmin.
+
+Configuration (Render environment):
+    API_ID, API_HASH, MT_SESSION
+
+The StringSession is a sensitive account credential and is never logged.
+"""
+import asyncio
+import os
+import threading
+
+_LOOP = None
+_LOOP_THREAD = None
+_CLIENT = None
+_INIT_LOCK = threading.Lock()
+
+# Telegram MTProto ChatAdminRights fields. We only grant rights the logged-in
+# account is itself allowed to delegate; creator accounts can delegate all
+# supported fields. Basic groups are rejected because admin promotion there is
+# not supported by this flow.
+_CHANNEL_RIGHTS = (
+    "change_info", "post_messages", "edit_messages", "delete_messages",
+    "ban_users", "invite_users", "add_admins", "anonymous", "manage_call",
+    "other", "post_stories", "edit_stories", "delete_stories",
+    "manage_direct_messages", "manage_welcome_messages", "manage_ranks",
+)
+_GROUP_RIGHTS = (
+    "change_info", "delete_messages", "ban_users", "invite_users",
+    "pin_messages", "add_admins", "anonymous", "manage_call", "other",
+    "manage_topics", "manage_welcome_messages", "manage_ranks",
+)
+
+
+def _ensure_loop():
+    global _LOOP, _LOOP_THREAD
+    with _INIT_LOCK:
+        if _LOOP is not None and _LOOP.is_running():
+            return _LOOP
+        loop = asyncio.new_event_loop()
+
+        def runner():
+            asyncio.set_event_loop(loop)
+            loop.run_forever()
+
+        thread = threading.Thread(target=runner, name="mtproto-admin-loop", daemon=True)
+        thread.start()
+        _LOOP, _LOOP_THREAD = loop, thread
+        return loop
+
+
+async def _get_client():
+    global _CLIENT
+    if _CLIENT is not None and _CLIENT.is_connected():
+        return _CLIENT
+    api_id = os.environ.get("API_ID", "").strip()
+    api_hash = os.environ.get("API_HASH", "").strip()
+    session = os.environ.get("MT_SESSION", "").strip()
+    if not api_id or not api_hash or not session:
+        raise RuntimeError("MTProto is not configured. Set API_ID, API_HASH, and MT_SESSION in deployment environment.")
+    try:
+        api_id = int(api_id)
+    except ValueError:
+        raise RuntimeError("API_ID must be numeric.")
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    client = TelegramClient(StringSession(session), api_id, api_hash)
+    await client.connect()
+    if not await client.is_user_authorized():
+        await client.disconnect()
+        raise RuntimeError("MTProto session is not authorized. Recreate the session locally and update MT_SESSION.")
+    _CLIENT = client
+    return client
+
+
+async def _promote(chat_id, target_names, bot_names, user_refs):
+    from telethon import functions, types
+    from telethon.errors import UserNotParticipantError
+
+    client = await _get_client()
+    chat = await client.get_entity(int(chat_id))
+    if not isinstance(chat, types.Channel) or not (getattr(chat, "megagroup", False) or getattr(chat, "broadcast", False)):
+        return ["Unsupported target: select a supergroup or channel (basic groups are not supported)."]
+
+    me = await client.get_me()
+    try:
+        actor_result = await client(functions.channels.GetParticipantRequest(channel=chat, participant=me))
+        actor = actor_result.participant
+    except Exception as exc:
+        return ["MTProto account could not be verified as an administrator: {}".format(str(exc)[:180])]
+    actor_is_creator = isinstance(actor, types.ChannelParticipantCreator)
+    actor_rights = getattr(actor, "admin_rights", None)
+    if not actor_is_creator and not (actor_rights and getattr(actor_rights, "add_admins", False)):
+        return ["MTProto account must be the owner or an administrator with Add Administrators / Promote Members permission."]
+
+    allowed = _CHANNEL_RIGHTS if getattr(chat, "broadcast", False) else _GROUP_RIGHTS
+    if actor_is_creator:
+        granted = {name: (name != "anonymous") for name in allowed}
+    else:
+        granted = {name: bool(getattr(actor_rights, name, False)) for name in allowed}
+    granted = {name: value for name, value in granted.items() if value}
+    if not granted.get("add_admins"):
+        return ["MTProto account does not have the permission to delegate Promote Members."]
+
+    results = []
+    for target_name in target_names:
+        target_name = str(target_name).strip().lstrip("@")
+        target_label = "@" + target_name
+        try:
+            if not __import__("re").fullmatch(r"[A-Za-z0-9_]{5,32}", target_name):
+                results.append("{}: invalid username.".format(target_label))
+                continue
+            target = await client.get_entity("@" + target_name)
+            target_label = "@" + str(getattr(target, "username", None) or target_name)
+            try:
+                participant_result = await client(functions.channels.GetParticipantRequest(channel=chat, participant=target))
+                participant = participant_result.participant
+                if isinstance(participant, types.ChannelParticipantCreator):
+                    results.append("{}: owner cannot be promoted.".format(target_label))
+                    continue
+                if isinstance(participant, types.ChannelParticipantAdmin):
+                    results.append("{}: already an administrator.".format(target_label))
+                    continue
+            except UserNotParticipantError:
+                # Bots cannot be invited as ordinary channel subscribers. Attempt
+                # EditAdmin directly for bot targets; Telegram's admin flow adds
+                # them as administrators in one operation.
+                if not getattr(target, "bot", False):
+                    if not granted.get("invite_users"):
+                        results.append("{}: not a member; MTProto account lacks Invite Users.".format(target_label))
+                        continue
+                    try:
+                        await client(functions.channels.InviteToChannelRequest(channel=chat, users=[target]))
+                    except Exception as invite_exc:
+                        results.append("{}: invite failed — {}.".format(target_label, str(invite_exc)[:180]))
+                        continue
+            target_rights = dict(granted)
+            if getattr(target, "bot", False):
+                # Grant delegated rights directly; no subscriber invite step.
+                target_rights = dict(granted)
+            rights = types.ChatAdminRights(**target_rights)
+            await client(functions.channels.EditAdminRequest(channel=chat, user_id=target, admin_rights=rights, rank=""))
+            permission_names = ", ".join(sorted(target_rights.keys()))
+            results.append("{}: promoted via MTProto with {}.".format(target_label, permission_names))
+        except Exception as exc:
+            results.append("{}: failed — {}.".format(target_label, str(exc)[:200]))
+    return results
+
+
+def promote_accounts(chat_id, target_names, bot_names=None, user_refs=None):
+    """Synchronously bridge Flask's worker thread to the persistent MTProto loop."""
+    loop = _ensure_loop()
+    future = asyncio.run_coroutine_threadsafe(
+        _promote(int(chat_id), list(target_names or []), set(bot_names or []), user_refs or {}),
+        loop,
+    )
+    return future.result(timeout=180)

@@ -1,0 +1,2058 @@
+"""Combined caption + cover workflow started with /change."""
+import html
+import destination_picker as _destination_picker
+import os
+import json
+import re
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
+import requests
+from urllib.parse import urlparse
+from PIL import Image
+
+_LOCK = threading.RLock()
+_STATES = {}
+_TASK_QUEUES = {}
+_TASK_QUEUE_RUNNING = set()
+_FILE_FIELDS = ("video", "document", "photo", "audio", "animation", "voice")
+_FIXED_DESTINATIONS = (-1003953020663, -1004430375220)
+API = "https://api.telegram.org/bot{}"
+_HTTP = requests.Session()
+_CHAT_ACTION_SETTER = None
+_PROCESS_CANCEL_CHECKER = None
+
+class _ChangeProcessCancelled(BaseException):
+    """Stop a superseded /change task without entering its normal error path."""
+
+def set_process_cancel_checker(callback):
+    global _PROCESS_CANCEL_CHECKER
+    _PROCESS_CANCEL_CHECKER = callback if callable(callback) else None
+
+def _check_process_cancelled():
+    checker = _PROCESS_CANCEL_CHECKER
+    if callable(checker) and not checker():
+        raise _ChangeProcessCancelled()
+
+
+def set_chat_action_setter(callback):
+    """Attach the owner chat-action setter used during direct media uploads."""
+    global _CHAT_ACTION_SETTER
+    _CHAT_ACTION_SETTER = callback
+
+
+def _delete(tg, uid, mid):
+    if uid and mid:
+        result = tg("deleteMessage", {"chat_id": int(uid), "message_id": int(mid)})
+        if not result.get("ok"):
+            description = str(result.get("description") or "").lower()
+            # The core dispatcher may already have deleted an admin's private
+            # input immediately on receipt. Treat that idempotent cleanup case
+            # as success rather than logging a false feature failure.
+            if "message to delete not found" not in description and "message_id_invalid" not in description:
+                print(f"CHANGE DELETE FAILED chat={uid} message={mid}: {result}", flush=True)
+        return result
+    return {"ok": False}
+
+
+def _quality_keyboard(labels, include_default=False):
+    choices=list(labels)
+    rows=[choices[index:index+2] for index in range(0,len(choices),2)]
+    if include_default:
+        # Keep the default preset at the top, above the quality choices.
+        rows.insert(0, ["Dᴇғᴀᴜʟᴛ"])
+    return {"keyboard":rows,"resize_keyboard":True,"one_time_keyboard":True}
+
+
+def _quality_mode_prompt(tg, uid, state):
+    return _prompt(
+        tg, uid, state,
+        "Quality variable detected. Choose processing mode:",
+        {"keyboard": [["Batch", "Multiple"]], "resize_keyboard": True, "one_time_keyboard": True},
+    )
+
+
+def _batch_start_prompt(tg, uid, state):
+    return _prompt(
+        tg, uid, state,
+        "Batch mode selected. Select Starting Quality (480p, 720p, 1080p, or 4K):",
+        _quality_keyboard(("480p", "720p", "1080p", "4K"), include_default=True),
+    )
+
+
+def _batch_final_prompt(tg, uid, state):
+    labels = ("480p", "720p", "1080p", "4K")
+    start = max(0, min(3, int(state.get("quality_start") or 0)))
+    return _prompt(
+        tg, uid, state,
+        "Select Final Quality for Batch mode (same as or higher than Starting Quality):",
+        _quality_keyboard(labels[start:]),
+    )
+
+
+def _quality_start_prompt(tg, uid, state):
+    return _prompt(tg, uid, state, "Multiple mode selected. Select Starting Quality (480p, 720p, 1080p, or 4K):", _quality_keyboard(("480p", "720p", "1080p", "4K"), include_default=True))
+
+def _quality_final_prompt(tg, uid, state):
+    labels = ("480p", "720p", "1080p", "4K")
+    start = max(0, min(3, int(state.get("quality_start") or 0)))
+    return _prompt(tg, uid, state, "Select Final Quality (same as or higher than Starting Quality):", _quality_keyboard(labels[start:]))
+
+
+def _quality_sequence_label(start, final):
+    labels = ("480p", "720p", "1080p", "4K")
+    first = max(0, min(3, int(start or 0)))
+    last = max(first, min(3, int(final if final is not None else 3)))
+    return " → ".join(labels[first:last + 1])
+
+
+def _quality_progress(state):
+    labels = ("480p", "720p", "1080p", "4K")
+    total = int(state.get("count") or 0)
+    shift = int(state.get("quality_shift") or 0)
+    if not shift:
+        return "Total processed: {}".format(total)
+    start = max(0, min(3, int(state.get("quality_start") or 0)))
+    final = max(start, min(3, int(state.get("quality_final", 3))))
+    done = max(0, int(state.get("quality_count") or 0))
+    stage = min(final, start + done // shift)
+    current = done - max(0, final - start) * shift if stage == final else done % shift
+    current_label = "{} (final quality)".format(current) if stage == final else "{}/{}".format(current, shift)
+    return (
+        "Total processed: {}\nQuality Shift: {}\nCurrent Quality: {}\n"
+        "Current Quality Count: {}\nOverall Quality Progress: {}"
+    ).format(total, _quality_sequence_label(start, final), labels[stage], current_label, done)
+
+
+def _progress_prompt(tg, uid, state, text, reply_markup=None):
+    progress_mid = int(state.get("progress_message_id") or 0)
+    if progress_mid:
+        payload = {"chat_id": int(uid), "message_id": progress_mid, "text": str(text or ""), "parse_mode": "HTML"}
+        if reply_markup is not None and reply_markup != {"remove_keyboard": True}:
+            payload["reply_markup"] = reply_markup
+        result = tg("editMessageText", payload)
+        if result.get("ok") or "message is not modified" in str(result.get("description") or "").lower():
+            if reply_markup == {"remove_keyboard": True}:
+                clear = tg("sendMessage", {"chat_id": int(uid), "text": " ", "reply_markup": reply_markup})
+                if clear.get("ok"):
+                    _delete(tg, uid, int((clear.get("result") or {}).get("message_id") or 0))
+            return result if result.get("ok") else {"ok": True, "result": {"message_id": progress_mid}}
+        print(f"CHANGE PANEL EDIT FAILED admin={uid} message_id={progress_mid}: {result}", flush=True)
+    return _prompt(tg, uid, state, text, reply_markup)
+
+
+def _dismiss_reply_keyboard(tg, uid):
+    """Dismiss any persistent ReplyKeyboard without leaving a visible helper message."""
+    result = tg("sendMessage", {"chat_id": int(uid), "text": "\u2063", "reply_markup": {"remove_keyboard": True}})
+    if result.get("ok"):
+        _delete(tg, uid, int((result.get("result") or {}).get("message_id") or 0))
+
+
+def _prompt(tg, uid, state, text, reply_markup=None):
+    raw = str(text or "")
+    if "<b>" not in raw and "<i>" not in raw:
+        raw = "<i>" + html.escape(raw) + "</i>"
+    progress_mid = int(state.get("progress_message_id") or 0)
+    if progress_mid:
+        payload = {"chat_id": int(uid), "message_id": progress_mid, "text": raw, "parse_mode": "HTML"}
+        if reply_markup is not None and reply_markup != {"remove_keyboard": True}:
+            payload["reply_markup"] = reply_markup
+        result = tg("editMessageText", payload)
+        if result.get("ok") or "message is not modified" in str(result.get("description") or "").lower():
+            if reply_markup is None or reply_markup == {"remove_keyboard": True}:
+                _dismiss_reply_keyboard(tg, uid)
+            return result if result.get("ok") else {"ok": True, "result": {"message_id": progress_mid}}
+        print(f"CHANGE PANEL EDIT FAILED admin={uid} message_id={progress_mid}: {result}", flush=True)
+        # Telegram edit failures used to leave the old prompt visible and send a
+        # second prompt, causing the setup steps to stack. Remove the stale one
+        # before replacing it and update the single tracked panel ID.
+        _delete(tg, uid, progress_mid)
+        state["progress_message_id"] = 0
+        state["bot_messages"] = [int(mid) for mid in state.get("bot_messages") or [] if int(mid or 0) != progress_mid]
+    payload = {"chat_id": int(uid), "text": raw, "parse_mode": "HTML"}
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
+    elif reply_markup is None:
+        payload["reply_markup"] = {"remove_keyboard": True}
+    result = tg("sendMessage", payload)
+    if result.get("ok"):
+        mid = int((result.get("result") or {}).get("message_id") or 0)
+        if mid:
+            state["progress_message_id"] = mid
+            if mid not in state.setdefault("bot_messages", []):
+                state["bot_messages"].append(mid)
+    else:
+        print(f"CHANGE PROMPT FAILED admin={uid}: {result}", flush=True)
+    return result
+
+
+def _cleanup(tg, uid, state, incoming_mid=None, keep_progress=True):
+    if incoming_mid:
+        _delete(tg, uid, incoming_mid)
+    progress_mid = int(state.get("progress_message_id") or 0) if keep_progress else 0
+    for mid in list(state.get("bot_messages") or []):
+        if progress_mid and int(mid or 0) == progress_mid:
+            continue
+        _delete(tg, uid, mid)
+    state["bot_messages"] = [progress_mid] if progress_mid else []
+    if not keep_progress:
+        state.pop("progress_message_id", None)
+    state.pop("destination_prompt_message_id", None)
+
+def _count_pattern():
+    # "full" adds the complete Episode label without changing existing output.
+    return re.compile(
+        r"\{\s*(?P<full>full\s*)?(?P<start>\d+)?\s*count"
+        r"(?:\s*[xX]\s*(?P<multiplier>\d+))?\s*\}", re.I
+    )
+
+
+def _count_start(text):
+    """Validate count-token syntax; each token has its own start, padding and step."""
+    # Keep validation aligned with the replacement regex so valid numbers never
+    # remain silently unreplaced in the caption.
+    return 1, ""
+
+
+def _replace_count(text, entities, count):
+    """Replace count variables with per-token starts, multipliers and padding."""
+    text = str(text or "")
+    matches = list(_count_pattern().finditer(text))
+    if not matches:
+        return text, [dict(e) for e in (entities or [])]
+
+    def replacement(match):
+        token = match.group("start")
+        multiplier = int(match.group("multiplier") or 1)
+        ordinal = max(1, int(count))
+        # No explicit start: preserve {countX2} => 2, 4, 6...
+        if token is None:
+            rendered = str(ordinal * multiplier)
+            return "𝐄ᴘɪsᴏᴅᴇ: " + rendered if match.group("full") else rendered
+        # A single zero means "start at 1, zero-pad to 2 digits":
+        # {0countX2} => 01, 03, 05...; {02countX2} => 02, 04, 06...
+        if token == "0":
+            start, width = 1, 2
+        else:
+            start = max(1, int(token))
+            width = len(token) if token.startswith("0") else 0
+        value = start + (ordinal - 1) * multiplier
+        rendered = f"{value:0{width}d}" if width else str(value)
+        return "𝐄ᴘɪsᴏᴅᴇ: " + rendered if match.group("full") else rendered
+
+    out, cursor, changes = [], 0, []
+    for match in matches:
+        value = replacement(match)
+        out.extend((text[cursor:match.start()], value))
+        changes.append((match, value))
+        cursor = match.end()
+    out.append(text[cursor:])
+
+    def u16(index):
+        return len(text[:index].encode("utf-16-le")) // 2
+
+    def map_offset(offset, end=False):
+        delta = 0
+        for match, value in changes:
+            start, stop = u16(match.start()), u16(match.end())
+            new_len = len(value.encode("utf-16-le")) // 2
+            if offset <= start:
+                break
+            if offset < stop:
+                return start + delta + (new_len if end else 0)
+            delta += new_len - (stop - start)
+        return offset + delta
+
+    adjusted = []
+    for item in entities or []:
+        entity = dict(item)
+        try:
+            start = int(entity.get("offset") or 0)
+            stop = start + int(entity.get("length") or 0)
+        except (TypeError, ValueError):
+            continue
+        new_start, new_stop = map_offset(start), map_offset(stop, True)
+        entity["offset"] = max(0, new_start)
+        entity["length"] = max(0, new_stop - new_start)
+        adjusted.append(entity)
+    return "".join(out), adjusted
+
+def _quality_pattern():
+    # "fullquality" and "fullqualityd" return the complete styled field.
+    return re.compile(r"\{\s*(full\s*)?quality(d)?\s*\}", re.I)
+
+
+def _replace_quality(text, entities, quality):
+    text = str(text or "")
+    matches = list(_quality_pattern().finditer(text))
+    if not matches:
+        return text, [dict(e) for e in (entities or [])]
+    out, changes, cursor = [], [], 0
+    for match in matches:
+        stage = min(3, max(0, int(quality)))
+        quality_value = ("480p [SD]", "720p [HD]", "1080p [FHD]", "4K [UHD]")[stage] if match.group(2) else ("480p", "720p", "1080p", "4K")[stage]
+        value = "𝐐ᴜᴀʟɪᴛʏ: " + quality_value if match.group(1) else quality_value
+        out.extend((text[cursor:match.start()], value))
+        changes.append((match, value))
+        cursor = match.end()
+    out.append(text[cursor:])
+    def u16(index):
+        return len(text[:index].encode("utf-16-le")) // 2
+    def mapped(offset, is_end=False):
+        delta = 0
+        for match, value in changes:
+            start, stop = u16(match.start()), u16(match.end())
+            new_len = len(value.encode("utf-16-le")) // 2
+            if offset <= start:
+                break
+            if offset < stop:
+                return start + delta + (new_len if is_end else 0)
+            delta += new_len - (stop-start)
+        return offset + delta
+    result = []
+    for item in entities or []:
+        entity = dict(item)
+        try:
+            start = int(entity.get("offset") or 0)
+            end = start + int(entity.get("length") or 0)
+            ns, ne = mapped(start), mapped(end, True)
+            entity["offset"], entity["length"] = max(0, ns), max(0, ne-ns)
+        except (TypeError, ValueError):
+            continue
+        result.append(entity)
+    return "".join(out), result
+
+
+def _media(msg):
+    photo = msg.get("photo") or []
+    if photo:
+        best = max(
+            (item for item in photo if isinstance(item, dict) and item.get("file_id")),
+            key=lambda item: int(item.get("width") or 0) * int(item.get("height") or 0),
+            default=None,
+        )
+        if best:
+            return best["file_id"], "photo", "photo.jpg", "image/jpeg"
+    for field in _FILE_FIELDS:
+        obj = msg.get(field) or {}
+        if obj.get("file_id"):
+            default_name = "video.mp4" if field == "video" else ("audio.mp3" if field == "audio" else "file.bin")
+            return obj["file_id"], field, obj.get("file_name") or default_name, obj.get("mime_type", "")
+    return None, None, None, ""
+
+
+def _cover_id(msg):
+    photos = msg.get("photo") or []
+    if photos:
+        best = max(
+            (item for item in photos if isinstance(item, dict) and item.get("file_id")),
+            key=lambda item: int(item.get("width") or 0) * int(item.get("height") or 0),
+            default=None,
+        )
+        if best:
+            return best.get("file_id")
+    doc = msg.get("document") or {}
+    mime = str(doc.get("mime_type") or "").lower()
+    filename = str(doc.get("file_name") or "").lower()
+    image_extension = filename.endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"))
+    if doc.get("file_id") and (mime.startswith("image/") or image_extension):
+        return doc.get("file_id")
+    return None
+
+
+def _download_cover(token, file_id, path):
+    info = _telegram_http_post(API.format(token) + "/getFile", json={"file_id": file_id}, timeout=(5, 20)).json()
+    if not info.get("ok"):
+        raise RuntimeError(info.get("description", "Telegram cover lookup failed"))
+    url = "https://api.telegram.org/file/bot{}/{}".format(token, info["result"]["file_path"])
+    with _HTTP.get(url, stream=True, timeout=(5, 45)) as response, open(path, "wb") as out:
+        response.raise_for_status()
+        for chunk in response.iter_content(262144):
+            if chunk:
+                out.write(chunk)
+
+
+def _bot_admin_check(tg, chat_id, require_post=False):
+    """Require the bot to be an administrator before reading/copying chat posts."""
+    me = tg("getMe", {})
+    bot_id = int(((me.get("result") or {}).get("id") or 0))
+    if not me.get("ok") or not bot_id:
+        return False, "Could not verify the bot account with Telegram."
+    member = tg("getChatMember", {"chat_id": int(chat_id), "user_id": bot_id})
+    if not member.get("ok"):
+        return False, str(member.get("description") or "Bot cannot access this chat.")
+    status = str((member.get("result") or {}).get("status") or "")
+    if status not in {"administrator", "creator"}:
+        return False, "Bot must be an administrator in both source and destination chats."
+    if require_post and status != "creator" and (member.get("result") or {}).get("can_post_messages") is False:
+        return False, "Bot needs the Post Messages permission in the destination channel."
+    return True, ""
+
+
+
+def _destination_prompt(tg, uid, state, message):
+    return _destination_picker.show(
+        tg, uid, state, message,
+        destinations=state.get("destination_names") or [],
+        prompt_id_key="destination_prompt_message_id",
+        tracked_ids_key="bot_messages",
+    )
+
+
+def _destination_keyboard(state):
+    return _destination_picker.keyboard(state)
+
+
+def _forwarded_chat_target(msg):
+    """Return a visible forwarded channel/group as a destination candidate."""
+    origin = msg.get("forward_origin") or {}
+    source = {}
+    forced_type = ""
+    if origin.get("type") == "channel":
+        source = origin.get("chat") or {}
+        forced_type = "channel"
+    elif origin.get("type") == "chat":
+        source = origin.get("sender_chat") or {}
+        forced_type = "group"
+    if not source:
+        source = msg.get("forward_from_chat") or {}
+    source_id = source.get("id")
+    source_type = str(source.get("type") or forced_type).lower()
+    if source_type == "channel":
+        destination_type = "channel"
+    elif source_type in {"group", "supergroup"} or (forced_type == "group" and source_id is not None):
+        destination_type = "group"
+    else:
+        return None
+    try:
+        source_id = int(source_id)
+    except (TypeError, ValueError):
+        return None
+    if not source_id:
+        return None
+    return {"chat_id": source_id, "type": destination_type}
+
+
+def _forwarded_source_message(msg, tg=None):
+    """Resolve a forwarded source post or a public/private t.me message link."""
+    origin = msg.get("forward_origin") or {}
+    source = {}
+    source_mid = 0
+    if origin.get("type") == "channel":
+        source = origin.get("chat") or {}
+        source_mid = origin.get("message_id") or 0
+    elif origin.get("type") == "chat":
+        source = origin.get("sender_chat") or {}
+        source_mid = origin.get("message_id") or 0
+    if not source:
+        source = msg.get("forward_from_chat") or {}
+        source_mid = msg.get("forward_from_message_id") or source_mid
+    try:
+        chat_id, message_id = int(source.get("id") or 0), int(source_mid or 0)
+    except (TypeError, ValueError):
+        chat_id, message_id = 0, 0
+    if chat_id and message_id:
+        return chat_id, message_id
+
+    raw_text = str(msg.get("text") or msg.get("caption") or "")
+    links = [
+        str(entity.get("url") or "")
+        for entity in (msg.get("entities") or msg.get("caption_entities") or [])
+        if isinstance(entity, dict) and entity.get("type") == "text_link" and entity.get("url")
+    ]
+    links.extend(re.findall(r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/[^\s<>]+", raw_text, re.I))
+    for candidate in links:
+        try:
+            candidate = str(candidate or "").strip().rstrip(".,);]}>")
+            parsed = urlparse(candidate if "://" in candidate else "https://" + candidate)
+            parts = [part for part in parsed.path.split("/") if part]
+            if len(parts) >= 3 and parts[0].lower() == "c" and parts[1].isdigit() and parts[2].isdigit():
+                return int("-100" + parts[1]), int(parts[2])
+            if len(parts) >= 3 and parts[0].lower() == "s":
+                username, raw_mid = parts[1], parts[2]
+            elif len(parts) >= 2:
+                username, raw_mid = parts[0], parts[1]
+            else:
+                continue
+            if not raw_mid.isdigit() or username.startswith("+") or username.lower() in {"joinchat", "c"} or tg is None:
+                continue
+            info = tg("getChat", {"chat_id": "@" + username})
+            chat = (info.get("result") or {}) if info.get("ok") else {}
+            if str(chat.get("type") or "") in {"channel", "supergroup", "group"}:
+                return int(chat.get("id") or 0), int(raw_mid)
+        except (TypeError, ValueError, IndexError):
+            continue
+    return 0, 0
+
+
+def _telegram_retryable(payload, status_code=None):
+    payload = payload if isinstance(payload, dict) else {}
+    try:
+        code = int(payload.get("error_code") or status_code or 0)
+    except (TypeError, ValueError):
+        code = 0
+    if code == 429 or code >= 500 or (payload.get("parameters") or {}).get("retry_after") is not None:
+        return True
+    description = str(payload.get("description") or "").lower()
+    return any(term in description for term in (
+        "too many requests", "internal server error", "bad gateway",
+        "service unavailable", "gateway timeout", "timed out",
+        "timeout", "temporarily unavailable", "temporary network",
+    ))
+
+
+def _telegram_source_message_missing(payload):
+    """Return True only for Telegram's explicit missing/deleted source-message errors."""
+    payload = payload if isinstance(payload, dict) else {}
+    try:
+        code = int(payload.get("error_code") or 0)
+    except (TypeError, ValueError):
+        code = 0
+    if code and code != 400:
+        return False
+    description = str(payload.get("description") or "").strip().lower()
+    return any(phrase in description for phrase in (
+        "message to copy not found",
+        "message to forward not found",
+        "message_id_invalid",
+        "message identifier is not specified",
+    ))
+
+def _change_message_is_video(message):
+    """Return True for Telegram video messages, including video documents."""
+    message = message if isinstance(message, dict) else {}
+    video = message.get("video") or {}
+    document = message.get("document") or {}
+    document_is_video = (
+        str(document.get("mime_type") or "").lower().startswith("video/")
+        or str(document.get("file_name") or "").lower().endswith(
+            (".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".mpeg", ".mpg", ".3gp")
+        )
+    )
+    return bool(video.get("file_id") or (document.get("file_id") and document_is_video))
+
+
+def _change_message_eligible(message, cover_required=False):
+    """Only posts whose text/caption can be changed; never stickers or service events."""
+    message = message if isinstance(message, dict) else {}
+    if cover_required:
+        return _change_message_is_video(message)
+    if message.get("text") is not None:
+        return True
+    if message.get("caption") is not None:
+        return True
+    return any(
+        bool(message.get(field))
+        for field in ("video", "document", "photo", "audio", "animation", "voice")
+    )
+
+
+def _inspect_change_source_message(tg, source_chat, source_mid, metadata_chat_id):
+    """Fetch full source metadata via a temporary forward, then remove that probe."""
+    probe = _telegram_with_retry(tg, "forwardMessage", {
+        "chat_id": int(metadata_chat_id),
+        "from_chat_id": int(source_chat),
+        "message_id": int(source_mid),
+    })
+    if not probe.get("ok"):
+        return None, probe
+    message = probe.get("result") or {}
+    probe_mid = int(message.get("message_id") or 0)
+    if probe_mid:
+        _telegram_with_retry(tg, "deleteMessage", {
+            "chat_id": int(metadata_chat_id),
+            "message_id": probe_mid,
+        })
+    return message, None
+
+
+def _collect_change_range_sources(tg, source_chat, first_id, last_id, metadata_chat_id, cover_required=False):
+    """Pre-scan a quality range so only editable source posts form count rounds."""
+    messages = []
+    missing = ignored = 0
+    errors = []
+    for source_mid in range(int(first_id), int(last_id) + 1):
+        _check_process_cancelled()
+        message, error = _inspect_change_source_message(
+            tg, source_chat, source_mid, metadata_chat_id
+        )
+        if error is not None:
+            description = str(error.get("description") or "Could not inspect source message")
+            if _telegram_source_message_missing(error):
+                missing += 1
+                continue
+            if _telegram_source_message_unforwardable(error):
+                ignored += 1
+                continue
+            errors.append("Source message {} metadata: {}".format(source_mid, description[:120]))
+            break
+        if not _change_message_eligible(message, cover_required=cover_required):
+            ignored += 1
+            continue
+        message = dict(message)
+        message["_change_source_message_id"] = int(source_mid)
+        messages.append(message)
+    return messages, missing, ignored, errors
+
+
+def _telegram_source_message_unforwardable(payload):
+    """Return True for permanent Telegram restrictions that affect forwarding only."""
+    payload = payload if isinstance(payload, dict) else {}
+    try:
+        code = int(payload.get("error_code") or 0)
+    except (TypeError, ValueError):
+        code = 0
+    if code and code != 400:
+        return False
+    description = str(payload.get("description") or "").strip().lower()
+    return any(phrase in description for phrase in (
+        "message can't be forwarded",
+        "message cannot be forwarded",
+        "message is not available for forwarding",
+    ))
+
+
+def _telegram_retry_delay(payload, attempt):
+    retry_after = (payload or {}).get("parameters", {}).get("retry_after")
+    if retry_after is not None:
+        try:
+            # Telegram's retry_after is authoritative: never cap or shorten it.
+            return max(1, int(retry_after))
+        except (TypeError, ValueError):
+            return 1
+    return min(8, 2 ** max(0, int(attempt)))
+
+
+def _telegram_http_post_with_retry(url, *args, **kwargs):
+    """Retry only transient Telegram/network failures; rewind upload streams each time."""
+    files = kwargs.get("files") or {}
+    last_error = None
+    attempt = 0
+    while True:
+        _check_process_cancelled()
+        for item in files.values():
+            stream = item[-1] if isinstance(item, (tuple, list)) and item else item
+            try:
+                stream.seek(0)
+            except (AttributeError, OSError):
+                pass
+        try:
+            response = _HTTP.post(url, *args, **kwargs)
+            _check_process_cancelled()
+            try:
+                payload = response.json()
+            except Exception:
+                payload = {}
+            if payload.get("ok") or not _telegram_retryable(payload, getattr(response, "status_code", None)):
+                return response
+            parameters = payload.get("parameters") or {}
+            is_flood_wait = int(payload.get("error_code") or getattr(response, "status_code", 0) or 0) == 429 or parameters.get("retry_after") is not None
+            if attempt >= 3 and not is_flood_wait:
+                return response
+            last_error = payload.get("description") or "Telegram upload failed"
+            time.sleep(_telegram_retry_delay(payload, attempt))
+            attempt += 1
+            continue
+        except Exception as exc:
+            last_error = str(exc)
+            if attempt >= 3:
+                raise
+            time.sleep(min(8, 2 ** attempt))
+            attempt += 1
+
+
+def _telegram_http_post(url, *args, **kwargs):
+    """Show the matching native upload action while change.py sends media."""
+    method = str(url or "").rsplit("/", 1)[-1].split("?", 1)[0]
+    action = {
+        "sendVideo": "upload_video",
+        "sendPhoto": "upload_photo",
+        "sendAnimation": "upload_video",
+        "sendVoice": "upload_voice",
+        "sendDocument": "upload_document",
+    }.get(method)
+    if action and _CHAT_ACTION_SETTER:
+        _CHAT_ACTION_SETTER(action)
+    try:
+        return _telegram_http_post_with_retry(url, *args, **kwargs)
+    finally:
+        if action and _CHAT_ACTION_SETTER:
+            _CHAT_ACTION_SETTER("typing")
+
+
+def _telegram_with_retry(call, *args, **kwargs):
+    """Honor Telegram flood waits exactly; keep other transient retries bounded."""
+    attempt = 0
+    while True:
+        result = call(*args, **kwargs)
+        if result.get("ok") or not _telegram_retryable(result):
+            return result
+        parameters = result.get("parameters") or {}
+        is_flood_wait = int(result.get("error_code") or 0) == 429 or parameters.get("retry_after") is not None
+        if not is_flood_wait and attempt >= 3:
+            return result
+        time.sleep(_telegram_retry_delay(result, attempt))
+        attempt += 1
+
+def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption, entities, count_start, token="", cover_id=None, metadata_chat_id=None, start_ordinal=1, source_message_override=None, quality_shift=0, quality_start=0, quality_final=3, progress_callback=None, quality_stage_override=None, round_count=False):
+    """Copy in ascending message-ID order; stop at the first unavailable or failed item."""
+    copied = skipped = missing = ignored = 0
+    errors = []
+    quality_final_stage = max(0, min(3, int(quality_final if quality_final is not None else 3)))
+    quality_start_stage = min(quality_final_stage, max(0, int(quality_start or 0)))
+    metadata_chat_id = int(metadata_chat_id or destination)
+
+    for source_mid in range(first_id, last_id + 1):
+        _check_process_cancelled()
+        source_message = dict(source_message_override or {}) if source_message_override is not None else {}
+        if source_message_override is None:
+            source_message, probe_error = _inspect_change_source_message(
+                tg, source_chat, source_mid, metadata_chat_id
+            )
+            if probe_error is not None:
+                description = str(probe_error.get("description") or "Could not inspect source message")
+                if _telegram_source_message_missing(probe_error):
+                    missing += 1
+                    continue
+                if _telegram_source_message_unforwardable(probe_error):
+                    # Service notifications and protected/non-forwardable posts
+                    # are outside the editable-post range; ignore and continue.
+                    ignored += 1
+                    continue
+                skipped += 1
+                errors.append("Source message {} metadata: {} (stopped here to preserve sequence)".format(
+                    source_mid, description[:120]
+                ))
+                break
+
+        # Telegram message IDs also include stickers and service notifications.
+        # Neither can receive a replacement caption/cover, so they must not
+        # consume count/quality variables or enter the destination.
+        if not _change_message_eligible(source_message, cover_required=bool(cover_id)):
+            ignored += 1
+            continue
+
+        # For video+poster replacement, do not publish a normal copy first.
+        # Send the final video with its cover directly, avoiding a visible duplicate
+        # and an unnecessary delete request in the destination.
+        video = source_message.get("video") or {}
+        document = source_message.get("document") or {}
+        document_is_video = bool(document.get("file_id")) and _change_message_is_video(source_message)
+        video_file = video.get("file_id") or (document.get("file_id") if document_is_video else None)
+        if cover_id and not video_file:
+            skipped += 1
+            errors.append("Source message {}: custom covers are supported for video messages only (stopped here to preserve sequence)".format(source_mid))
+            break
+
+        result = None
+        dest_mid = 0
+        if not (cover_id and video_file and token):
+            result = _telegram_with_retry(tg, "copyMessage", {
+                "chat_id": int(destination),
+                "from_chat_id": int(source_chat),
+                "message_id": source_mid,
+            })
+            if not result.get("ok"):
+                description = str(result.get("description") or "Copy failed")
+                if _telegram_source_message_missing(result):
+                    missing += 1
+                    continue
+                skipped += 1
+                errors.append("Source message {}: {} (stopped here to preserve sequence)".format(source_mid, description[:160]))
+                break
+
+            dest_mid = int((result.get("result") or {}).get("message_id") or 0)
+            if not dest_mid:
+                skipped += 1
+                errors.append("Source message {}: Telegram returned no destination message ID (stopped here to preserve sequence)".format(source_mid))
+                break
+
+        # Count values advance for each successfully copied source message.
+        # In quality mode they restart at the beginning of each quality batch.
+        ordinal_offset = (copied % int(quality_shift)) if quality_shift else copied
+        ordinal = max(1, int(start_ordinal)) if round_count else max(1, int(start_ordinal) + ordinal_offset)
+        new_value = None
+        new_entities = []
+        if caption is not None:
+            new_value, new_entities = _replace_count(caption, entities, ordinal)
+            if quality_stage_override is not None:
+                new_value, new_entities = _replace_quality(new_value, new_entities, quality_stage_override)
+            elif quality_shift:
+                stage = min(quality_final_stage, int(quality_start_stage) + copied // int(quality_shift))
+                new_value, new_entities = _replace_quality(new_value, new_entities, stage)
+
+        stop_after_current = False
+        if cover_id and video_file and token:
+            original_caption = str(source_message.get("caption") or "")
+            poster_caption = new_value if caption is not None else original_caption
+            poster_entities = new_entities if caption is not None else (source_message.get("caption_entities") or [])
+            upload = {
+                "chat_id": int(destination),
+                "video": video_file,
+                "cover": cover_id,
+                "caption": str(poster_caption or "")[:1024],
+            }
+            if poster_entities:
+                upload["caption_entities"] = json.dumps(poster_entities, ensure_ascii=False)
+            markup = source_message.get("reply_markup")
+            if isinstance(markup, dict) and markup.get("inline_keyboard"):
+                upload["reply_markup"] = json.dumps(markup, ensure_ascii=False)
+
+            if document_is_video:
+                # Telegram won't let a document file_id be resent as a video.
+                # Re-upload small documents as videos so the cover is applied.
+                # The hosted Bot API cannot download files over its getFile limit;
+                # report that limitation cleanly instead of crashing /change.
+                safe_name = os.path.basename(str(document.get("file_name") or "video.mp4"))
+                if safe_name in {"", ".", ".."}:
+                    safe_name = "video.mp4"
+                mime_type = str(document.get("mime_type") or "video/mp4")
+                with tempfile.TemporaryDirectory(prefix="change-document-video-") as td:
+                    source_path = os.path.join(td, safe_name)
+                    try:
+                        _download_cover(token, document.get("file_id"), source_path)
+                    except Exception as exc:
+                        description = str(exc)
+                        if "file is too big" in description.lower():
+                            errors.append(
+                                "Source message {} cover: Telegram Bot API cannot download this document "
+                                "(over the hosted 20 MB download limit). Send it as a Video, or use a "
+                                "local Bot API server for large document uploads.".format(source_mid)
+                            )
+                        else:
+                            errors.append("Source message {} cover download: {}".format(source_mid, description[:120]))
+                        skipped += 1
+                        break
+                    with open(source_path, "rb") as source_file:
+                        sent = _telegram_http_post(
+                            API.format(token) + "/sendVideo",
+                            data={key: value for key, value in upload.items() if key != "video"},
+                            files={"video": (safe_name, source_file, mime_type)},
+                            timeout=300,
+                        ).json()
+            else:
+                # Existing Telegram video file_ids can be reused directly.
+                sent = _telegram_http_post(API.format(token) + "/sendVideo", data=upload, timeout=180).json()
+
+            if sent and sent.get("ok"):
+                replacement_mid = int((sent.get("result") or {}).get("message_id") or 0)
+                if replacement_mid:
+                    if dest_mid:
+                        deleted = _telegram_with_retry(tg, "deleteMessage", {"chat_id": int(destination), "message_id": dest_mid})
+                        if not deleted.get("ok"):
+                            errors.append("Source message {}: updated video sent, but temporary copy could not be deleted; stopped here to preserve sequence".format(source_mid))
+                            stop_after_current = True
+                else:
+                    errors.append("Source message {}: poster upload returned no message ID (stopped here to preserve sequence)".format(source_mid))
+                    skipped += 1
+                    break
+            else:
+                errors.append("Source message {} poster: {}".format(
+                    source_mid, str((sent or {}).get("description") or "Poster upload failed")[:120]
+                ))
+                # Failed poster uploads must not count as completed messages.
+                if dest_mid:
+                    deleted = _telegram_with_retry(
+                        tg, "deleteMessage", {"chat_id": int(destination), "message_id": dest_mid}
+                    )
+                    if not deleted.get("ok"):
+                        errors.append("Source message {}: failed poster copy could not be removed".format(source_mid))
+                skipped += 1
+                break
+        else:
+            if caption is not None:
+                edited = _edit_copied_caption(
+                    tg, destination, dest_mid, source_message, new_value, new_entities, source_mid, errors
+                )
+                if not edited:
+                    # Never leave a source copy published when the requested
+                    # caption/text change failed; remove it and report as skipped.
+                    deleted = _telegram_with_retry(
+                        tg, "deleteMessage", {"chat_id": int(destination), "message_id": dest_mid}
+                    )
+                    skipped += 1
+                    if not deleted.get("ok"):
+                        errors.append("Source message {}: caption failed and unchanged copy could not be removed".format(source_mid))
+                    errors.append("Source message {}: stopped here to preserve sequence".format(source_mid))
+                    break
+            if cover_id and not video_file:
+                errors.append("Source message {} poster: source is not a Telegram video message".format(source_mid))
+
+        copied += 1
+        if callable(progress_callback):
+            try:
+                progress_callback(copied, skipped, source_mid)
+            except Exception as progress_exc:
+                print("CHANGE PROGRESS CALLBACK ERROR: {}".format(progress_exc), flush=True)
+        if stop_after_current:
+            break
+    return {"copied": copied, "skipped": skipped, "missing": missing, "ignored": ignored, "errors": errors}
+
+
+def _edit_copied_caption(tg, destination, dest_mid, source_message, value, entities, source_mid, errors):
+    """Apply the requested text/caption and report whether Telegram accepted it."""
+    if source_message.get("text") is not None:
+        methods = ("editMessageText",)
+    elif source_message.get("caption") is not None or any(
+        source_message.get(field) for field in ("video", "document", "photo", "audio", "animation", "voice")
+    ):
+        methods = ("editMessageCaption",)
+    else:
+        # copyMessage doesn't return source metadata. Try both editable fields,
+        # but never count an unchanged source copy as successfully processed.
+        methods = ("editMessageCaption", "editMessageText")
+
+    last = None
+    for method in methods:
+        key = "text" if method == "editMessageText" else "caption"
+        payload = {"chat_id": int(destination), "message_id": int(dest_mid), key: value}
+        entity_key = "entities" if method == "editMessageText" else "caption_entities"
+        if entities:
+            payload[entity_key] = entities
+        last = _telegram_with_retry(tg, method, payload)
+        if last.get("ok") or "message is not modified" in str(last.get("description") or "").lower():
+            return True
+        description = str(last.get("description") or "").lower()
+        if method == "editMessageCaption" and any(
+            term in description for term in ("there is no caption", "message has no caption", "can't be edited", "message to edit not found")
+        ):
+            continue
+        if len(methods) == 1 or method == methods[-1]:
+            errors.append("Source message {} caption: {}".format(source_mid, str(last.get("description") or "Edit failed")[:120]))
+            return False
+    errors.append("Source message {} caption: {}".format(source_mid, str((last or {}).get("description") or "Edit failed")[:120]))
+    return False
+
+def _copy_multiple_quality_rounds(tg, uid, state, source_chat, first_id, last_id, destinations, token, source_messages=None):
+    """Consume a NEW source message for every quality output.
+
+    One round contains up to one source message per selected quality. All
+    outputs in that round share the same count ordinal. Each output is fanned
+    out concurrently to every selected destination with identical content.
+    The selected source list/range determines the work; no fixed round limit.
+    """
+    labels = ("480p", "720p", "1080p", "4K")
+    first_stage = max(0, min(3, int(state.get("quality_start") or 0)))
+    last_stage = max(first_stage, min(3, int(state.get("quality_final", 3))))
+    stages = tuple(range(first_stage, last_stage + 1))
+    destinations = list(dict.fromkeys(int(value) for value in destinations if value))
+    if not destinations:
+        return "Multiple Quality stopped: no destinations selected."
+
+    ignored_sources = int(state.get("preflight_ignored") or 0)
+    missing_sources = int(state.get("preflight_missing") or 0)
+    scan_errors = []
+    if source_messages is None:
+        source_messages, scanned_missing, scanned_ignored, scan_errors = _collect_change_range_sources(
+            tg, source_chat, first_id, last_id, uid,
+            cover_required=bool(state.get("cover_id")),
+        )
+        missing_sources += scanned_missing
+        ignored_sources += scanned_ignored
+    eligible_sources = []
+    for post in source_messages:
+        if _change_message_eligible(post, cover_required=bool(state.get("cover_id"))):
+            eligible_sources.append(post)
+        else:
+            ignored_sources += 1
+    source_messages = eligible_sources
+    total_sources = len(source_messages)
+    source_items = iter(
+        (int(post.get("_change_source_message_id") or post.get("message_id") or 0), post)
+        for post in source_messages
+    )
+
+    base_count = int(state.get("count") or 0)
+    round_total = (total_sources + len(stages) - 1) // len(stages)
+    total_delivered = 0
+    completed_rounds = 0
+    errors = list(scan_errors)
+    processed_outputs = 0
+
+    for round_index in range(round_total):
+        _check_process_cancelled()
+        round_count = base_count + round_index + 1
+        round_delivered = 0
+        round_outputs = 0
+
+        for quality_offset, stage in enumerate(stages):
+            try:
+                source_mid, post = next(source_items)
+            except StopIteration:
+                break
+            _check_process_cancelled()
+            if not source_mid:
+                errors.append("Round {} {}: invalid source message ID".format(round_index + 1, labels[stage]))
+                continue
+
+            # Deliver the exact same source/quality/count output to every
+            # destination at once; don't advance to the next source until all
+            # destination attempts for this output have finished.
+            # Strict FIFO delivery: finish this source+quality at each destination
+            # before proceeding; avoid fan-out workers racing the Telegram queue.
+            output_results = {}
+            def _deliver_quality_output(destination):
+                _check_process_cancelled()
+                try:
+                    return _copy_change_range(
+                        tg, source_chat, source_mid, source_mid, int(destination),
+                        state.get("caption"), state.get("entities") or [], base_count,
+                        token=token, cover_id=state.get("cover_id"), metadata_chat_id=uid,
+                        start_ordinal=round_count,
+                        source_message_override=post,
+                        quality_stage_override=stage,
+                        round_count=True,
+                    )
+                except Exception as exc:
+                    return {"copied": 0, "skipped": 1, "errors": [str(exc)]}
+            # Parallel fan-out across destinations, but source+quality outputs
+            # remain strictly sequential; the next source is not touched until
+            # all destination deliveries for this output have completed.
+            with ThreadPoolExecutor(max_workers=min(8, len(destinations))) as executor:
+                futures = {executor.submit(_deliver_quality_output, dest): dest for dest in destinations}
+                for future in as_completed(futures):
+                    output_results[futures[future]] = future.result()
+
+            output_copied = sum(int(result.get("copied") or 0) for result in output_results.values())
+            round_delivered += output_copied
+            processed_outputs += 1
+            if output_copied == len(destinations):
+                round_outputs += 1
+            for destination in destinations:
+                result = output_results.get(destination) or {}
+                for error in result.get("errors") or []:
+                    errors.append("Destination {} / source {}: {}".format(destination, source_mid, error))
+
+        total_delivered += round_delivered
+        # Count variables advance once after each complete round attempt,
+        # never between quality outputs inside that round.
+        completed_rounds += 1
+        state["count"] = base_count + completed_rounds
+
+        _progress_prompt(
+            tg, uid, state,
+            "Multiple Quality round {}/{} complete.\nSource outputs: {}\nQualities: {}\nCount output: {}\nDeliveries this round: {}/{}".format(
+                round_index + 1, round_total, round_outputs,
+                " → ".join(labels[stage] for stage in stages),
+                round_count, round_delivered,
+                min(len(stages), total_sources - round_index * len(stages)) * len(destinations),
+            ),
+        )
+
+    report = (
+        "Multiple Quality complete.\n"
+        "Source messages used: {}\n"
+        "Deleted/unavailable ignored: {}\n"
+        "Non-editable messages ignored: {}\n"
+        "Rounds attempted: {}\n"
+        "Rounds completed: {}\n"
+        "Qualities per round: {}\n"
+        "Destinations: {}\n"
+        "Total deliveries: {}\n"
+        "Count outputs: {}–{}"
+    ).format(
+        total_sources, missing_sources, ignored_sources, round_total, completed_rounds, len(stages),
+        len(destinations), total_delivered,
+        base_count + 1 if completed_rounds else base_count,
+        base_count + completed_rounds,
+    )
+    if errors:
+        report += "\nErrors: " + " | ".join(errors[:8])
+    return report
+
+def _begin_source_auto(tg, uid, state, incoming_mid=None):
+    """Validate destinations and skip separate cover prompt when attached."""
+    for destination_id in _FIXED_DESTINATIONS:
+        allowed, reason = _bot_admin_check(tg, destination_id, require_post=True)
+        if not allowed:
+            _cleanup(tg, uid, state, incoming_mid)
+            _STATES.pop(uid, None)
+            tg("sendMessage", {"chat_id": uid, "text": "Fixed destination {} permission check failed: {}. Add the bot as an admin with Post Messages permission, then run /change again.".format(destination_id, reason)})
+            return True
+    state["step"] = "source_auto"
+    state["source_message_ids"] = []
+    state["source_messages"] = []
+    state["source_chat_id"] = None
+    _cleanup(tg, uid, state, incoming_mid)
+    _progress_prompt(tg, uid, state, "SOURCE MESSAGES\nForward the FIRST and LAST message from the same source chat for automatic Range processing. Direct (non-forwarded) posts automatically process One by One. Use /cancel to stop.", {"remove_keyboard": True})
+    return True
+
+
+def _run_change_task_queue(uid, tg, is_admin, admin_ids, initial_report_mid=0):
+    """Run saved /changeT ranges sequentially, keeping each task's panel as its report."""
+    queue = list(_TASK_QUEUES.pop(int(uid), []) or [])
+    if not queue:
+        tg("sendMessage", {"chat_id": int(uid), "text": "No saved /changeT tasks. Start /changeT again."})
+        return
+    _TASK_QUEUE_RUNNING.add(int(uid))
+    try:
+        total = len(queue)
+        for index, saved in enumerate(queue, 1):
+            task = dict(saved)
+            task.update({
+                "step": "source_last", "queue_mode": False,
+                "bot_messages": [], "count": int(task.get("count") or 0),
+            })
+            task.pop("destination_prompt_message_id", None)
+            report_mid = int(initial_report_mid or 0) if index == 1 else 0
+            if not report_mid:
+                initial = tg("sendMessage", {
+                    "chat_id": int(uid), "text": "Task {} of {}: Processing...".format(index, total),
+                    "reply_markup": {"remove_keyboard": True},
+                })
+                if initial.get("ok"):
+                    report_mid = int((initial.get("result") or {}).get("message_id") or 0)
+            if report_mid:
+                task["progress_message_id"] = report_mid
+                task["bot_messages"] = [report_mid]
+            _STATES[int(uid)] = task
+            report = {"text": "Task {} of {} processing...".format(index, total), "message_id": report_mid}
+            def task_tg(method, payload=None):
+                payload = dict(payload or {})
+                if method in {"sendMessage", "editMessageText"} and payload.get("text") and report.get("message_id") and not (payload.get("reply_markup") or {}).get("remove_keyboard"):
+                    report["text"] = str(payload.get("text"))
+                    # The queue wrapper turns all setup/progress/report sends into
+                    # edits of this task's single persistent panel.
+                    edit_payload = dict(payload)
+                    edit_payload.pop("reply_markup", None)
+                    edit_payload["chat_id"] = int(uid)
+                    edit_payload["message_id"] = int(report["message_id"])
+                    return tg("editMessageText", edit_payload)
+                return tg(method, payload)
+            synthetic = {
+                "message_id": 0,
+                "from": {"id": int(uid)},
+                "chat": {"id": int(uid), "type": "private"},
+                "forward_origin": {
+                    "type": "channel",
+                    "chat": {"id": int(task.get("source_chat_id") or 0), "type": "channel"},
+                    "message_id": int(task.get("source_last_id") or 0),
+                },
+            }
+            try:
+                handle_message(synthetic, task_tg, is_admin, admin_ids)
+            except _ChangeProcessCancelled:
+                raise
+            except Exception as exc:
+                report["text"] = "Task {} failed: {}".format(index, str(exc)[:250])
+                if report.get("message_id"):
+                    tg("editMessageText", {"chat_id": int(uid), "message_id": int(report["message_id"]), "text": report["text"]})
+                else:
+                    tg("sendMessage", {"chat_id": int(uid), "text": report["text"]})
+        tg("sendMessage", {"chat_id": int(uid), "text": "All {} /changeT tasks finished in the saved order.".format(total), "reply_markup": {"remove_keyboard": True}})
+    finally:
+        _TASK_QUEUE_RUNNING.discard(int(uid))
+        _STATES.pop(int(uid), None)
+
+def handle_message(msg, tg, is_admin, admin_ids):
+    chat = msg.get("chat") or {}
+    uid = int((msg.get("from") or {}).get("id") or 0)
+    cid = int(chat.get("id") or 0)
+    mid = int(msg.get("message_id") or 0)
+    text = str(msg.get("text") or "").strip()
+    command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text.startswith("/") else ""
+    if command in {"/change", "/changet"}:
+        print(f"CHANGE HANDLER ENTER uid={uid} chat={cid} type={chat.get('type')} admin_list_match={uid in admin_ids} is_admin={bool(is_admin(uid))}", flush=True)
+        if chat.get("type") != "private" or uid not in admin_ids or not is_admin(uid):
+            reason = "private_chat_required" if chat.get("type") != "private" else "admin_id_not_authorized"
+            print(f"CHANGE BLOCKED uid={uid} reason={reason}", flush=True)
+            if chat.get("type") == "private" and cid:
+                tg("sendMessage", {"chat_id": cid, "text": "⛔ Only configured admins can use /change. Verify this Telegram ID in ADMIN_ID/ADMIN_IDS."})
+            return True
+        with _LOCK:
+            prev = _STATES.pop(uid, None)
+            if prev:
+                _cleanup(tg, uid, prev)
+            state = {
+                "step": "caption", "count": 0, "bot_messages": [],
+                "caption": None, "entities": [],
+                "destination_ids": list(_FIXED_DESTINATIONS),
+                "destination_id": _FIXED_DESTINATIONS[0],
+                "queue_mode": command == "/changet",
+            }
+            _STATES[uid] = state
+            prompt = "<i>Send the new caption. Variables: {count} for numbering, {quality} for quality, {qualityd} for quality with labels like 480p [SD]. Then choose a video cover and One by One or Range. Use /cancel to stop.</i>"
+            # Send plain text here: the old hand-counted entity offsets overlapped,
+            # which can make Telegram reject the entire /change prompt.
+            result = tg("sendMessage", {"chat_id": uid, "text": prompt, "parse_mode": "HTML", "reply_markup": {"remove_keyboard": True}})
+            if result.get("ok"):
+                p_mid = int((result.get("result") or {}).get("message_id") or 0)
+                if p_mid:
+                    state["progress_message_id"] = p_mid
+                    state["bot_messages"].append(p_mid)
+            else:
+                print(f"CHANGE PROMPT FAILED admin={uid}: {result}", flush=True)
+            _delete(tg, cid, mid)
+        return True
+
+    if chat.get("type") != "private" or uid not in admin_ids or not is_admin(uid):
+        return False
+    with _LOCK:
+        state = _STATES.get(uid)
+        if not state:
+            return False
+        if command in {"/cancel", "/stop"} or text.lower() == "cancel":
+            _TASK_QUEUES.pop(uid, None)
+            _cleanup(tg, uid, state, mid)
+            _STATES.pop(uid, None)
+            tg("sendMessage", {"chat_id": uid, "text": "Change cancelled."})
+            return True
+        if command == "/reset":
+            state["count"] = 0
+            state["quality_count"] = 0
+            state["multiple_quality_position"] = 0
+            _delete(tg, cid, mid)
+            _progress_prompt(tg, uid, state, "Count and quality progress reset. Next message starts from the selected starting quality.\n" + _quality_progress(state))
+            return True
+        if state["step"] == "caption":
+            caption = msg.get("text") or msg.get("caption")
+            entities = msg.get("entities") or msg.get("caption_entities") or []
+            embedded_cover = _cover_id(msg)
+            if not isinstance(caption, str):
+                _prompt(tg, uid, state, "<b><u>✍️ CAPTION</u></b>\n\n<i>Send caption (poster included is okay), or None to keep current caption.</i>")
+                _delete(tg, cid, mid)
+                return True
+            if caption.strip().lower() == "none":
+                state["caption"] = None
+                state["entities"] = []
+            else:
+                if not caption.strip() or len(caption) > 1024:
+                    _prompt(tg, uid, state, "⚠️ Caption must be 1–1024 characters. Send a valid caption, or send none to keep the current caption.")
+                    _delete(tg, cid, mid)
+                    return True
+                _, count_error = _count_start(caption)
+                if count_error:
+                    _prompt(tg, uid, state, "⚠️ " + count_error + " Please correct the caption.")
+                    _delete(tg, cid, mid)
+                    return True
+                state["caption"] = caption
+                state["entities"] = [dict(e) for e in entities]
+                state["count"] = 0
+            if embedded_cover:
+                state["cover_id"] = embedded_cover
+            if state.get("caption") is not None and _quality_pattern().search(state["caption"]):
+                state["step"] = "quality_mode"
+                _cleanup(tg, uid, state, mid)
+                _quality_mode_prompt(tg, uid, state)
+                return True
+            state["quality_shift"] = 0
+            state["quality_count"] = 0
+            if embedded_cover:
+                # Use attached poster directly; no separate cover prompt.
+                return _begin_source_auto(tg, uid, state, mid)
+            if state.get("cover_id"):
+                return _begin_source_auto(tg, uid, state, mid)
+            state["step"] = "cover"
+            _cleanup(tg, uid, state, mid)
+            _prompt(tg, uid, state, "<b><u>🖼 COVER IMAGE</u></b>\n\n<i>Send a new cover image as Photo or File/Document (JPG, PNG, WEBP), or send None to keep the original cover. Covers apply to video messages only. Change at least one field.</i>")
+            return True
+        if state.get("step") == "queue_confirm":
+            choice = text.strip().lower()
+            if choice in {"next process", "next"}:
+                queue = _TASK_QUEUES.setdefault(uid, [])
+                if len(queue) >= 100:
+                    _progress_prompt(tg, uid, state, "Maximum 100 tasks reached. Tap Start to process the saved queue.")
+                    _delete(tg, cid, mid)
+                    return True
+                _cleanup(tg, uid, state, mid)
+                fresh = {
+                    "step": "caption", "count": 0, "bot_messages": [],
+                    "caption": None, "entities": [],
+                    "destination_ids": list(_FIXED_DESTINATIONS),
+                    "destination_id": _FIXED_DESTINATIONS[0],
+                    "queue_mode": True,
+                }
+                _STATES[uid] = fresh
+                _prompt(tg, uid, fresh, "Task {} of 100: Send the new caption. Configure this task as usual, then forward its FIRST and LAST source messages.".format(len(queue) + 1))
+                return True
+            if choice in {"start", "done"}:
+                _cleanup(tg, uid, state, mid)
+                _STATES.pop(uid, None)
+                _run_change_task_queue(uid, tg, is_admin, admin_ids, int(state.get("progress_message_id") or 0))
+                return True
+            _progress_prompt(tg, uid, state, "Tap Next Process to save another task, or Start to run the saved tasks in order.")
+            _delete(tg, cid, mid)
+            return True
+
+        if state["step"] == "quality_mode":
+            choice = text.strip().lower()
+            if choice in {"cancel", "back"}:
+                _cleanup(tg, uid, state, mid)
+                _STATES.pop(uid, None)
+                tg("sendMessage", {"chat_id": uid, "text": "Change cancelled.", "reply_markup": {"remove_keyboard": True}})
+                return True
+            if choice in {"batch", "fixed quality"}:
+                state["multiple_quality"] = False
+                state["step"] = "batch_start"
+                _cleanup(tg, uid, state, mid)
+                _batch_start_prompt(tg, uid, state)
+                return True
+            if choice in {"multiple", "multiple qualities"}:
+                state["multiple_quality"] = True
+                state["step"] = "quality_start"
+                _cleanup(tg, uid, state, mid)
+                _quality_start_prompt(tg, uid, state)
+                return True
+            _quality_mode_prompt(tg, uid, state)
+            _delete(tg, cid, mid)
+            return True
+        if state["step"] == "batch_start":
+            choice = text.strip().lower()
+            if choice in {"default", "dᴇғᴀᴜʟᴛ"}:
+                state["quality_start"] = 0
+                state["quality_final"] = 2
+                state["quality_count"] = 0
+                state["quality_shift"] = 0
+                state["multiple_quality"] = False
+                state["step"] = "quality_shift"
+                _cleanup(tg, uid, state, mid)
+                _prompt(tg, uid, state, "Default quality selected: 480p → 1080p. How many messages should be sent in each quality batch? Enter a positive whole number.", {"remove_keyboard": True})
+                return True
+            if choice in {"cancel", "back"}:
+                _cleanup(tg, uid, state, mid)
+                _STATES.pop(uid, None)
+                tg("sendMessage", {"chat_id": uid, "text": "Change cancelled.", "reply_markup": {"remove_keyboard": True}})
+                return True
+            starts = {"480p": 0, "720p": 1, "1080p": 2, "4k": 3}
+            if choice not in starts:
+                _batch_start_prompt(tg, uid, state)
+                _delete(tg, cid, mid)
+                return True
+            state["quality_start"] = starts[choice]
+            state["step"] = "batch_final"
+            _cleanup(tg, uid, state, mid)
+            _batch_final_prompt(tg, uid, state)
+            return True
+        if state["step"] == "batch_final":
+            choice = text.strip().lower()
+            if choice in {"cancel", "back"}:
+                _cleanup(tg, uid, state, mid)
+                _STATES.pop(uid, None)
+                tg("sendMessage", {"chat_id": uid, "text": "Change cancelled.", "reply_markup": {"remove_keyboard": True}})
+                return True
+            finals = {"480p": 0, "720p": 1, "1080p": 2, "4k": 3}
+            start = int(state.get("quality_start") or 0)
+            if choice not in finals or finals[choice] < start:
+                _batch_final_prompt(tg, uid, state)
+                _delete(tg, cid, mid)
+                return True
+            state["quality_final"] = finals[choice]
+            state["quality_count"] = 0
+            state["quality_shift"] = 0
+            state["multiple_quality"] = False
+            if finals[choice] > start:
+                state["step"] = "quality_shift"
+                _cleanup(tg, uid, state, mid)
+                _prompt(tg, uid, state, "How many messages should be sent in each quality batch? Enter a positive whole number.")
+                return True
+            if state.get("cover_id"):
+                return _begin_source_auto(tg, uid, state, mid)
+            state["step"] = "cover"
+            _cleanup(tg, uid, state, mid)
+            _prompt(tg, uid, state, "<b><u>🖼 COVER IMAGE</u></b>\n\n<i>Send a new cover image as Photo or File/Document (JPG, PNG, WEBP), or send None to keep the original cover. Covers apply to video messages only.</i>")
+            return True
+        if state["step"] == "quality_start":
+            choice = text.strip().lower()
+            if choice in {"default", "dᴇғᴀᴜʟᴛ"}:
+                state["quality_start"] = 0
+                state["quality_final"] = 2
+                state["quality_count"] = 0
+                state["quality_shift"] = 0
+                state["multiple_quality"] = True
+                if state.get("cover_id"):
+                    return _begin_source_auto(tg, uid, state, mid)
+                state["step"] = "cover"
+                _cleanup(tg, uid, state, mid)
+                _prompt(tg, uid, state, "<b><u>🖼 COVER IMAGE</u></b>\n\n<i>Default quality selected: 480p → 1080p. Send a new cover image as Photo or File/Document (JPG, PNG, WEBP), or send None to keep the original cover. Covers apply to video messages only.</i>")
+                return True
+            if choice in {"cancel", "back"}:
+                _cleanup(tg, uid, state, mid)
+                _STATES.pop(uid, None)
+                tg("sendMessage", {"chat_id": uid, "text": "Change cancelled.", "reply_markup": {"remove_keyboard": True}})
+                return True
+            starts = {"480p": 0, "720p": 1, "1080p": 2, "4k": 3}
+            if choice not in starts:
+                _quality_start_prompt(tg, uid, state)
+                _delete(tg, cid, mid)
+                return True
+            state["quality_start"] = starts[choice]
+            state["step"] = "quality_final"
+            _cleanup(tg, uid, state, mid)
+            _quality_final_prompt(tg, uid, state)
+            return True
+        if state["step"] == "quality_final":
+            choice = text.strip().lower()
+            if choice in {"cancel", "back"}:
+                _cleanup(tg, uid, state, mid)
+                _STATES.pop(uid, None)
+                tg("sendMessage", {"chat_id": uid, "text": "Change cancelled.", "reply_markup": {"remove_keyboard": True}})
+                return True
+            finals = {"480p": 0, "720p": 1, "1080p": 2, "4k": 3}
+            if choice not in finals or finals[choice] < int(state.get("quality_start") or 0):
+                _quality_final_prompt(tg, uid, state)
+                _delete(tg, cid, mid)
+                return True
+            state["quality_final"] = finals[choice]
+            state["quality_count"] = 0
+            state["quality_shift"] = 0
+            # Explicit Multiple Qualities mode stays active even for a single-stage range.
+            state["multiple_quality"] = True
+            if state.get("cover_id"):
+                return _begin_source_auto(tg, uid, state, mid)
+            state["step"] = "cover"
+            _cleanup(tg, uid, state, mid)
+            _prompt(tg, uid, state, "<b><u>🖼 COVER IMAGE</u></b>\n\n<i>Send a new cover image as Photo or File/Document (JPG, PNG, WEBP), or send None to keep the original cover. Covers apply to video messages only. Selected quality rounds process every selected source post.</i>")
+            return True
+        if state["step"] == "quality_shift":
+            if text.strip().lower() in {"cancel", "back"}:
+                _cleanup(tg, uid, state, mid)
+                _STATES.pop(uid, None)
+                tg("sendMessage", {"chat_id": uid, "text": "Change cancelled.", "reply_markup": {"remove_keyboard": True}})
+                return True
+            try:
+                shift = int(text)
+                if shift <= 0:
+                    raise ValueError()
+            except (TypeError, ValueError):
+                _prompt(tg, uid, state, "Please enter a positive whole number. Example: 10.")
+                _delete(tg, cid, mid)
+                return True
+            state["quality_shift"] = shift
+            state["quality_count"] = 0
+            if state.get("cover_id"):
+                # Caption-attached poster remains the selected cover after the
+                # quality-shift batch count is configured; never prompt again.
+                return _begin_source_auto(tg, uid, state, mid)
+            state["step"] = "cover"
+            _cleanup(tg, uid, state, mid)
+            _prompt(tg, uid, state, "<b><u>🖼 COVER IMAGE</u></b>\n\n<i>Send a new cover image as Photo or File/Document (JPG, PNG, WEBP), or send None to keep the original cover. Covers apply to video messages only. Change at least one field.</i>")
+            return True
+        if state["step"] == "cover":
+            cover_id = _cover_id(msg)
+            if text.lower() == "none":
+                cover_id = None
+            elif not cover_id:
+                _prompt(tg, uid, state, "🖼 Send a cover as Photo or File/Document (JPG, PNG, WEBP), or send None to keep the current cover.")
+                _delete(tg, cid, mid)
+                return True
+            if state.get("caption") is None and not cover_id:
+                _prompt(tg, uid, state, "⚠️ No changes selected. Provide a new caption or a cover image to continue.")
+                _delete(tg, cid, mid)
+                return True
+            state["cover_id"] = cover_id
+            for destination_id in _FIXED_DESTINATIONS:
+                allowed, reason = _bot_admin_check(tg, destination_id, require_post=True)
+                if not allowed:
+                    _cleanup(tg, uid, state, mid)
+                    _STATES.pop(uid, None)
+                    tg("sendMessage", {
+                        "chat_id": uid,
+                        "text": "Fixed destination {} permission check failed: {}. Add the bot as an admin with Post Messages permission, then run /change again.".format(destination_id, reason),
+                    })
+                    return True
+            state["step"] = "source_auto"
+            state["source_message_ids"] = []
+            state["source_messages"] = []
+            state["source_chat_id"] = None
+            _cleanup(tg, uid, state, mid)
+            _progress_prompt(tg, uid, state, "SOURCE MESSAGES\nForward the FIRST and LAST message from the same source chat for automatic Range processing. Direct (non-forwarded) posts automatically process One by One. Use /cancel to stop.", {"remove_keyboard": True})
+            return True
+        if state["step"] == "destination":
+            if text.strip().lower() == "cancel":
+                _cleanup(tg, uid, state, mid)
+                _STATES.pop(uid, None)
+                tg("sendMessage", {"chat_id": uid, "text": "Change cancelled.", "reply_markup": {"remove_keyboard": True}})
+                return True
+
+            shared_chat = msg.get("chat_shared") or {}
+            request_id = int(shared_chat.get("request_id") or 0)
+            if text.strip().lower() == "confirm":
+                destinations = list(dict.fromkeys(state.get("destination_ids") or []))
+                if not destinations:
+                    _destination_prompt(tg, uid, state, "Select at least one destination first.")
+                    _delete(tg, cid, mid)
+                    return True
+                state["destination_ids"] = destinations
+                state["destination_id"] = destinations[0]
+                state["step"] = "mode"
+                _cleanup(tg, uid, state, mid)
+                result = tg("sendMessage", {
+                    "chat_id": uid,
+                    "text": "<b><u><tg-emoji emoji-id=\"5271604874419647061\">📍</tg-emoji> MESSAGE SELECTION</u></b>\n\n<i>One by One processes each message immediately in sequence; no /done needed. Range copies every message between the first and last message from the same source chat. Bot must be an admin in source and destination chats.</i>",
+                    "parse_mode": "HTML",
+                    "reply_markup": {"keyboard": [[{"text": "One by One"}, {"text": "Range"}], [{"text": "Cancel"}]], "resize_keyboard": True, "one_time_keyboard": False, "is_persistent": True},
+                })
+                if result.get("ok"):
+                    p_mid = int((result.get("result") or {}).get("message_id") or 0)
+                    if p_mid:
+                        state.setdefault("bot_messages", []).append(p_mid)
+                return True
+
+            kind = _destination_picker.selected_kind(state, request_id)
+            selected = shared_chat.get("chat_id")
+            if kind is None or selected is None:
+                _destination_prompt(tg, uid, state, "Choose CHANNEL or GROUP. Add up to 10 destinations, then tap CONFIRM.")
+                _delete(tg, cid, mid)
+                return True
+            try:
+                selected = int(selected)
+            except (TypeError, ValueError):
+                selected = 0
+            destinations = state.setdefault("destination_ids", [])
+            if not selected:
+                _destination_prompt(tg, uid, state, "Telegram returned an invalid destination. Select it again.")
+                _delete(tg, cid, mid)
+                return True
+            if selected in destinations:
+                _destination_prompt(tg, uid, state, "Destination already added. Select another or tap CONFIRM.")
+                _delete(tg, cid, mid)
+                return True
+            if len(destinations) >= 10:
+                _destination_prompt(tg, uid, state, "Maximum 10 destinations reached. Tap CONFIRM to continue.")
+                _delete(tg, cid, mid)
+                return True
+            info = tg("getChat", {"chat_id": selected})
+            chat_data = (info.get("result") or {}) if info.get("ok") else {}
+            if not info.get("ok"):
+                _destination_prompt(tg, uid, state, "Telegram could not access this destination: " + str(info.get("description") or "unknown error"))
+                _delete(tg, cid, mid)
+                return True
+            actual = str(chat_data.get("type") or "")
+            if (kind == "channel" and actual != "channel") or (kind == "group" and actual not in {"group", "supergroup"}):
+                _destination_prompt(tg, uid, state, "Please select a valid " + kind + " destination.")
+                _delete(tg, cid, mid)
+                return True
+            allowed, reason = _bot_admin_check(tg, selected, require_post=True)
+            if not allowed:
+                _destination_prompt(tg, uid, state, "Destination permission failed: " + reason + " Add the bot as an admin with Post Messages permission.")
+                _delete(tg, cid, mid)
+                return True
+            destination_title = str(chat_data.get("title") or chat_data.get("username") or kind.title())
+            destinations.append(selected)
+            state.setdefault("destination_names", []).append({"id": int(selected), "title": destination_title})
+            if mid:
+                _delete(tg, cid, mid)
+            _destination_prompt(tg, uid, state, "Added " + destination_title + ". Select more destinations or tap CONFIRM. ({}/10)".format(len(destinations)))
+            return True
+
+        if state.get("step") == "mode":
+            choice = text.strip().lower()
+            if choice in {"cancel", "back"}:
+                _cleanup(tg, uid, state, mid)
+                _STATES.pop(uid, None)
+                tg("sendMessage", {"chat_id": uid, "text": "Change cancelled.", "reply_markup": {"remove_keyboard": True}})
+                return True
+            if choice == "range":
+                state["selection_mode"] = "range"
+                state["step"] = "source_first"
+                _cleanup(tg, uid, state, mid)
+                _prompt(tg, uid, state, "<b><u>📍 SOURCE RANGE</u></b>\n\n<i>Forward the FIRST message or paste its Telegram link. Then forward the LAST message or paste its link from the SAME source chat. Every message ID between them is processed in order. If a message is deleted or unavailable, processing stops there rather than silently skipping ahead. Use /cancel to stop.</i>", {"remove_keyboard": True})
+                return True
+            if choice in {"one by one", "one-by-one", "one by one message", "onebyone"}:
+                if state.get("queue_mode"):
+                    _prompt(tg, uid, state, "Multiple-task queue uses the FIRST/LAST Range workflow. Please choose Range.")
+                    _delete(tg, cid, mid)
+                    return True
+                print(f"CHANGE MODE SELECTED uid={uid} choice={choice!r}", flush=True)
+                state["selection_mode"] = "one_by_one"
+                state["step"] = "source_one_by_one"
+                state["source_message_ids"] = []
+                state["source_messages"] = []
+                state["source_chat_id"] = None
+                _cleanup(tg, uid, state, mid)
+                prompt_result = _progress_prompt(
+                    tg, uid, state,
+                    "SOURCE MESSAGES\nSend posts one by one. Each post is processed completely before the next post, in the same order you send them.\n" + _quality_progress(state) + "\nNo /done needed. Use /cancel to stop.",
+                    {"remove_keyboard": True},
+                )
+                if not prompt_result.get("ok"):
+                    print(f"CHANGE ONE-BY-ONE PROMPT ERROR uid={uid}: {prompt_result}", flush=True)
+                    fallback_text = "SOURCE MESSAGES\n\nSend each post directly or forward it here. Each post is processed completely in sequence; no /done is needed."
+                    fallback = tg("sendMessage", {"chat_id": uid, "text": fallback_text + " Use /cancel to stop.", "reply_markup": {"remove_keyboard": True}})
+                    print(f"CHANGE ONE-BY-ONE FALLBACK uid={uid}: {fallback}", flush=True)
+                return True
+            print(f"CHANGE MODE UNKNOWN uid={uid} choice={choice!r}", flush=True)
+            _prompt(tg, uid, state, "Please select One by One or Range using the buttons below.")
+            _delete(tg, cid, mid)
+            return True
+
+        if state.get("step") == "source_auto":
+            source_chat, source_mid = _forwarded_source_message(msg, tg)
+            if not source_chat or not source_mid:
+                if state.get("queue_mode"):
+                    _progress_prompt(tg, uid, state, "Queue tasks need a forwarded FIRST and LAST message from the source chat. Please forward the FIRST message.")
+                    _delete(tg, cid, mid)
+                    return True
+                state["step"] = "source_one_by_one"
+                state["selection_mode"] = "one_by_one"
+                state["source_message_ids"] = []
+                state["source_messages"] = []
+                state["source_chat_id"] = None
+                return handle_message(msg, tg, is_admin, admin_ids)
+            allowed, reason = _bot_admin_check(tg, source_chat)
+            if not allowed:
+                _prompt(tg, uid, state, "Source permission failed: " + reason)
+                _delete(tg, cid, mid)
+                return True
+            state["source_chat_id"] = int(source_chat)
+            state["source_first_id"] = int(source_mid)
+            state["step"] = "source_last"
+            _cleanup(tg, uid, state, mid)
+            _progress_prompt(tg, uid, state, "<i>FIRST forward saved. Now forward the LAST message from the same chat; the whole range will process automatically.</i>")
+            return True
+
+        if state.get("step") == "source_one_by_one":
+            # Accept either a message forwarded into this private chat or content
+            # sent directly by the admin. In both cases, copy the received message
+            # from this private chat to the selected destination(s).
+            if mid in state.setdefault("source_message_ids", []):
+                _delete(tg, cid, mid)
+                return True
+            if command == "/done":
+                _delete(tg, cid, mid)
+                _progress_prompt(tg, uid, state, "One by One is automatic. Posts process as you send them; no /done is needed.\n" + _quality_progress(state))
+                return True
+            if not _change_message_eligible(msg, cover_required=bool(state.get("cover_id"))):
+                _delete(tg, uid, mid)
+                _progress_prompt(tg, uid, state, "Ignored: this message cannot receive the selected caption/cover.\nSend the next post; processing continues automatically.")
+                return True
+            token = os.getenv("BOT_TOKEN", "").strip()
+            if not token:
+                _prompt(tg, uid, state, "BOT_TOKEN is missing; messages cannot be changed. Your original message is kept.")
+                return True
+            caption = state.get("caption")
+            entities = state.get("entities") or []
+            destinations = list(dict.fromkeys(state.get("destination_ids") or [state["destination_id"]]))
+            total_copied = 0
+            total_missing = 0
+            total_ignored = 0
+            total_errors = []
+            # One incoming Telegram message ID must produce exactly one
+            # destination post. In Multiple mode, distribute selected qualities
+            # across successive incoming posts instead of duplicating one source
+            # post once per quality.
+            multiple_quality = bool(state.get("multiple_quality"))
+            quality_start = max(0, min(3, int(state.get("quality_start") or 0)))
+            quality_final = max(quality_start, min(3, int(state.get("quality_final", 3))))
+            multiple_stages = max(1, quality_final - quality_start + 1)
+            multiple_position = max(0, int(state.get("multiple_quality_position") or 0))
+            quality_stage = quality_start + (multiple_position % multiple_stages) if multiple_quality else None
+            # Multiple mode advances its count only after a full quality cycle.
+            multiple_round_ordinal = int(state.get("count") or 0) + 1
+            _progress_prompt(
+                tg, uid, state,
+                "Processing this post once for {} destination(s){}...".format(
+                    len(destinations),
+                    " at {} quality".format(("480p", "720p", "1080p", "4K")[quality_stage]) if quality_stage is not None else ""
+                )
+            )
+            for destination in destinations:
+                _check_process_cancelled()
+                outcome = _copy_change_range(
+                    tg, cid, mid, mid, int(destination),
+                    caption, entities, int(state.get("count") or 0), token=token,
+                    cover_id=state.get("cover_id"), metadata_chat_id=uid,
+                    start_ordinal=(
+                        (int(state.get("quality_count") or 0) % max(1, int(state.get("quality_shift") or 1))) + 1
+                        if state.get("quality_shift")
+                        else multiple_round_ordinal if multiple_quality
+                        else int(state.get("count") or 0) + 1
+                    ),
+                    source_message_override=msg,
+                    quality_shift=int(state.get("quality_shift") or 0),
+                    quality_start=int(state.get("quality_start") or 0) + (int(state.get("quality_count") or 0) // max(1, int(state.get("quality_shift") or 1))),
+                    quality_final=int(state.get("quality_final", 3)),
+                    quality_stage_override=(
+                        quality_stage if multiple_quality else (
+                            int(state.get("quality_start") or 0)
+                            if not int(state.get("quality_shift") or 0)
+                            and state.get("caption") is not None and _quality_pattern().search(state.get("caption") or "")
+                            else None
+                        )
+                    ),
+                )
+                total_copied += int(outcome.get("copied") or 0)
+                total_missing += int(outcome.get("missing") or 0)
+                total_ignored += int(outcome.get("ignored") or 0)
+                total_errors.extend(outcome.get("errors") or [])
+            expected_deliveries = len(destinations)
+            if total_copied > 0:
+                if multiple_quality:
+                    next_position = multiple_position + 1
+                    if next_position >= multiple_stages:
+                        state["count"] = int(state.get("count") or 0) + 1
+                        state["multiple_quality_position"] = 0
+                    else:
+                        state["multiple_quality_position"] = next_position
+                else:
+                    state["count"] = int(state.get("count") or 0) + 1
+                if state.get("quality_shift"):
+                    state["quality_count"] = int(state.get("quality_count") or 0) + 1
+                if total_copied == expected_deliveries:
+                    state["source_message_ids"].append(mid)
+            _cleanup(tg, uid, state, mid if total_copied == expected_deliveries else None, keep_progress=True)
+            status = "processed" if total_copied == expected_deliveries else "partially processed" if total_copied else "ignored (not editable)" if total_ignored else "failed/skipped"
+            detail = "Message {}: {} ({} / {} destinations).\nDeleted/unavailable ignored: {}\nNon-editable ignored: {}\n{}".format(
+                mid, status, total_copied, expected_deliveries, total_missing, total_ignored, _quality_progress(state)
+            )
+            if total_errors:
+                detail += " Errors: " + " | ".join(total_errors[:2])
+            _progress_prompt(tg, uid, state, detail + "\nSend the next post. It will process automatically in sequence.")
+            return True
+
+        if state.get("step") in {"source_first", "source_last"}:
+            source_chat, source_mid = _forwarded_source_message(msg, tg)
+            if not source_chat or not source_mid:
+                _prompt(tg, uid, state, "⚠️ Send a forwarded source message or paste its t.me message link. Hidden-source forwards cannot identify a range.")
+                _delete(tg, cid, mid)
+                return True
+            if state["step"] == "source_first":
+                allowed, reason = _bot_admin_check(tg, source_chat)
+                if not allowed:
+                    _prompt(tg, uid, state, "Source permission failed: " + reason + " Bot must be an admin in the source chat. Fix permissions and forward the first message again.")
+                    _delete(tg, cid, mid)
+                    return True
+                state["source_chat_id"] = source_chat
+                state["source_first_id"] = source_mid
+                state["step"] = "source_last"
+                _cleanup(tg, uid, state, mid)
+                _progress_prompt(tg, uid, state, "<i>FIRST forward saved. Now forward the LAST message or paste its Telegram link from the SAME source chat.</i>")
+                return True
+            if source_chat != int(state.get("source_chat_id") or 0):
+                _prompt(tg, uid, state, "⚠️ Both messages must belong to the same source chat. Send the correct LAST message or its Telegram link again.")
+                _delete(tg, cid, mid)
+                return True
+            first_id = int(state.get("source_first_id") or 0)
+            if source_mid < first_id:
+                _prompt(tg, uid, state, "⚠️ The LAST message is earlier than the FIRST message. Send the correct last message or its Telegram link.")
+                _delete(tg, cid, mid)
+                return True
+            state["source_last_id"] = source_mid
+            if state.get("queue_mode") and uid not in _TASK_QUEUE_RUNNING:
+                queue = _TASK_QUEUES.setdefault(uid, [])
+                if len(queue) >= 100:
+                    _progress_prompt(tg, uid, state, "Maximum 100 tasks reached. Tap Start to process the saved queue.")
+                    _delete(tg, cid, mid)
+                    return True
+                task = dict(state)
+                task["source_chat_id"] = int(source_chat)
+                task["source_first_id"] = int(first_id)
+                task["source_last_id"] = int(source_mid)
+                task["step"] = "source_last"
+                task["queue_mode"] = False
+                task["bot_messages"] = []
+                task.pop("progress_message_id", None)
+                task.pop("destination_prompt_message_id", None)
+                queue.append(task)
+                _cleanup(tg, uid, state, mid)
+                state["step"] = "queue_confirm"
+                markup = {"keyboard": [["Next Process", "Start"], ["Cancel"]], "resize_keyboard": True, "one_time_keyboard": True}
+                _prompt(tg, uid, state, "Task {} saved in sequence. Next Process adds another task; Start runs the saved queue in order.".format(len(queue)), markup)
+                return True
+            token = os.getenv("BOT_TOKEN", "").strip()
+            if not token:
+                _prompt(tg, uid, state, "⚠️ BOT_TOKEN is missing; the message range cannot be copied. Your source message is kept; resend the LAST message after fixing the bot token.")
+                return True
+            _cleanup(tg, uid, state, mid)
+            if state.get("multiple_quality"):
+                try:
+                    eligible_sources, missing_sources, ignored_sources, scan_errors = _collect_change_range_sources(
+                        tg, source_chat, first_id, source_mid, uid,
+                        cover_required=bool(state.get("cover_id")),
+                    )
+                    state["preflight_missing"] = missing_sources
+                    state["preflight_ignored"] = ignored_sources
+                    report = _copy_multiple_quality_rounds(
+                        tg, uid, state, source_chat, first_id, source_mid,
+                        list(dict.fromkeys(state.get("destination_ids") or [state["destination_id"]])), token,
+                        source_messages=eligible_sources,
+                    )
+                    if scan_errors:
+                        report += "\nRange scan stopped: " + " | ".join(scan_errors[:2])
+                    _progress_prompt(tg, uid, state, report)
+                except Exception as exc:
+                    _progress_prompt(tg, uid, state, "Multiple Quality range failed: " + str(exc)[:250])
+                finally:
+                    _STATES.pop(uid, None)
+                return True
+            _progress_prompt(tg, uid, state, "<i>Processing...</i>\nDeleted or non-forwardable source messages are skipped; the run stops only on other delivery/processing failures.\n" + _quality_progress(state))
+            try:
+                destinations = list(dict.fromkeys(state.get("destination_ids") or [state["destination_id"]]))
+                outcomes = []
+                total_ids = source_mid - first_id + 1
+                destination_names = {str(item.get("id")): str(item.get("title") or "Destination") for item in state.get("destination_names") or []}
+                progress_lock = threading.Lock()
+                destination_progress = {
+                    int(destination): {"done": 0, "skipped": 0}
+                    for destination in destinations
+                }
+
+                def _make_range_progress(destination):
+                    target_title = destination_names.get(str(destination), "Destination")
+
+                    def _range_progress(done, skipped, source_message_id):
+                        _check_process_cancelled()
+                        with progress_lock:
+                            destination_progress[int(destination)] = {
+                                "done": int(done), "skipped": int(skipped)
+                            }
+                            completed = sum(item["done"] for item in destination_progress.values())
+                            total = total_ids * len(destinations)
+                            detail = " | ".join(
+                                "{} {}/{}".format(
+                                    destination_names.get(str(dest), "Destination"),
+                                    destination_progress[int(dest)]["done"],
+                                    total_ids,
+                                )
+                                for dest in destinations
+                            )
+                            progress_text = "Parallel delivery: {}/{} messages\n{}".format(completed, total, detail)
+                            shift = int(state.get("quality_shift") or 0)
+                            if shift:
+                                labels = ("480p", "720p", "1080p", "4K")
+                                start_stage = int(state.get("quality_start") or 0)
+                                final_stage = int(state.get("quality_final", 3))
+                                stage = min(final_stage, start_stage + max(0, done - 1) // shift)
+                                current = done - (stage - start_stage) * shift
+                                current_label = "{}/{}".format(current, shift) if stage < final_stage else "{} (final quality)".format(current)
+                                progress_text += "\nQuality Shift: {}\n{}: {}\nCurrent Quality Count: {}".format(
+                                    _quality_sequence_label(start_stage, final_stage),
+                                    target_title,
+                                    labels[stage],
+                                    current_label,
+                                )
+                            _progress_prompt(tg, uid, state, progress_text)
+
+                    return _range_progress
+
+                range_args = {
+                    "source_chat": source_chat,
+                    "first_id": first_id,
+                    "last_id": source_mid,
+                    "caption": state.get("caption"),
+                    "entities": state.get("entities") or [],
+                    "count_start": int(state.get("count") or 0),
+                    "token": token,
+                    "cover_id": state.get("cover_id"),
+                    "metadata_chat_id": uid,
+                    "quality_shift": int(state.get("quality_shift") or 0),
+                    "quality_start": (
+                        int(state.get("quality_start") or 0)
+                        + int(state.get("quality_count") or 0) // max(1, int(state.get("quality_shift") or 1))
+                    ),
+                    "quality_final": int(state.get("quality_final", 3)),
+                    "quality_stage_override": (
+                        int(state.get("quality_start") or 0)
+                        if not state.get("multiple_quality") and not int(state.get("quality_shift") or 0)
+                        and state.get("caption") is not None and _quality_pattern().search(state.get("caption") or "")
+                        else None
+                    ),
+                    "start_ordinal": 1,
+                }
+
+                # Each destination gets its own ordered worker: source IDs are
+                # processed ascending within that destination, while destinations
+                # run concurrently for speed. Worker completion cannot reorder
+                # messages inside a destination.
+                results_by_destination = {}
+                def _run_destination_range(destination):
+                    _check_process_cancelled()
+                    return _copy_change_range(
+                        tg, range_args["source_chat"], range_args["first_id"],
+                        range_args["last_id"], int(destination),
+                        range_args["caption"], range_args["entities"],
+                        range_args["count_start"], token=range_args["token"],
+                        cover_id=range_args["cover_id"],
+                        metadata_chat_id=range_args["metadata_chat_id"],
+                        quality_shift=range_args["quality_shift"],
+                        quality_start=range_args["quality_start"],
+                        quality_final=range_args["quality_final"],
+                        start_ordinal=range_args["start_ordinal"],
+                        progress_callback=_make_range_progress(int(destination)),
+                    )
+                with ThreadPoolExecutor(max_workers=min(8, len(destinations))) as executor:
+                    futures = {executor.submit(_run_destination_range, dest): int(dest) for dest in destinations}
+                    for future in as_completed(futures):
+                        results_by_destination[futures[future]] = future.result()
+                outcomes = [(destination, results_by_destination[destination]) for destination in destinations]
+                summary = "✅ Range complete.\nSource ID range: {}–{} ({} IDs checked)".format(first_id, source_mid, total_ids)
+                names = {str(item.get("id")): str(item.get("title") or "Destination") for item in state.get("destination_names") or []}
+                for destination, outcome in outcomes:
+                    summary += "\nDestination {}: delivered {}, skipped {}, deleted/unavailable ignored {}, errors {}".format(
+                        names.get(str(destination), "Destination"), outcome["copied"], outcome["skipped"], outcome.get("missing", 0), len(outcome["errors"])
+                    )
+                    available_ids = max(0, total_ids - int(outcome.get("missing", 0)))
+                    summary += "\nTotal processed: {} / {} available messages".format(outcome["copied"], available_ids)
+                    shift = int(state.get("quality_shift") or 0)
+                    if shift:
+                        labels = ("480p", "720p", "1080p", "4K")
+                        first_stage = int(state.get("quality_start") or 0)
+                        last_stage = int(state.get("quality_final", 3))
+                        summary += "\nQuality Shift: " + _quality_sequence_label(first_stage, last_stage)
+                        stages = []
+                        for stage in range(first_stage, last_stage + 1):
+                            _check_process_cancelled()
+                            done = max(0, outcome["copied"] - (stage - first_stage) * shift)
+                            if stage < last_stage:
+                                done = min(shift, done)
+                                stages.append("{}: {}/{}".format(labels[stage], done, shift))
+                            else:
+                                stages.append("{}: {} (final quality)".format(labels[stage], done))
+                        summary += "\nCurrent Quality Progress: " + " | ".join(stages)
+                    if outcome["errors"]:
+                        summary += "\nErrors: " + " | ".join(outcome["errors"][:2])
+                _progress_prompt(tg, uid, state, summary)
+            except Exception as exc:
+                _prompt(tg, uid, state, "⚠️ Error while processing the range: " + str(exc)[:250])
+            finally:
+                _STATES.pop(uid, None)
+            return True
+
+        if state["step"] == "file":
+            fid, kind, name, mime = _media(msg)
+            if not fid:
+                _prompt(tg, uid, state, "Send a video or document/file.")
+                _delete(tg, cid, mid)
+                return True
+            job = dict(state)
+            next_count = (
+                (int(state.get("quality_count") or 0) % max(1, int(job.get("quality_shift") or 1))) + 1
+                if job.get("quality_shift")
+                else int(state.get("count") or 0) + 1
+            )
+            caption = job.get("caption")
+            entities = job.get("entities") or []
+            if caption is None:
+                # "none" means keep the source file's original caption unchanged.
+                caption = msg.get("caption")
+                entities = msg.get("caption_entities") or []
+            else:
+                if job.get("quality_shift"):
+                    quality_position = int(job.get("quality_count") or 0)
+                    stage = min(int(job.get("quality_final", 3)), int(job.get("quality_start") or 0) + quality_position // int(job["quality_shift"]))
+                    # next_count is the position inside the current quality batch,
+                    # so every count format restarts when the quality stage changes.
+                    caption, entities = _replace_quality(caption, entities, stage)
+                elif not job.get("multiple_quality") and _quality_pattern().search(caption):
+                    caption, entities = _replace_quality(caption, entities, int(job.get("quality_start") or 0))
+                caption, entities = _replace_count(caption, entities, next_count)
+            is_video_file = kind == "video" or (kind == "document" and (
+                str(mime or "").lower().startswith("video/")
+                or str(name or "").lower().endswith((".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".mpeg", ".mpg", ".3gp"))
+            ))
+            if job.get("delivery_mode") == "video" and not is_video_file:
+                _prompt(tg, uid, state, "⚠️ Video mode needs a video file (video message or a video document such as MP4). Choose Normal for other file types.")
+                _delete(tg, cid, mid)
+                return True
+            if job.get("cover_id") and not is_video_file and job.get("delivery_mode") == "video":
+                _prompt(tg, uid, state, "⚠️ A custom cover can only be applied to a video. Send a video file in Video mode, or restart and choose Normal.")
+                
+                _delete(tg, cid, mid)
+                return True
+            _STATES[uid]["step"] = "file"
+        token = os.getenv("BOT_TOKEN", "").strip()
+        try:
+            if not token:
+                raise RuntimeError("BOT_TOKEN is missing")
+            payload = {"chat_id": int(job.get("destination_id") or uid)}
+            # Preserve the source message's inline keyboard verbatim, including
+            # Telegram button styles/colors and callback/URL data.
+            source_markup = msg.get("reply_markup")
+            if isinstance(source_markup, dict) and source_markup.get("inline_keyboard"):
+                payload["reply_markup"] = json.dumps(source_markup, ensure_ascii=False)
+            if caption is not None:
+                payload["caption"] = caption
+                payload["caption_entities"] = json.dumps(entities, ensure_ascii=False)
+            if kind == "video" or (job.get("delivery_mode") == "video" and is_video_file):
+                payload["video"] = fid
+                # Reusing a document file_id as a video is not accepted by every
+                # Telegram file path. If Telegram rejects it, download that source
+                # temporarily and upload it as a video. No permanent file storage.
+                if job.get("cover_id"):
+                    with tempfile.TemporaryDirectory(prefix="change-video-") as td:
+                        cover_raw = os.path.join(td, "cover-input")
+                        cover_jpg = os.path.join(td, "cover.jpg")
+                        _download_cover(token, job["cover_id"], cover_raw)
+                        with Image.open(cover_raw) as im:
+                            im.seek(0)
+                            im.convert("RGB").save(cover_jpg, "JPEG", quality=95, subsampling=0, optimize=True)
+                        with open(cover_jpg, "rb") as cover_file:
+                            response = _telegram_http_post(
+                                API.format(token) + "/sendVideo",
+                                data=payload,
+                                files={"cover": ("cover.jpg", cover_file, "image/jpeg")},
+                                timeout=180,
+                            )
+                        result = response.json()
+                        if not result.get("ok") and kind == "document":
+                            _download_cover(token, fid, os.path.join(td, "source-video"))
+                            source_path = os.path.join(td, "source-video")
+                            with open(source_path, "rb") as source_file, open(cover_jpg, "rb") as cover_file:
+                                result = _telegram_http_post(API.format(token) + "/sendVideo",
+                                    data={k:v for k,v in payload.items() if k != "video"},
+                                    files={"video": (name or "video.mp4", source_file, mime or "video/mp4"),
+                                           "cover": ("cover.jpg", cover_file, "image/jpeg")}, timeout=300).json()
+                else:
+                    result = _telegram_http_post(API.format(token) + "/sendVideo", data=payload, timeout=180).json()
+                    if not result.get("ok") and kind == "document":
+                        with tempfile.TemporaryDirectory(prefix="change-video-") as td:
+                            safe_name = os.path.basename(str(name or "source-video")).replace("/", "_").replace("\\", "_")
+                            if safe_name in {"", ".", ".."}:
+                                safe_name = "source-video"
+                            source_path = os.path.join(td, safe_name)
+                            _download_cover(token, fid, source_path)
+                            with open(source_path, "rb") as source_file:
+                                result = _telegram_http_post(API.format(token) + "/sendVideo",
+                                    data={k:v for k,v in payload.items() if k != "video"},
+                                    files={"video": (name or "video.mp4", source_file, mime or "video/mp4")},
+                                    timeout=300).json()
+            elif kind == "photo":
+                payload["photo"] = fid
+                result = _telegram_http_post(API.format(token) + "/sendPhoto", data=payload, timeout=180).json()
+            elif kind == "audio":
+                payload["audio"] = fid
+                result = _telegram_http_post(API.format(token) + "/sendAudio", data=payload, timeout=180).json()
+            elif kind == "animation":
+                payload["animation"] = fid
+                result = _telegram_http_post(API.format(token) + "/sendAnimation", data=payload, timeout=180).json()
+            elif kind == "voice":
+                payload["voice"] = fid
+                result = _telegram_http_post(API.format(token) + "/sendVoice", data=payload, timeout=180).json()
+            elif job.get("cover_id"):
+                with tempfile.TemporaryDirectory(prefix="change-") as td:
+                    raw = os.path.join(td, "cover-input")
+                    jpg = os.path.join(td, "cover.jpg")
+                    _download_cover(token, job["cover_id"], raw)
+                    with Image.open(raw) as im:
+                        im.thumbnail((320, 320), Image.Resampling.LANCZOS)
+                        im.convert("RGB").save(jpg, "JPEG", quality=90, optimize=True)
+                    with open(jpg, "rb") as thumb:
+                        result = _telegram_http_post(API.format(token) + "/sendDocument", data={**payload, "document": fid},
+                            files={"thumbnail": ("cover.jpg", thumb, "image/jpeg")}, timeout=180).json()
+            else:
+                payload["document"] = fid
+                result = _telegram_http_post(API.format(token) + "/sendDocument", data=payload, timeout=180).json()
+            if not result.get("ok"):
+                raise RuntimeError(result.get("description", "Telegram could not return the updated file"))
+            with _LOCK:
+                state = _STATES.get(uid)
+                if state:
+                    state["count"] = int(state.get("count") or 0) + 1 if state.get("quality_shift") else next_count
+                    if state.get("quality_shift"):
+                        state["quality_count"] = int(state.get("quality_count") or 0) + 1
+                    _cleanup(tg, uid, state, mid, keep_progress=True)
+                    _progress_prompt(
+                        tg, uid, state,
+                        "File processed.\n" + _quality_progress(state) + "\nSend the next file or /cancel to stop.",
+                    )
+
+            return True
+        except Exception as exc:
+            with _LOCK:
+                state = _STATES.get(uid)
+                if state:
+                    _prompt(tg, uid, state, "Could not update file: " + str(exc)[:300])
+                    _delete(tg, cid, mid)
+            return True
+    return False
