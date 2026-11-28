@@ -39,7 +39,7 @@ def keyboard(state):
                     "bot_is_member": True, "request_title": True, "request_username": True,
                 }},
             ],
-            [{"text": "CONFIRM"}, {"text": "CANCEL"}],
+            [{"text": "CONFIRM"}],
         ],
         "resize_keyboard": True,
         "one_time_keyboard": False,

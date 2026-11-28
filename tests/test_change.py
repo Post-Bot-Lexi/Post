@@ -244,7 +244,7 @@ class ChangeQualityProgressTests(unittest.TestCase):
         selected = change._destination_keyboard(state)
         self.assertEqual(empty, selected)
         self.assertEqual(empty["keyboard"], selected["keyboard"])
-        self.assertEqual([[button["text"] for button in row] for row in empty["keyboard"]], [["CHANNEL", "GROUP"], ["CONFIRM", "CANCEL"]])
+        self.assertEqual([[button["text"] for button in row] for row in empty["keyboard"]], [["CHANNEL", "GROUP"], ["CONFIRM"]])
 
     def test_destination_prompt_creates_one_persistent_keyboard_message(self):
         calls = []

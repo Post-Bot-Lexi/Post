@@ -1757,7 +1757,7 @@ def _caption_deliver(chat_id, parsed, media):
         # Place the episode counter between Format 2 and Format 3, not after
         # all three formats. This preserves the requested post sequence.
         if index == 2:
-            episode_result = tg("sendMessage", {"chat_id": _CAPTION_DESTINATION, "text": "<b><i>Episode: {0count}</i></b>", "parse_mode": "HTML"})
+            episode_result = tg("sendMessage", {"chat_id": _CAPTION_DESTINATION, "text": "<b><i>Episode {0count}</i></b>", "parse_mode": "HTML"})
             if not episode_result.get("ok"):
                 description = str(episode_result.get("description") or "Episode counter delivery failed")
                 return False, f"Formats 1 and 2 sent, but episode counter failed: {description}. Format 3 stopped."

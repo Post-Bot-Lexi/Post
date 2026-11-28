@@ -1541,7 +1541,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     "chat_id": uid,
                     "text": "<b><u><tg-emoji emoji-id=\"5271604874419647061\">📍</tg-emoji> MESSAGE SELECTION</u></b>\n\n<i>One by One processes each message immediately in sequence; no /done needed. Range copies every message between the first and last message from the same source chat. Bot must be an admin in source and destination chats.</i>",
                     "parse_mode": "HTML",
-                    "reply_markup": {"keyboard": [[{"text": "One by One"}, {"text": "Range"}], [{"text": "Cancel"}]], "resize_keyboard": True, "one_time_keyboard": False, "is_persistent": True},
+                    "reply_markup": {"keyboard": [[{"text": "One by One"}, {"text": "Range"}]], "resize_keyboard": True, "one_time_keyboard": False, "is_persistent": True},
                 })
                 if result.get("ok"):
                     p_mid = int((result.get("result") or {}).get("message_id") or 0)

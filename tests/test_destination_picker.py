@@ -9,7 +9,7 @@ class DestinationPickerTests(unittest.TestCase):
         keyboard = destination_picker.keyboard(state)
         self.assertEqual(
             [[button["text"] for button in row] for row in keyboard["keyboard"]],
-            [["CHANNEL", "GROUP"], ["CONFIRM", "CANCEL"]],
+            [["CHANNEL", "GROUP"], ["CONFIRM"]],
         )
         self.assertFalse(keyboard["one_time_keyboard"])
         self.assertEqual(destination_picker.selected_kind(state, 123), "channel")
