@@ -1754,7 +1754,14 @@ def _caption_deliver(chat_id, parsed, media):
             if not cont_result.get("ok"):
                 description = str(cont_result.get("description") or "Telegram continuation failed")
                 return False, f"Format 1 photo sent, but synopsis continuation failed: {description}. Remaining formats stopped."
-    return True, f"All {len(formats)} formats were sent in order."
+        # Place the episode counter between Format 2 and Format 3, not after
+        # all three formats. This preserves the requested post sequence.
+        if index == 2:
+            episode_result = tg("sendMessage", {"chat_id": _CAPTION_DESTINATION, "text": "<b><i>Episode: {0count}</i></b>", "parse_mode": "HTML"})
+            if not episode_result.get("ok"):
+                description = str(episode_result.get("description") or "Episode counter delivery failed")
+                return False, f"Formats 1 and 2 sent, but episode counter failed: {description}. Format 3 stopped."
+    return True, f"All {len(formats)} formats and episode counter were sent in order."
 
 def _caption_feature_handle(msg, uid, chat_id):
     if not is_admin(uid) or str((msg.get("chat") or {}).get("type") or "") != "private":
@@ -1795,7 +1802,6 @@ def _caption_feature_handle(msg, uid, chat_id):
     if not ok:
         send(chat_id, result_text)
     else:
-        tg("sendMessage", {"chat_id": _CAPTION_DESTINATION, "text": "<b><i>Episode: {0count}</i></b>", "parse_mode": "HTML"})
         # Notify the sender first; only then remove the original Format 1
         # input (including its attached photo). Cleanup is best-effort.
         pin_warning = parsed.get("_caption_pin_warning")
