@@ -1134,12 +1134,16 @@ def _run_change_task_queue(uid, tg, is_admin, admin_ids, initial_report_mid=0):
     """Run saved /changeT ranges sequentially, keeping each task's panel as its report."""
     queue = list(_TASK_QUEUES.pop(int(uid), []) or [])
     if not queue:
+        queue = _queue_restore(uid)
+    _queue_clear(uid)
+    if not queue:
         tg("sendMessage", {"chat_id": int(uid), "text": "No saved /changeT tasks. Start /changeT again."})
         return
     _TASK_QUEUE_RUNNING.add(int(uid))
     try:
         total = len(queue)
         for index, saved in enumerate(queue, 1):
+            _queue_persist(uid, queue[index:])
             task = dict(saved)
             task.update({
                 "step": "source_last", "queue_mode": False,
@@ -1194,6 +1198,7 @@ def _run_change_task_queue(uid, tg, is_admin, admin_ids, initial_report_mid=0):
         tg("sendMessage", {"chat_id": int(uid), "text": "All {} /changeT tasks finished in the saved order.".format(total), "reply_markup": {"remove_keyboard": True}})
     finally:
         _TASK_QUEUE_RUNNING.discard(int(uid))
+        _queue_clear(uid)
         _STATES.pop(int(uid), None)
 
 def handle_message(msg, tg, is_admin, admin_ids):
@@ -1222,6 +1227,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 "destination_id": _FIXED_DESTINATIONS[0],
                 "queue_mode": command == "/changet",
             }
+            if command == "/changet":
+                _TASK_QUEUES[uid] = _queue_restore(uid)
             _STATES[uid] = state
             prompt = "<i>Send the new caption. Variables: {count} for numbering, {quality} for quality, {qualityd} for quality with labels like 480p [SD]. Then choose a video cover and One by One or Range. Use /cancel to stop.</i>"
             # Send plain text here: the old hand-counted entity offsets overlapped,
@@ -1245,6 +1252,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return False
         if command in {"/cancel", "/stop"} or text.lower() == "cancel":
             _TASK_QUEUES.pop(uid, None)
+            _queue_clear(uid)
             _cleanup(tg, uid, state, mid)
             _STATES.pop(uid, None)
             tg("sendMessage", {"chat_id": uid, "text": "Change cancelled."})
@@ -1301,7 +1309,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if state.get("step") == "queue_confirm":
             choice = text.strip().lower()
             if choice in {"next process", "next"}:
-                queue = _TASK_QUEUES.setdefault(uid, [])
+                queue = _TASK_QUEUES.setdefault(uid, _queue_restore(uid))
                 if len(queue) >= 100:
                     _progress_prompt(tg, uid, state, "Maximum 100 tasks reached. Tap Start to process the saved queue.")
                     _delete(tg, cid, mid)
@@ -1318,6 +1326,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _prompt(tg, uid, fresh, "Task {} of 100: Send the new caption. Configure this task as usual, then forward its FIRST and LAST source messages.".format(len(queue) + 1))
                 return True
             if choice in {"start", "done"}:
+                _TASK_QUEUES[uid] = _queue_restore(uid)
                 _cleanup(tg, uid, state, mid)
                 _STATES.pop(uid, None)
                 _run_change_task_queue(uid, tg, is_admin, admin_ids, int(state.get("progress_message_id") or 0))
@@ -1781,7 +1790,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 return True
             state["source_last_id"] = source_mid
             if state.get("queue_mode") and uid not in _TASK_QUEUE_RUNNING:
-                queue = _TASK_QUEUES.setdefault(uid, [])
+                queue = _TASK_QUEUES.setdefault(uid, _queue_restore(uid))
                 if len(queue) >= 100:
                     _progress_prompt(tg, uid, state, "Maximum 100 tasks reached. Tap Start to process the saved queue.")
                     _delete(tg, cid, mid)
@@ -1796,6 +1805,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 task.pop("progress_message_id", None)
                 task.pop("destination_prompt_message_id", None)
                 queue.append(task)
+                _queue_persist(uid, queue)
                 _cleanup(tg, uid, state, mid)
                 state["step"] = "queue_confirm"
                 markup = {"keyboard": [["Next Process", "Start"], ["Cancel"]], "resize_keyboard": True, "one_time_keyboard": True}
