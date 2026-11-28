@@ -467,7 +467,7 @@ def tg(method, payload=None):
                                     button["text"] = _fontpost_small_caps_label(clean)
                         payload["reply_markup"] = markup
                     elif method == "editMessageText":
-                        payload["reply_markup"] = kb([[btn("Back", "root")]])
+                        # Preserve omitted markup on panel edits; do not inject Back.
                 elif method == "deleteMessage":
                     if int(payload.get("message_id") or 0) == active_mid:
                         return {"ok": True, "description": "Active panel protected"}
