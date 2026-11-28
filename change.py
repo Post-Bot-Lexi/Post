@@ -16,7 +16,59 @@ _LOCK = threading.RLock()
 _STATES = {}
 _TASK_QUEUES = {}
 _TASK_QUEUE_RUNNING = set()
+_QUEUE_CLIENT = None
+_QUEUE_COLLECTION = None
 _FILE_FIELDS = ("video", "document", "photo", "audio", "animation", "voice")
+
+def _queue_collection():
+    """Return a Mongo collection for durable /changeT queue snapshots."""
+    global _QUEUE_CLIENT, _QUEUE_COLLECTION
+    if _QUEUE_COLLECTION is not None:
+        return _QUEUE_COLLECTION
+    uri = os.environ.get("MONGODB_URI", "").strip()
+    database = os.environ.get("MONGODB_DATABASE", "").strip()
+    if not uri or not database:
+        return None
+    try:
+        from pymongo import MongoClient
+        _QUEUE_CLIENT = MongoClient(uri, serverSelectionTimeoutMS=5000, connectTimeoutMS=5000)
+        _QUEUE_COLLECTION = _QUEUE_CLIENT[database]["change_task_queues"]
+        return _QUEUE_COLLECTION
+    except Exception as exc:
+        print(f"CHANGE QUEUE DB INIT ERROR: {exc}", flush=True)
+        return None
+
+def _queue_persist(uid, queue):
+    collection = _queue_collection()
+    if collection is None:
+        print(f"CHANGE QUEUE DB UNAVAILABLE uid={uid}; queue persistence skipped", flush=True)
+        return False
+    try:
+        collection.update_one({"_id": str(int(uid))}, {"$set": {"tasks": list(queue or []), "updated_at": time.time()}}, upsert=True)
+        return True
+    except Exception as exc:
+        print(f"CHANGE QUEUE SAVE ERROR uid={uid}: {exc}", flush=True)
+        return False
+
+def _queue_restore(uid):
+    collection = _queue_collection()
+    if collection is None:
+        return []
+    try:
+        record = collection.find_one({"_id": str(int(uid))}) or {}
+        tasks = record.get("tasks") or []
+        return [dict(task) for task in tasks if isinstance(task, dict)]
+    except Exception as exc:
+        print(f"CHANGE QUEUE LOAD ERROR uid={uid}: {exc}", flush=True)
+        return []
+
+def _queue_clear(uid):
+    collection = _queue_collection()
+    if collection is not None:
+        try:
+            collection.delete_one({"_id": str(int(uid))})
+        except Exception as exc:
+            print(f"CHANGE QUEUE CLEAR ERROR uid={uid}: {exc}", flush=True)
 _FIXED_DESTINATIONS = (-1003953020663, -1004430375220)
 API = "https://api.telegram.org/bot{}"
 _HTTP = requests.Session()
