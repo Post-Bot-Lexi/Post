@@ -164,12 +164,8 @@ def _prompt(tg, uid, state, text, reply_markup=None):
                 _dismiss_reply_keyboard(tg, uid)
             return result if result.get("ok") else {"ok": True, "result": {"message_id": progress_mid}}
         print(f"CHANGE PANEL EDIT FAILED admin={uid} message_id={progress_mid}: {result}", flush=True)
-        # Telegram edit failures used to leave the old prompt visible and send a
-        # second prompt, causing the setup steps to stack. Remove the stale one
-        # before replacing it and update the single tracked panel ID.
-        _delete(tg, uid, progress_mid)
-        state["progress_message_id"] = 0
-        state["bot_messages"] = [int(mid) for mid in state.get("bot_messages") or [] if int(mid or 0) != progress_mid]
+        # Keep the panel ID if Telegram refuses the edit; do not stack prompts.
+        return result
     payload = {"chat_id": int(uid), "text": raw, "parse_mode": "HTML"}
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
