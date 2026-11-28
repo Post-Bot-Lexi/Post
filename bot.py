@@ -468,6 +468,7 @@ def tg(method, payload=None):
                         payload["reply_markup"] = markup
                     elif method == "editMessageText":
                         # Preserve omitted markup on panel edits; do not inject Back.
+                        pass
                 elif method == "deleteMessage":
                     if int(payload.get("message_id") or 0) == active_mid:
                         return {"ok": True, "description": "Active panel protected"}
