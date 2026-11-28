@@ -98,8 +98,16 @@ def show(tg, uid, state, notice=None, destinations=None, prompt_id_key="destinat
             f"{result.get('description') or result}",
             flush=True,
         )
-        # Preserve the existing panel when Telegram refuses the edit; do not stack replacements.
-        return result
+        # Remove the stale picker before creating a replacement; clear tracked ID.
+        try:
+            tg("deleteMessage", {"chat_id": int(uid), "message_id": message_id})
+        except Exception as delete_exc:
+            print(f"DESTINATION PANEL STALE DELETE ERROR uid={uid} message_id={message_id}: {delete_exc}", flush=True)
+        state.pop(prompt_id_key, None)
+        if state.get("progress_message_id") == message_id:
+            state.pop("progress_message_id", None)
+        tracked = state.get(tracked_ids_key) or []
+        state[tracked_ids_key] = [int(mid) for mid in tracked if int(mid or 0) != message_id]
     result = tg("sendMessage", {
         "chat_id": int(uid), "text": text, "parse_mode": "HTML",
         "reply_markup": keyboard(state),
