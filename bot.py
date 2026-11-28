@@ -442,8 +442,7 @@ def tg(method, payload=None):
                                     if clean:
                                         button["text"] = _fontpost_small_caps_label(clean)
                             panel_payload["reply_markup"] = normalized_markup
-                        else:
-                            panel_payload["reply_markup"] = kb([[btn("Back", "root")]])
+                        # Generic Back buttons are not injected into workflow panels.
                         payload = panel_payload
                         method = "editMessageText"
                 elif method in {"editMessageText", "editMessageReplyMarkup"} and int(payload.get("message_id") or 0) == active_mid and not (isinstance(payload.get("reply_markup"), dict) and "keyboard" in payload.get("reply_markup", {})):
