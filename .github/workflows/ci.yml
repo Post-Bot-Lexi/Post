@@ -12,6 +12,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install test dependencies
+        run: pip install -r requirements.txt
       - name: Syntax check
         run: python -m compileall -q .
       - name: Regression tests

@@ -20,7 +20,7 @@ class CaptionSequenceRegression(unittest.TestCase):
         self.assertIn("if index == 2:", loop_source)
         self.assertIn("Episode {0count}", loop_source)
         episode_block = loop_source.index("if index == 2:")
-        episode_send = loop_source.index("Episode: {0count}")
+        episode_send = loop_source.index("Episode {0count}")
         self.assertLess(episode_block, episode_send)
 
 if __name__ == "__main__":
