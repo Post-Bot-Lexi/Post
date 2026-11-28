@@ -4646,19 +4646,24 @@ def destination_menu(chat_id,mid,d):
     # Request buttons open Telegram's native picker directly on the first tap.
     uid=int(d.get("created_by") or 0)
     state=_session(uid)
+    previous_prompt=state.get("destination_keyboard_prompt") or {}
+    same_draft = str(previous_prompt.get("pid") or "") == str(d["id"])
+    previous_requests = state.get("destination_picker_requests") or {}
+    if same_draft and previous_requests:
+        ids = [int(key) for key, value in previous_requests.items() if str(value.get("pid") or "") == str(d["id"])]
+        by_type = {str(value.get("type") or ""): int(value.get("request_id") or key) for key, value in previous_requests.items() if str(value.get("pid") or "") == str(d["id"])}
+    else:
+        channel_id=int(time.time()*1000)%2000000000
+        group_id=(channel_id+1)%2000000000
+        user_id=(channel_id+2)%2000000000
+        by_type={"channel":channel_id,"group":group_id,"user":user_id}
+    channel_id, group_id, user_id = by_type["channel"], by_type["group"], by_type["user"]
     request_map={}
-    channel_id=int(time.time()*1000)%2000000000
-    group_id=(channel_id+1)%2000000000
-    user_id=(channel_id+2)%2000000000
     request_map[str(channel_id)]={"request_id":channel_id,"pid":str(d["id"]),"type":"channel","panel_mid":int(mid or 0),"chat_id":int(chat_id)}
     request_map[str(group_id)]={"request_id":group_id,"pid":str(d["id"]),"type":"group","panel_mid":int(mid or 0),"chat_id":int(chat_id)}
     request_map[str(user_id)]={"request_id":user_id,"pid":str(d["id"]),"type":"user","panel_mid":int(mid or 0),"chat_id":int(chat_id)}
     state["destination_picker_requests"]=request_map
     state["active_destination_draft"]=str(d["id"])
-    previous_prompt=state.get("destination_keyboard_prompt") or {}
-    if int(previous_prompt.get("message_id") or 0)>0:
-        try: tg("deleteMessage",{"chat_id":int(previous_prompt.get("chat_id") or chat_id),"message_id":int(previous_prompt["message_id"])})
-        except Exception: pass
     _set_session(uid,state)
     keyboard={"keyboard":[
         [{"text":"Channel","request_chat":{"request_id":channel_id,"chat_is_channel":True,"user_is_admin":True,"bot_is_member":True,"request_title":True,"request_username":True}},
@@ -4666,10 +4671,21 @@ def destination_menu(chat_id,mid,d):
         [{"text":"User","request_users":{"request_id":user_id,"user_is_bot":False,"max_quantity":1,"request_name":True,"request_username":True}},
          {"text":"Back"}]
     ],"resize_keyboard":True,"one_time_keyboard":False}
-    prompt=tg("sendMessage",{"chat_id":chat_id,"text":"Select a destination below, or forward a message from the channel/group you want to use. The bot will detect its source when Telegram shows the chat name.","reply_markup":keyboard})
+    prompt_text="Select a destination below, or forward a message from the channel/group you want to use. The bot will detect its source when Telegram shows the chat name."
+    old_prompt_id=int(previous_prompt.get("message_id") or 0) if same_draft else 0
+    if old_prompt_id:
+        prompt=tg("editMessageText",{"chat_id":int(previous_prompt.get("chat_id") or chat_id),"message_id":old_prompt_id,"text":prompt_text})
+        if not prompt.get("ok") and "message is not modified" not in str(prompt.get("description") or "").lower():
+            print(f"DESTINATION PICKER PROMPT EDIT ERROR uid={uid} mid={old_prompt_id}: {prompt}",flush=True)
+            prompt=tg("sendMessage",{"chat_id":chat_id,"text":prompt_text,"reply_markup":keyboard})
+            if prompt.get("ok"):
+                try: tg("deleteMessage",{"chat_id":int(previous_prompt.get("chat_id") or chat_id),"message_id":old_prompt_id})
+                except Exception: pass
+    else:
+        prompt=tg("sendMessage",{"chat_id":chat_id,"text":prompt_text,"reply_markup":keyboard})
     if prompt.get("ok"):
         state=_session(uid)
-        state["destination_keyboard_prompt"]={"chat_id":int(chat_id),"message_id":int((prompt.get("result") or {}).get("message_id") or 0),"pid":str(d["id"])}
+        state["destination_keyboard_prompt"]={"chat_id":int(chat_id),"message_id":int((prompt.get("result") or {}).get("message_id") or old_prompt_id),"pid":str(d["id"])}
         _set_session(uid,state)
     return result
 
