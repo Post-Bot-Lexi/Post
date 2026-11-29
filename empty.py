@@ -23,8 +23,9 @@ def _delete(tg, chat_id, message_id):
 
 def _prompt(tg, uid, state, text, reply_markup=None):
     payload = {"chat_id": int(uid), "text": "<i>" + html.escape(str(text or "")) + "</i>", "parse_mode": "HTML"}
-    if reply_markup is not None:
-        payload["reply_markup"] = reply_markup
+    # Use a native reply keyboard for this multi-step feature so the global
+    # panel router does not rewrite sends as edits of stale panels.
+    payload["reply_markup"] = reply_markup if reply_markup is not None else {"remove_keyboard": True}
     result = tg("sendMessage", payload)
     if result.get("ok"):
         mid = int((result.get("result") or {}).get("message_id") or 0)
@@ -321,6 +322,22 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _cleanup(tg, uid, state, mid)
             _prompt(tg, uid, state, "Now forward the LAST message from the same channel or send its Telegram link.", {"remove_keyboard": True})
             return True
+        if state.get("step") == "confirm":
+            normalized = text.strip().lower()
+            if normalized in {"confirm delete", "confirm", "delete"}:
+                _delete(tg, cid, mid)
+                handle_callback({"data": "empty:confirm", "from": msg.get("from") or {},
+                    "message": {"chat": {"type": "private"}}}, tg, is_admin, admin_ids)
+                return True
+            if normalized in {"cancel", "cancel delete"}:
+                handle_callback({"data": "empty:cancel", "from": msg.get("from") or {},
+                    "message": {"chat": {"type": "private"}}}, tg, is_admin, admin_ids)
+                _delete(tg, cid, mid)
+                return True
+            _delete(tg, cid, mid)
+            _prompt(tg, uid, state, "Choose CONFIRM DELETE or CANCEL from the keyboard.",
+                    {"keyboard": [["CONFIRM DELETE", "CANCEL"]], "resize_keyboard": True})
+            return True
         if state.get("step") == "last":
             first_id = int(state.get("first_message_id") or 0)
             if source_id != int(state.get("source_chat_id") or 0) or message_id < first_id:
@@ -343,12 +360,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _prompt(
                 tg, uid, state,
                 f"REVIEW DELETE RANGE\n\nMessages selected: {selected_count}\nSource chat ID: {source_id}\nMessage IDs: {first_id}–{message_id}\n\nThis action cannot be undone. Confirm only if this is the exact range.",
-                {"inline_keyboard": [[
-                    {"text": "CONFIRM DELETE", "callback_data": "empty:confirm",
-                     "icon_custom_emoji_id": "5920052658743283381", "style": "danger"},
-                    {"text": "CANCEL", "callback_data": "empty:cancel",
-                     "icon_custom_emoji_id": "5465665476971471368", "style": "primary"},
-                ]]},
+                {"keyboard": [["CONFIRM DELETE", "CANCEL"]], "resize_keyboard": True},
             )
             return True
         return True
