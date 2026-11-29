@@ -48,7 +48,7 @@ class OwnerChatActionTests(unittest.TestCase):
         self.assertEqual(configured, {12345, 67890})
 
     def test_each_configured_owner_keeps_chat_action_without_status_message(self):
-        update = {"message": {"text": "/forward", "from": {"id": 67890}}}
+        update = {"message": {"text": "/copy", "from": {"id": 67890}}}
         with patch.object(bot, "OWNER_IDS", {12345, 67890}), patch.object(bot, "tg") as tg:
             handle = bot._owner_processing_begin(67890, update)
 
@@ -56,8 +56,17 @@ class OwnerChatActionTests(unittest.TestCase):
         self.assertIsNone(handle["status_message_id"])
         tg.assert_not_called()
 
+    def test_copy_chat_action_uses_the_registered_command_name(self):
+        self.assertEqual(
+            bot._owner_chat_action_for_update({"message": {"text": "/copy"}}),
+            "typing",
+        )
+        self.assertIsNone(
+            bot._owner_chat_action_for_update({"message": {"text": "/forward"}})
+        )
+
     def test_non_owner_does_not_receive_processing_status(self):
-        update = {"message": {"text": "/forward", "from": {"id": 55555}}}
+        update = {"message": {"text": "/copy", "from": {"id": 55555}}}
         with patch.object(bot, "OWNER_IDS", {12345, 67890}), patch.object(bot, "tg") as tg:
             self.assertIsNone(bot._owner_processing_begin(55555, update))
         tg.assert_not_called()

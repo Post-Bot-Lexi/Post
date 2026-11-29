@@ -4683,8 +4683,8 @@ def destination_menu(chat_id,mid,d,show_picker=True,notice=""):
     state["active_destination_draft"]=str(d["id"])
     _set_session(uid,state)
     keyboard={"keyboard":[
-        [{"text":"Channel","request_chat":{"request_id":channel_id,"chat_is_channel":True,"user_is_admin":True,"bot_is_member":True,"request_title":True,"request_username":True}},
-         {"text":"Group","request_chat":{"request_id":group_id,"chat_is_channel":False,"user_is_admin":True,"bot_is_member":True,"request_title":True,"request_username":True}}],
+        [{"text":"Channel","request_chat":{"request_id":channel_id,"chat_is_channel":True,"user_administrator_rights":{"can_manage_chat":True},"bot_is_member":True,"request_title":True,"request_username":True}},
+         {"text":"Group","request_chat":{"request_id":group_id,"chat_is_channel":False,"user_administrator_rights":{"can_manage_chat":True},"bot_is_member":True,"request_title":True,"request_username":True}}],
         [{"text":"User","request_users":{"request_id":user_id,"user_is_bot":False,"max_quantity":1,"request_name":True,"request_username":True}},
          {"text":"Back"}]
     ],"resize_keyboard":True,"one_time_keyboard":False}
@@ -4723,7 +4723,7 @@ def _start_destination_picker(uid,cid,pid,dtype,panel_mid):
     if dtype=="user":
         request_button={"text":"Select User","request_users":{"request_id":request_id,"user_is_bot":False,"max_quantity":1,"request_name":True,"request_username":True}}
     else:
-        request_button={"text":"Select "+dtype.title(),"request_chat":{"request_id":request_id,"chat_is_channel":dtype=="channel","user_is_admin":True,"bot_is_member":True,"request_title":True,"request_username":True}}
+        request_button={"text":"Select "+dtype.title(),"request_chat":{"request_id":request_id,"chat_is_channel":dtype=="channel","user_administrator_rights":{"can_manage_chat":True},"bot_is_member":True,"request_title":True,"request_username":True}}
     prompt = tg("sendMessage",{"chat_id":cid,"text":"Select a "+dtype.title()+" where the bot can post.","reply_markup":{"keyboard":[[request_button],[{"text":"Cancel"}]],"resize_keyboard":True,"one_time_keyboard":False}})
     if prompt.get("ok"):
         previous_mid = int(previous_prompt.get("message_id") or 0)
@@ -9034,7 +9034,7 @@ def _owner_chat_action_for_update(data):
     )
     # Ordinary messages, menu navigation, and routine callbacks must never
     # display an Action Status. Only the task workflows below may show it.
-    task_commands = {"change", "changet", "forward", "extract", "empty"}
+    task_commands = {"change", "changet", "copy", "extract", "empty"}
     message = payload.get("message") if isinstance(payload.get("message"), dict) else payload
     text = str(message.get("text") or message.get("caption") or "").strip()
     command = re.match(r"^/([a-z0-9_]+)(?:@[a-z0-9_]+)?(?:\s|$)", text, re.IGNORECASE)
@@ -9043,7 +9043,7 @@ def _owner_chat_action_for_update(data):
 
     callback_data = str(payload.get("data") or "").strip().lower()
     if callback_data:
-        callback_action = re.match(r"^(change|forward|extract|empty)(?:[:_]|$)", callback_data)
+        callback_action = re.match(r"^(change|copy|extract|empty)(?:[:_]|$)", callback_data)
         if callback_action:
             return "typing"
     return None

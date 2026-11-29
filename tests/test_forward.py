@@ -243,6 +243,25 @@ class ForwardRangeTests(unittest.TestCase):
         self.assertTrue(records[0]["halted"])
         self.assertEqual([method for method, _ in calls], ["copyMessage"] * 4)
         forward._SOURCE_MARKUP_CACHE.clear()
+
+    def test_copy_worker_uses_copy_wording_for_unexpected_failures(self):
+        uid = 765438
+        state = {
+            "cancel_event": forward.threading.Event(),
+            "destinations": [{"id": -100456, "title": "Target"}],
+            "source_chat_id": -100123,
+        }
+        calls = []
+
+        def fake_tg(method, payload):
+            calls.append((method, dict(payload)))
+            return {"ok": True, "result": {"message_id": 701}}
+
+        with patch.object(forward, "_send_range", side_effect=RuntimeError("test failure")):
+            forward._run_copy_job(fake_tg, uid, state, -100123, 1, 1, [-100456])
+
+        error = next(payload for method, payload in calls if method == "sendMessage")
+        self.assertEqual(error["text"], "Copy failed. Check logs and retry.")
     def test_persistent_keyboard_lookup_is_used_after_memory_cache_miss(self):
         forward._SOURCE_MARKUP_CACHE.clear()
         keyboard = {"inline_keyboard": [[{"text": "Read", "url": "https://example.com", "style": "primary"}]]}

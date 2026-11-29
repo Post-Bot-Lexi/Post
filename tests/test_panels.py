@@ -57,6 +57,51 @@ class PostDestinationPromptTests(unittest.TestCase):
         self.assertEqual(len(prompt_edits), 1)
         self.assertEqual(prompt_edits[0]["message_id"], 500)
         self.assertNotIn("Choose Group, Channel, or User", edit.call_args.args[2])
+        keyboard = next(
+            payload["reply_markup"]["keyboard"]
+            for method, payload in calls
+            if method == "sendMessage"
+        )
+        self.assertEqual(keyboard[1][0]["text"], "User")
+        for button in keyboard[0]:
+            self.assertEqual(
+                button["request_chat"]["user_administrator_rights"],
+                {"can_manage_chat": True},
+            )
+            self.assertNotIn("user_is_admin", button["request_chat"])
+
+    def test_single_post_chat_picker_requests_manage_chat_right(self):
+        uid = 12345
+        draft = {"id": "draft-1", "created_by": uid}
+        for chat_type in ("channel", "group"):
+            with self.subTest(chat_type=chat_type):
+                calls = []
+
+                def fake_tg(method, payload):
+                    calls.append((method, dict(payload)))
+                    return {"ok": True, "result": {"message_id": 501}}
+
+                with (
+                    patch.object(bot, "draft_load", return_value=draft),
+                    patch.object(bot, "_destination_targets", return_value=[]),
+                    patch.object(bot, "_session", return_value={}),
+                    patch.object(bot, "_set_session"),
+                    patch.object(bot, "tg", side_effect=fake_tg),
+                ):
+                    self.assertTrue(
+                        bot._start_destination_picker(uid, uid, "draft-1", chat_type, 77)
+                    )
+
+                payload = next(
+                    payload for method, payload in calls
+                    if method == "sendMessage"
+                )
+                request_chat = payload["reply_markup"]["keyboard"][0][0]["request_chat"]
+                self.assertEqual(
+                    request_chat["user_administrator_rights"],
+                    {"can_manage_chat": True},
+                )
+                self.assertNotIn("user_is_admin", request_chat)
 
     def test_title_uses_caption_with_media_and_deletes_consumed_input(self):
         uid = 12345
@@ -1028,12 +1073,12 @@ class AdminInputDeletionOrderTests(unittest.TestCase):
 
         self.assertEqual(events, ["response"])
 
-    def test_forward_command_input_is_preserved_for_copy_workflow(self):
+    def test_copy_command_input_is_preserved_for_copy_workflow(self):
         message = {
             "message_id": 9002,
             "from": {"id": 12345},
             "chat": {"id": 12345, "type": "private"},
-            "text": "/forward",
+            "text": "/copy",
         }
         with (
             patch.object(bot, "ADMIN_IDS", {12345}),

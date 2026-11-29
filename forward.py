@@ -634,7 +634,7 @@ def _run_copy_job(tg, uid, state, source_chat_id, first_id, last_id, destination
     except Exception as exc:
         print(f"FORWARD COPY JOB ERROR uid={uid}: {exc}", flush=True)
         if not cancel_event.is_set():
-            sent = tg("sendMessage", {"chat_id": uid, "text": "Forward failed. Check logs and retry.", "reply_markup": {"remove_keyboard": True}})
+            sent = tg("sendMessage", {"chat_id": uid, "text": "Copy failed. Check logs and retry.", "reply_markup": {"remove_keyboard": True}})
             if sent.get("ok"):
                 with _LOCK:
                     _RESULT_MESSAGES[int(uid)] = [int((sent.get("result") or {}).get("message_id") or 0)]
