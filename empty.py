@@ -295,7 +295,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if chat.get("type") != "private" or uid not in admin_ids or not is_admin(uid):
             return False
         if state.get("step") == "confirm":
-            normalized = text.strip().lower()
+            small_caps = str.maketrans({'ᴀ':'a','ʙ':'b','ᴄ':'c','ᴅ':'d','ᴇ':'e','ғ':'f','ɢ':'g','ʜ':'h','ɪ':'i','ᴊ':'j','ᴋ':'k','ʟ':'l','ᴍ':'m','ɴ':'n','ᴏ':'o','ᴘ':'p','ʀ':'r','ѕ':'s','ᴛ':'t','ᴜ':'u','ᴠ':'v','ᴡ':'w','ʏ':'y','ᴢ':'z'})
+            normalized = re.sub(r'[^a-z]+', ' ', text.translate(small_caps).casefold()).strip()
             if normalized in {"confirm delete", "confirm", "delete"}:
                 _delete(tg, cid, mid)
                 handle_callback({"data": "empty:confirm", "from": msg.get("from") or {},
