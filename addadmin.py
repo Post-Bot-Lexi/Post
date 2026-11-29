@@ -115,22 +115,26 @@ def _chat_picker():
     # Chat selection is only a locator. Actual promotion and rights validation
     # are performed by the configured MTProto user account.
     return {
-        "keyboard": [[{
-            "text": "channel",
-            "request_chat": {
-                "request_id": _CHANNEL_REQUEST_ID,
-                "chat_is_channel": True,
-            },
-        }, {
-            "text": "group",
-            "request_chat": {
-                "request_id": _GROUP_REQUEST_ID,
-                "chat_is_channel": False,
-            },
-        }]],
+        "keyboard": [
+            [{
+                "text": "channel",
+                "request_chat": {
+                    "request_id": _CHANNEL_REQUEST_ID,
+                    "chat_is_channel": True,
+                },
+            }, {
+                "text": "group",
+                "request_chat": {
+                    "request_id": _GROUP_REQUEST_ID,
+                    "chat_is_channel": False,
+                },
+            }],
+            [{"text": "Confirm"}],
+        ],
         "resize_keyboard": True,
-        "one_time_keyboard": True,
+        "one_time_keyboard": False,
     }
+
 
 def _promote_all(uid, tg, state):
     # Promotion is exclusively performed through the logged-in MTProto account.
@@ -141,16 +145,74 @@ def _promote_all(uid, tg, state):
         return ["MTProto promotion module is unavailable: {}".format(str(exc)[:180])]
     targets = list(dict.fromkeys((state.get("user_ids") or []) + (state.get("bot_ids") or [])))
     bot_ids = set(state.get("bot_ids") or [])
-    try:
-        report = promote_accounts(
-            chat_id=int(state["chat_id"]),
-            target_names=targets,
-            bot_names=bot_ids,
-            user_refs=state.get("user_refs") or {},
+    destinations = list(state.get("chat_targets") or [])
+    if not destinations and state.get("chat_id"):
+        destinations = [{
+            "chat_id": state["chat_id"],
+            "chat_title": state.get("chat_title") or "Selected chat",
+        }]
+    results = []
+    for destination in destinations:
+        title = str(destination.get("chat_title") or destination.get("chat_id") or "Selected chat")
+        try:
+            report = promote_accounts(
+                chat_id=int(destination.get("chat_id") or destination.get("id")),
+                target_names=targets,
+                bot_names=bot_ids,
+                user_refs=state.get("user_refs") or {},
+            )
+            results.append("{}:\n{}".format(
+                title, "\n".join(report or ["No promotion results returned."]),
+            ))
+        except Exception as exc:
+            results.append("{}:\nMTProto promotion process stopped: {}".format(
+                title, str(exc)[:220],
+            ))
+    return results or ["No destination chats were selected."]
+
+
+def _confirm_destinations(tg, uid, state):
+    destinations = list(state.get("chat_targets") or [])
+    if not destinations and state.get("chat_id"):
+        destinations = [{
+            "chat_id": int(state["chat_id"]),
+            "chat_type": state.get("chat_type") or "chat",
+            "chat_title": state.get("chat_title") or "Selected chat",
+        }]
+    if not destinations:
+        _send(
+            tg, uid,
+            "Select at least one channel or group before confirming.",
+            _chat_picker(),
         )
-    except Exception as exc:
-        return ["MTProto promotion process stopped: {}".format(str(exc)[:220])]
-    return list(report or ["No promotion results returned."])
+        return True
+
+    state["chat_targets"] = destinations
+    state["chat_id"] = int(destinations[0].get("chat_id") or destinations[0].get("id"))
+    state["chat_type"] = str(destinations[0].get("chat_type") or "chat")
+    state["chat_title"] = str(destinations[0].get("chat_title") or "Selected chat")
+    state["step"] = "confirm"
+    all_ids = (state.get("user_ids") or []) + (state.get("bot_ids") or [])
+    names = ", ".join("@" + str(value).lstrip("@") for value in all_ids)
+    destination_lines = [
+        "{}. {} ({})".format(
+            index,
+            str(item.get("chat_title") or item.get("chat_id") or "Selected chat"),
+            str(item.get("chat_type") or "chat"),
+        )
+        for index, item in enumerate(destinations, 1)
+    ]
+    _send(
+        tg, uid,
+        "Review before promoting:\nDestinations:\n{}\nUsernames: {}\n\n"
+        "MTProto will grant the permissions your logged-in account is authorized to delegate. "
+        "Tap Confirm to continue or Cancel to stop.".format(
+            "\n".join(destination_lines), names,
+        ),
+        {"keyboard": [["Confirm", "Cancel"]], "resize_keyboard": True, "one_time_keyboard": True},
+    )
+    return True
+
 
 def handle_message(msg, tg, is_admin, admin_ids):
     chat = msg.get("chat") or {}
@@ -220,6 +282,10 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _remove(tg, cid, mid)
             return True
 
+        if state.get("step") == "chat_picker" and _normalize_action_text(text) == "confirm":
+            _remove(tg, cid, mid)
+            return _confirm_destinations(tg, uid, state)
+
         if state.get("step") == "recipients":
             try:
                 names, unresolved = _parse_recipients(text, tg)
@@ -236,7 +302,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
             state["user_refs"] = {}
             state["unresolved"] = []
             state["step"] = "chat_picker"
-            _send(tg, uid, "Select the channel or group where these usernames should become administrators. The MTProto account will perform the promotion.", _chat_picker())
+            state.setdefault("chat_targets", [])
+            _send(tg, uid, "Select one or more channels or groups where these usernames should become administrators, then tap Confirm.", _chat_picker())
             _remove(tg, cid, mid)
             return True
 
@@ -260,19 +327,18 @@ def handle_message(msg, tg, is_admin, admin_ids):
             # selected chat is still valid as a locator; MTProto verifies access
             # and administrator rights at execution time.
             selected_type = actual if info.get("ok") else ("channel" if expected == "channel" else "supergroup")
-            state.update({
-                "step": "confirm",
+            selected = {
                 "chat_id": selected_id,
                 "chat_type": selected_type,
                 "chat_title": str(target.get("title") or target.get("username") or "Selected chat ({})".format(selected_id)),
-            })
-            all_ids = (state.get("user_ids") or []) + (state.get("bot_ids") or [])
-            names = ", ".join("@" + str(value).lstrip("@") for value in all_ids)
+            }
+            destinations = state.setdefault("chat_targets", [])
+            if not any(int(item.get("chat_id") or 0) == selected_id for item in destinations):
+                destinations.append(selected)
             _send(
                 tg, uid,
-                "Review before promoting:\nChat: {}\nUsernames: {}\n\nMTProto will grant the permissions your logged-in account is authorized to delegate. "
-                "Tap Confirm to continue or Cancel to stop.".format(state["chat_title"], names),
-                {"keyboard": [["Confirm", "Cancel"]], "resize_keyboard": True, "one_time_keyboard": True},
+                "{} destination(s) selected. Add another channel/group or tap Confirm.".format(len(destinations)),
+                _chat_picker(),
             )
             _remove(tg, cid, mid)
             return True

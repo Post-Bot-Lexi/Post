@@ -163,6 +163,15 @@ async def _collect_for_bot(client, bot, assigned, status_callback):
     raise RuntimeError(str(last_error or f"{bot}: collection failed"))
 
 
+async def _forward_range_message(client, destination, source, message_id):
+    """Forward an ID from its source peer to a helper bot chat."""
+    return await client.forward_messages(
+        destination,
+        int(message_id),
+        from_peer=source,
+    )
+
+
 async def _wait_generation(client, bot, expected, started_at, links_channel):
     deadline = time.monotonic() + max(180, expected * 30)
     while time.monotonic() < deadline:
@@ -260,7 +269,7 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
                 sent_at = sent_at_by_bot[bot]
             try:
                 for source_message_id in assigned:
-                    await client.forward_messages(bot, source_message_id)
+                    await _forward_range_message(client, bot, source, source_message_id)
                     await asyncio.sleep(0.12)
                 panel, actual = await _find_count_panel(client, bot, sent_at, expected)
                 if panel is None or actual != expected:

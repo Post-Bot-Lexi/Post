@@ -1,9 +1,28 @@
+import asyncio
 import unittest
 from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
 import anime
 import anime_autolinks
+
+
+class AnimeAutoLinkDistributionTests(unittest.TestCase):
+    def test_range_distribution_forwards_source_ids_with_their_source_peer(self):
+        source_peer = object()
+        calls = []
+
+        class FakeClient:
+            async def forward_messages(self, destination, message_id, from_peer=None):
+                calls.append((destination, message_id, from_peer))
+                return "forwarded"
+
+        result = asyncio.run(
+            anime_autolinks._forward_range_message(FakeClient(), "HelperBot", source_peer, 321)
+        )
+
+        self.assertEqual(result, "forwarded")
+        self.assertEqual(calls, [("HelperBot", 321, source_peer)])
 
 
 class AnimeRangeApprovalTests(unittest.TestCase):
