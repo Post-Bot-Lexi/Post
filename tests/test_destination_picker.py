@@ -12,6 +12,14 @@ class DestinationPickerTests(unittest.TestCase):
             [["CHANNEL", "GROUP"], ["CONFIRM"]],
         )
         self.assertFalse(keyboard["one_time_keyboard"])
+        self.assertEqual(
+            keyboard["keyboard"][0][0]["request_chat"]["user_administrator_rights"],
+            {"can_manage_chat": True},
+        )
+        self.assertEqual(
+            keyboard["keyboard"][0][1]["request_chat"]["user_administrator_rights"],
+            {"can_manage_chat": True},
+        )
         self.assertEqual(destination_picker.selected_kind(state, 123), "channel")
         self.assertEqual(destination_picker.selected_kind(state, 124), "group")
 

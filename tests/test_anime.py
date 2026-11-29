@@ -198,33 +198,30 @@ class AnimeCountTests(unittest.TestCase):
         uid = 12345
         calls = []
         active = {
-            "step": "queue_confirm", "prompt_ids": [88],
+            "step": "queue_confirm", "queue_mode": True, "prompt_ids": [88],
             "animeT_starter_messages": [{"chat_id": uid, "message_id": 101}],
         }
-        queued = [{
-            "animeT_starter_messages": [{"chat_id": uid, "message_id": 202}],
-        }]
         anime._STATES[uid] = active
-        anime._ANIME_TASK_QUEUES[uid] = queued
         def fake_tg(method, payload):
             calls.append((method, payload))
             return {"ok": True, "result": {"message_id": 99}}
         try:
-            handled = anime.handle_message(
-                {"chat": {"id": uid, "type": "private"}, "from": {"id": uid},
-                 "message_id": 90, "text": "/cancel"},
-                fake_tg, lambda user_id: True, {uid},
-            )
+            with patch.object(anime, "_anime_queue_delete_starters", return_value=True) as cleanup_queued_starters, \
+                 patch.object(anime, "_anime_queue_clear", return_value=True):
+                handled = anime.handle_message(
+                    {"chat": {"id": uid, "type": "private"}, "from": {"id": uid},
+                     "message_id": 90, "text": "/cancel"},
+                    fake_tg, lambda user_id: True, {uid},
+                )
             self.assertTrue(handled)
             deleted = [p["message_id"] for m, p in calls if m == "deleteMessage"]
             self.assertIn(101, deleted)
-            self.assertIn(202, deleted)
+            self.assertNotIn(202, deleted)
+            cleanup_queued_starters.assert_called_once_with(fake_tg, uid)
             self.assertNotIn(uid, anime._STATES)
-            self.assertNotIn(uid, anime._ANIME_TASK_QUEUES)
             self.assertTrue(any(m == "sendMessage" and p.get("text") == "Anime process cancelled." for m, p in calls))
         finally:
             anime._STATES.pop(uid, None)
-            anime._ANIME_TASK_QUEUES.pop(uid, None)
 
     def test_partial_destination_delivery_stops_anime_before_next_round(self):
         state = {
@@ -1029,16 +1026,90 @@ class AnimeButtonLabelPreservationTests(unittest.TestCase):
         self.assertEqual(post, {"text": "Episode text"})
 
 
+class FakeAnimeQueueCursor(list):
+    def sort(self, key, direction):
+        self[:] = sorted(self, key=lambda record: record.get(key, 0), reverse=direction < 0)
+        return self
+
+
+class FakeAnimeQueueCollection:
+    def __init__(self):
+        self.headers = {}
+        self.items = {}
+        self.database = self
+        self.name = "anime_task_queues"
+
+    def __getitem__(self, name):
+        return self
+
+    def create_index(self, *args, **kwargs):
+        return None
+
+    def find_one(self, query, sort=None):
+        if "uid" not in query:
+            return self.headers.get(query["_id"])
+        records = [
+            record for record in self.items.values()
+            if all(record.get(key) == value for key, value in query.items())
+        ]
+        if sort and records:
+            key, direction = sort[0]
+            records.sort(key=lambda record: record.get(key, 0), reverse=direction < 0)
+        return dict(records[0]) if records else None
+
+    def find_one_and_update(self, query, update, **kwargs):
+        header = self.headers.setdefault(query["_id"], {"_id": query["_id"]})
+        for key, value in update.get("$inc", {}).items():
+            header[key] = int(header.get(key) or 0) + value
+        return dict(header)
+
+    def find(self, query, projection=None):
+        return FakeAnimeQueueCursor([
+            dict(record) for record in self.items.values()
+            if record.get("uid") == query["uid"]
+        ])
+
+    def count_documents(self, query):
+        return sum(record.get("uid") == query["uid"] for record in self.items.values())
+
+    def update_one(self, query, update, upsert=False):
+        is_item = (
+            "uid" in query
+            or any(key in update.get("$set", {}) for key in ("uid", "sequence", "task"))
+        )
+        if not is_item:
+            header = self.headers.setdefault(query["_id"], {"_id": query["_id"]})
+            for key, value in update.get("$set", {}).items():
+                header[key] = value
+            for key in update.get("$unset", {}):
+                header.pop(key, None)
+            return SimpleNamespace(matched_count=1)
+        item = self.items.setdefault(query["_id"], {"_id": query["_id"]})
+        item.update(update.get("$set", {}))
+        return SimpleNamespace(matched_count=1)
+
+    def delete_one(self, query):
+        if "uid" not in query:
+            found = self.headers.pop(query["_id"], None)
+        else:
+            found = self.items.pop(query["_id"], None)
+        return SimpleNamespace(deleted_count=int(found is not None))
+
+    def delete_many(self, query):
+        ids = [key for key, record in self.items.items() if record.get("uid") == query["uid"]]
+        for key in ids:
+            del self.items[key]
+        return SimpleNamespace(deleted_count=len(ids))
+
+
 class AnimeTQueueTests(unittest.TestCase):
     def setUp(self):
-        anime._ANIME_TASK_QUEUES.clear()
         anime._ANIME_QUEUE_RUNNING.clear()
         anime._ANIME_QUEUE_TOTALS.clear()
         anime._ANIME_QUEUE_PANEL_IDS.clear()
         anime._STATES.clear()
 
     def tearDown(self):
-        anime._ANIME_TASK_QUEUES.clear()
         anime._ANIME_QUEUE_RUNNING.clear()
         anime._ANIME_QUEUE_TOTALS.clear()
         anime._ANIME_QUEUE_PANEL_IDS.clear()
@@ -1053,12 +1124,11 @@ class AnimeTQueueTests(unittest.TestCase):
             calls.append((method, payload))
             return {"ok": True, "result": {"message_id": 99}}
         with patch.object(anime, "_persist_state", return_value=True), \
-             patch.object(anime, "_anime_queue_load", return_value=[]), \
-             patch.object(anime, "_anime_queue_persist", return_value=True), \
+             patch.object(anime, "_anime_queue_count", return_value=0), \
+             patch.object(anime, "_anime_queue_append", return_value=True) as append, \
              patch.object(anime, "_cleanup_prompt"):
             anime._anime_queue_save_task(tg, uid, state)
-        queue = anime._ANIME_TASK_QUEUES[uid]
-        self.assertEqual(len(queue), 1)
+        queue = [append.call_args.args[1]]
         self.assertEqual(queue[0]["posts"][0]["text"], "First")
         self.assertFalse(queue[0]["queue_mode"])
         self.assertEqual(anime._STATES[uid]["step"], "queue_confirm")
@@ -1078,37 +1148,21 @@ class AnimeTQueueTests(unittest.TestCase):
 
     def test_queue_enforces_maximum_of_100_processes(self):
         uid = 12345
-        anime._ANIME_TASK_QUEUES[uid] = [{"posts": []}] * 100
         state = {"step": "links", "queue_mode": True, "posts": [{"text": "Extra"}], "prompt_ids": []}
         with patch.object(anime, "_persist_state", return_value=True), \
-             patch.object(anime, "_anime_queue_persist", return_value=True), \
+             patch.object(anime, "_anime_queue_count", return_value=100), \
              patch.object(anime, "_cleanup_prompt"):
             handled = anime._anime_queue_save_task(lambda m, p: {"ok": True}, uid, state)
         self.assertTrue(handled)
-        self.assertEqual(len(anime._ANIME_TASK_QUEUES[uid]), 100)
         self.assertEqual(state["step"], "queue_confirm")
 
     def test_queue_runner_invokes_tasks_sequentially(self):
         uid = 12345
-        class FakeCollection:
-            def __init__(self):
-                self.records = {}
-
-            def update_one(self, query, update, upsert=False):
-                self.records[query["_id"]] = dict(update["$set"])
-
-            def find_one(self, query):
-                return self.records.get(query["_id"])
-
-            def delete_one(self, query):
-                self.records.pop(query["_id"], None)
-
-        collection = FakeCollection()
-        anime._ANIME_TASK_QUEUES[uid] = [
+        queue = [
             {"mode": "single", "animeT_task_id": "task-a", "posts": [{"text": "A"}]},
             {"mode": "single", "animeT_task_id": "task-b", "posts": [{"text": "B"}]},
         ]
-        anime._ANIME_QUEUE_TOTALS[uid] = 2
+        collection = FakeAnimeQueueCollection()
         order = []
 
         def fake_send_round(tg, user_id, state):
@@ -1118,84 +1172,116 @@ class AnimeTQueueTests(unittest.TestCase):
         with patch.object(anime, "_send_round", side_effect=fake_send_round), \
              patch.object(anime, "_persist_state", return_value=True), \
              patch.object(anime, "_anime_queue_collection", return_value=collection), \
+             patch.object(anime, "_anime_queue_items_collection", return_value=collection), \
              patch.object(anime, "_cleanup_prompt"), \
              patch.object(anime, "_delete_saved_state"):
+            for task in queue:
+                self.assertTrue(anime._anime_queue_append(uid, task))
+            self.assertTrue(anime._anime_queue_append(uid, queue[0]))
+            self.assertEqual(anime._anime_queue_count(uid), 2)
+            self.assertEqual(
+                sorted(record["sequence"] for record in collection.items.values()),
+                [1, 2],
+            )
             anime._anime_queue_run_next(lambda m, p: {"ok": True}, uid)
 
         self.assertEqual(order, ["A", "B"])
-        self.assertNotIn(uid, anime._ANIME_TASK_QUEUES)
         self.assertNotIn(uid, anime._ANIME_QUEUE_RUNNING)
 
-    def test_queue_load_recovers_tasks_after_process_memory_is_cleared(self):
-        class FakeCollection:
-            def __init__(self):
-                self.records = {}
+    def test_queue_head_recovers_after_process_memory_is_cleared(self):
+        collection = FakeAnimeQueueCollection()
+        queued = {"animeT_task_id": "saved-task", "posts": [{"text": "Saved task"}], "source_first_id": 10}
+        with patch.object(anime, "_anime_queue_collection", return_value=collection), \
+             patch.object(anime, "_anime_queue_items_collection", return_value=collection):
+            self.assertTrue(anime._anime_queue_append(12345, queued))
+            self.assertEqual(anime._anime_queue_count(12345), 1)
+            self.assertEqual(anime._anime_queue_peek(12345), queued)
 
-            def update_one(self, query, update, upsert=False):
-                self.records[query["_id"]] = dict(update["$set"])
+    def test_legacy_queue_is_migrated_to_ordered_task_documents(self):
+        uid = 12350
+        collection = FakeAnimeQueueCollection()
+        collection.headers[str(uid)] = {
+            "_id": str(uid),
+            "tasks": [
+                {"animeT_task_id": "first", "posts": [{"text": "A"}]},
+                {"animeT_task_id": "second", "posts": [{"text": "B"}]},
+            ],
+        }
+        with patch.object(anime, "_anime_queue_collection", return_value=collection), \
+             patch.object(anime, "_anime_queue_items_collection", return_value=collection):
+            self.assertEqual(anime._anime_queue_count(uid), 2)
+            self.assertEqual(
+                [anime._anime_queue_peek(uid)["animeT_task_id"],
+                 collection.items[f"{uid}:second"]["task"]["animeT_task_id"]],
+                ["first", "second"],
+            )
+        self.assertNotIn("tasks", collection.headers[str(uid)])
 
-            def find_one(self, query):
-                return self.records.get(query["_id"])
-
-        collection = FakeCollection()
-        queued = [{"posts": [{"text": "Saved task"}], "source_first_id": 10}]
-        with patch.object(anime, "_anime_queue_collection", return_value=collection):
-            self.assertTrue(anime._anime_queue_persist(12345, queued))
-            anime._ANIME_TASK_QUEUES.clear()
-            self.assertEqual(anime._anime_queue_load(12345), queued)
+    def test_cancel_cleanup_reads_starter_references_without_loading_queue_snapshots(self):
+        uid = 12352
+        collection = FakeAnimeQueueCollection()
+        collection.items = {
+            "12352:first": {
+                "_id": "12352:first", "uid": uid,
+                "task": {"animeT_starter_messages": [{"chat_id": uid, "message_id": 201}]},
+            },
+            "12352:second": {
+                "_id": "12352:second", "uid": uid,
+                "task": {"animeT_starter_messages": [{"chat_id": uid, "message_id": 202}]},
+            },
+        }
+        deleted = []
+        with patch.object(anime, "_anime_queue_items_collection", return_value=collection), \
+             patch.object(anime, "_anime_queue_migrate_legacy", return_value=True), \
+             patch.object(anime, "_animeT_delete_starters", side_effect=lambda tg, user_id, task: deleted.extend(
+                 item["message_id"] for item in task.get("animeT_starter_messages", [])
+             )):
+            self.assertTrue(anime._anime_queue_delete_starters(lambda m, p: {"ok": True}, uid))
+        self.assertEqual(deleted, [201, 202])
 
     def test_active_task_remains_persisted_until_it_finishes(self):
-        class FakeCollection:
-            def __init__(self):
-                self.records = {}
-
-            def update_one(self, query, update, upsert=False):
-                self.records[query["_id"]] = dict(update["$set"])
-
-            def find_one(self, query):
-                return self.records.get(query["_id"])
-
-            def delete_one(self, query):
-                self.records.pop(query["_id"], None)
-
         uid = 12346
-        collection = FakeCollection()
+        collection = FakeAnimeQueueCollection()
         task = {"mode": "single", "animeT_task_id": "task-durable", "posts": [{"text": "Durable"}]}
-        anime._ANIME_TASK_QUEUES[uid] = [task]
-        anime._ANIME_QUEUE_TOTALS[uid] = 1
 
         def finish_task(tg, user_id, state):
-            persisted = anime._anime_queue_load(user_id)
-            self.assertEqual(len(persisted), 1)
-            self.assertEqual(persisted[0]["posts"], task["posts"])
+            persisted = anime._anime_queue_peek(user_id)
+            self.assertEqual(persisted["posts"], task["posts"])
             self.assertEqual(collection.find_one({"_id": str(uid)})["active_task_id"], "task-durable")
             anime._anime_queue_task_finished(tg, user_id, state)
 
         with patch.object(anime, "_anime_queue_collection", return_value=collection), \
+             patch.object(anime, "_anime_queue_items_collection", return_value=collection), \
              patch.object(anime, "_send_round", side_effect=finish_task), \
              patch.object(anime, "_persist_state", return_value=True), \
              patch.object(anime, "_cleanup_prompt"), \
              patch.object(anime, "_delete_saved_state"):
+            self.assertTrue(anime._anime_queue_append(uid, task))
             anime._anime_queue_run_next(lambda method, payload: {"ok": True}, uid)
 
-        self.assertNotIn(str(uid), collection.records)
-        self.assertNotIn(uid, anime._ANIME_TASK_QUEUES)
+        self.assertNotIn(str(uid), collection.headers)
+        self.assertEqual(collection.items, {})
 
     def test_active_range_task_recovers_from_persisted_cursor(self):
         uid = 12347
         task = {
             "queue_task_active": True,
+            "animeT_task_id": "task-active",
             "step": "range_processing",
             "range_complete_episodes": [1, 2, 3],
             "range_delivery_cursor": 2,
             "animeT_queue_total": 3,
         }
         queue = [{"posts": [{"text": "Saved task"}]}]
-        with patch.object(anime, "_anime_queue_load", return_value=queue), \
+        queue[0]["animeT_task_id"] = "task-active"
+        with patch.object(anime, "_anime_queue_count", return_value=1), \
+             patch.object(anime, "_anime_queue_peek", return_value=queue[0]), \
+             patch.object(anime, "_anime_queue_collection", return_value=SimpleNamespace(
+                 find_one=lambda query: {"active_task_id": "task-active"}
+             )), \
              patch.object(anime.threading, "Thread") as thread:
             handled = anime._anime_queue_recover_active(lambda method, payload: {"ok": True}, uid, task)
         self.assertTrue(handled)
-        self.assertEqual(anime._ANIME_TASK_QUEUES[uid], queue)
         self.assertIn(uid, anime._ANIME_QUEUE_RUNNING)
         self.assertEqual(thread.call_args.kwargs["target"], anime._anime_range_delivery_worker)
         self.assertEqual(thread.call_args.kwargs["args"][-2:], ([1, 2, 3], True))
@@ -1210,19 +1296,49 @@ class AnimeTQueueTests(unittest.TestCase):
 
         uid = 12349
         task = {"animeT_task_id": "task-active", "queue_task_active": True}
-        record = {"tasks": [task], "running": True, "task_count": 1,
+        record = {"running": True, "task_count": 1,
                   "active_task_id": "task-active"}
         state = {"queue_task_active": True, "animeT_task_id": "task-active"}
         with patch.object(anime, "_anime_queue_collection", return_value=FakeCollection(record)), \
+             patch.object(anime, "_anime_queue_count", return_value=1), \
+             patch.object(anime, "_anime_queue_peek", return_value=task), \
              patch.object(anime, "_get_state", return_value=state), \
              patch.object(anime, "_anime_queue_recover_active", return_value=True) as recover:
             anime.recover_queued_tasks(lambda method, payload: {"ok": True}, lambda user_id: True, {uid})
         recover.assert_called_once()
         self.assertEqual(recover.call_args.args[1:], (uid, state))
 
+    def test_startup_does_not_replay_active_task_without_saved_progress_state(self):
+        uid = 12351
+        record = {"running": True, "active_task_id": "task-active", "task_count": 1}
+        calls = []
+
+        class FakeCollection:
+            def find_one(self, query):
+                return record
+
+        def fake_tg(method, payload):
+            calls.append((method, dict(payload)))
+            return {"ok": True, "result": {"message_id": 990}}
+
+        with patch.object(anime, "_anime_queue_collection", return_value=FakeCollection()), \
+             patch.object(anime, "_anime_queue_count", return_value=1), \
+             patch.object(anime, "_anime_queue_peek", return_value={"animeT_task_id": "task-active"}), \
+             patch.object(anime, "_get_state", return_value=None), \
+             patch.object(anime, "_persist_state", return_value=True), \
+             patch.object(anime, "_anime_queue_run_next") as run_next:
+            anime.recover_queued_tasks(fake_tg, lambda user_id: True, {uid})
+
+        self.assertTrue(anime._STATES[uid]["queue_recovery_blocked"])
+        self.assertEqual(
+            calls[0][1]["reply_markup"]["inline_keyboard"],
+            [],
+        )
+        run_next.assert_not_called()
+        anime._STATES.pop(uid, None)
+
     def test_superseding_workflow_does_not_clear_saved_queue(self):
         uid = 12348
-        anime._ANIME_TASK_QUEUES[uid] = [{"posts": [{"text": "Keep me"}]}]
         anime._STATES[uid] = {
             "step": "queue_confirm", "queue_mode": True, "animeT_process": True,
             "prompt_ids": [], "posts": [],
@@ -1237,7 +1353,6 @@ class AnimeTQueueTests(unittest.TestCase):
             )
         self.assertTrue(handled)
         clear_queue.assert_not_called()
-        self.assertEqual(anime._ANIME_TASK_QUEUES[uid][0]["posts"][0]["text"], "Keep me")
 
 
 class AnimeTStarterAndDirectLinkTrackingTests(unittest.TestCase):

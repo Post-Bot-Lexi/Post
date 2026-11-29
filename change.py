@@ -15,10 +15,10 @@ from PIL import Image
 
 _LOCK = threading.RLock()
 _STATES = {}
-_TASK_QUEUES = {}
 _TASK_QUEUE_RUNNING = set()
 _QUEUE_CLIENT = None
 _QUEUE_COLLECTION = None
+_QUEUE_ITEMS_COLLECTION = None
 _FILE_FIELDS = ("video", "document", "photo", "audio", "animation", "voice")
 
 def _queue_collection():
@@ -39,34 +39,187 @@ def _queue_collection():
         print(f"CHANGE QUEUE DB INIT ERROR: {exc}", flush=True)
         return None
 
-def _queue_persist(uid, queue, running=None, active_task_id=None):
+def _queue_items_collection():
+    global _QUEUE_ITEMS_COLLECTION
+    if _QUEUE_ITEMS_COLLECTION is not None:
+        return _QUEUE_ITEMS_COLLECTION
     collection = _queue_collection()
     if collection is None:
-        print(f"CHANGE QUEUE DB UNAVAILABLE uid={uid}; queue persistence skipped", flush=True)
+        return None
+    try:
+        _QUEUE_ITEMS_COLLECTION = collection.database["change_task_queue_items"]
+        _QUEUE_ITEMS_COLLECTION.create_index(
+            [("uid", 1), ("sequence", 1)],
+            name="change_task_queue_order",
+        )
+        return _QUEUE_ITEMS_COLLECTION
+    except Exception as exc:
+        print(f"CHANGE QUEUE ITEMS DB INIT ERROR: {exc}", flush=True)
+        return None
+
+def _queue_migrate_legacy(uid):
+    collection = _queue_collection()
+    items = _queue_items_collection()
+    if collection is None or items is None:
         return False
     try:
-        values = {"tasks": list(queue or []), "updated_at": time.time()}
-        if running is not None:
-            values["running"] = bool(running)
-        if active_task_id is not None:
-            values["active_task_id"] = str(active_task_id or "")
+        uid = int(uid)
+        record = collection.find_one({"_id": str(uid)}) or {}
+        legacy_tasks = record.get("tasks")
+        if not isinstance(legacy_tasks, list):
+            return True
+        for sequence, original_task in enumerate(legacy_tasks, 1):
+            if not isinstance(original_task, dict):
+                continue
+            task = dict(original_task)
+            task_id = str(task.get("change_task_id") or f"legacy-{sequence}")
+            task["change_task_id"] = task_id
+            items.update_one(
+                {"_id": f"{uid}:{task_id}"},
+                {"$set": {"uid": uid, "sequence": sequence, "task": task}},
+                upsert=True,
+            )
+        collection.update_one(
+            {"_id": str(uid)},
+            {
+                "$set": {
+                    "task_count": len(legacy_tasks),
+                    "next_sequence": len(legacy_tasks),
+                },
+                "$unset": {"tasks": ""},
+            },
+        )
+        return True
+    except Exception as exc:
+        print(f"CHANGE QUEUE LEGACY MIGRATION ERROR uid={uid}: {exc}", flush=True)
+        return False
+
+def _queue_count(uid):
+    items = _queue_items_collection()
+    if items is None or not _queue_migrate_legacy(uid):
+        return None
+    try:
+        return int(items.count_documents({"uid": int(uid)}))
+    except Exception as exc:
+        print(f"CHANGE QUEUE COUNT ERROR uid={uid}: {exc}", flush=True)
+        return None
+
+def _queue_peek(uid):
+    items = _queue_items_collection()
+    if items is None or not _queue_migrate_legacy(uid):
+        return None
+    try:
+        record = items.find_one({"uid": int(uid)}, sort=[("sequence", 1)])
+        task = (record or {}).get("task")
+        return dict(task) if isinstance(task, dict) else None
+    except Exception as exc:
+        print(f"CHANGE QUEUE HEAD LOAD ERROR uid={uid}: {exc}", flush=True)
+        return None
+
+def _queue_append(uid, task):
+    collection = _queue_collection()
+    items = _queue_items_collection()
+    if collection is None or items is None or not _queue_migrate_legacy(uid):
+        return False
+    try:
+        uid = int(uid)
+        saved = dict(task)
+        task_id = str(saved.get("change_task_id") or secrets.token_hex(12))
+        saved["change_task_id"] = task_id
+        item_id = f"{uid}:{task_id}"
+        if items.find_one({"_id": item_id, "uid": uid}):
+            return True
+        count = items.count_documents({"uid": uid})
+        if count >= 100:
+            return False
+        header = collection.find_one_and_update(
+            {"_id": str(uid)},
+            {"$inc": {"next_sequence": 1}},
+            upsert=True,
+            return_document=True,
+        ) or {}
+        sequence = max(1, int(header.get("next_sequence") or 1))
+        items.update_one(
+            {"_id": item_id},
+            {"$set": {"uid": uid, "sequence": sequence, "task": saved}},
+            upsert=True,
+        )
+        collection.update_one(
+            {"_id": str(uid)},
+            {"$set": {
+                "task_count": count + 1,
+                "total_count": count + 1,
+                "updated_at": time.time(),
+            }},
+            upsert=True,
+        )
+        return True
+    except Exception as exc:
+        print(f"CHANGE QUEUE APPEND ERROR uid={uid}: {exc}", flush=True)
+        return False
+
+def _queue_update_task(uid, task):
+    items = _queue_items_collection()
+    task_id = str((task or {}).get("change_task_id") or "")
+    if items is None or not task_id:
+        return False
+    try:
+        result = items.update_one(
+            {"_id": f"{int(uid)}:{task_id}", "uid": int(uid)},
+            {"$set": {"task": dict(task), "updated_at": time.time()}},
+        )
+        return getattr(result, "matched_count", 1) > 0
+    except Exception as exc:
+        print(f"CHANGE QUEUE TASK SAVE ERROR uid={uid} task={task_id}: {exc}", flush=True)
+        return False
+
+def _queue_set_status(uid, running=None, active_task_id=None, total_count=None):
+    collection = _queue_collection()
+    if collection is None:
+        return False
+    values = {"updated_at": time.time()}
+    if running is not None:
+        values["running"] = bool(running)
+    if active_task_id is not None:
+        values["active_task_id"] = str(active_task_id or "")
+    if total_count is not None:
+        values["total_count"] = int(total_count)
+    try:
         collection.update_one({"_id": str(int(uid))}, {"$set": values}, upsert=True)
         return True
     except Exception as exc:
-        print(f"CHANGE QUEUE SAVE ERROR uid={uid}: {exc}", flush=True)
+        print(f"CHANGE QUEUE STATUS SAVE ERROR uid={uid}: {exc}", flush=True)
         return False
 
-
-def _queue_progress_persist(uid, task):
+def _queue_pop(uid, task_id):
+    items = _queue_items_collection()
     collection = _queue_collection()
-    task_id = str((task or {}).get("change_task_id") or "")
-    if collection is None or not task_id:
+    if items is None or collection is None or not _queue_migrate_legacy(uid):
         return False
     try:
-        result = collection.update_one(
-            {"_id": str(int(uid)), "active_task_id": task_id},
+        result = items.delete_one({"_id": f"{int(uid)}:{str(task_id)}", "uid": int(uid)})
+        if not getattr(result, "deleted_count", 1):
+            return False
+        count = int(items.count_documents({"uid": int(uid)}))
+        collection.update_one(
+            {"_id": str(int(uid))},
+            {"$set": {"task_count": count, "active_task_id": "", "updated_at": time.time()}},
+        )
+        return True
+    except Exception as exc:
+        print(f"CHANGE QUEUE ADVANCE ERROR uid={uid}: {exc}", flush=True)
+        return False
+
+def _queue_progress_persist(uid, task):
+    items = _queue_items_collection()
+    task_id = str((task or {}).get("change_task_id") or "")
+    if items is None or not task_id:
+        return False
+    try:
+        result = items.update_one(
+            {"_id": f"{int(uid)}:{task_id}", "uid": int(uid)},
             {"$set": {
-                "tasks.0.change_delivery_cursors": dict(task.get("change_delivery_cursors") or {}),
+                "task.change_delivery_cursors": dict(task.get("change_delivery_cursors") or {}),
                 "updated_at": time.time(),
             }},
         )
@@ -75,25 +228,19 @@ def _queue_progress_persist(uid, task):
         print(f"CHANGE QUEUE CHECKPOINT ERROR uid={uid} task={task_id}: {exc}", flush=True)
         return False
 
-def _queue_restore(uid):
-    collection = _queue_collection()
-    if collection is None:
-        return []
-    try:
-        record = collection.find_one({"_id": str(int(uid))}) or {}
-        tasks = record.get("tasks") or []
-        return [dict(task) for task in tasks if isinstance(task, dict)]
-    except Exception as exc:
-        print(f"CHANGE QUEUE LOAD ERROR uid={uid}: {exc}", flush=True)
-        return []
-
 def _queue_clear(uid):
     collection = _queue_collection()
-    if collection is not None:
-        try:
-            collection.delete_one({"_id": str(int(uid))})
-        except Exception as exc:
-            print(f"CHANGE QUEUE CLEAR ERROR uid={uid}: {exc}", flush=True)
+    items = _queue_items_collection()
+    if collection is None or items is None:
+        print(f"CHANGE QUEUE DB UNAVAILABLE uid={uid}; queue clear skipped", flush=True)
+        return False
+    try:
+        items.delete_many({"uid": int(uid)})
+        collection.delete_one({"_id": str(int(uid))})
+        return True
+    except Exception as exc:
+        print(f"CHANGE QUEUE CLEAR ERROR uid={uid}: {exc}", flush=True)
+        return False
 _FIXED_DESTINATIONS = (-1003953020663, -1004430375220)
 API = "https://api.telegram.org/bot{}"
 _HTTP = requests.Session()
@@ -228,6 +375,24 @@ def _progress_prompt(tg, uid, state, text, reply_markup=None):
             return result if result.get("ok") else {"ok": True, "result": {"message_id": progress_mid}}
         print(f"CHANGE PANEL EDIT FAILED admin={uid} message_id={progress_mid}: {result}", flush=True)
     return _prompt(tg, uid, state, text, reply_markup)
+
+
+def _complete_change_task_report(tg, uid, state, text):
+    task_id = str(state.get("change_task_id") or "")
+    if not task_id:
+        return _progress_prompt(tg, uid, state, text)
+    state["change_report_text"] = str(text or "")
+    state["change_report_pending"] = True
+    if not _queue_update_task(uid, state):
+        raise _ChangeQueueCheckpointFailed("MongoDB could not save the final /changeT report before publishing it.")
+    result = _progress_prompt(tg, uid, state, text)
+    if not result.get("ok"):
+        raise _ChangeQueueCheckpointFailed("Telegram could not update the /changeT final report panel.")
+    state["change_report_pending"] = False
+    state["change_report_completed"] = True
+    if not _queue_update_task(uid, state):
+        raise _ChangeQueueCheckpointFailed("MongoDB could not confirm the completed /changeT report.")
+    return result
 
 
 def _dismiss_reply_keyboard(tg, uid):
@@ -1165,31 +1330,53 @@ def _begin_source_auto(tg, uid, state, incoming_mid=None):
     return True
 
 
-def _run_change_task_queue(uid, tg, is_admin, admin_ids, initial_report_mid=0):
+def _run_change_task_queue(uid, tg, is_admin, admin_ids):
     """Run saved /changeT ranges sequentially, keeping each task's panel as its report."""
-    queue = list(_TASK_QUEUES.pop(int(uid), []) or [])
-    if not queue:
-        queue = _queue_restore(uid)
-    if not queue:
+    queue_count = _queue_count(uid)
+    if queue_count is None:
+        tg("sendMessage", {"chat_id": int(uid), "text": "Queue storage is unavailable. No /changeT task was started; check MongoDB and retry."})
+        return
+    if not queue_count:
         tg("sendMessage", {"chat_id": int(uid), "text": "No saved /changeT tasks. Start /changeT again."})
+        return
+    collection = _queue_collection()
+    try:
+        record = (collection.find_one({"_id": str(int(uid))}) or {}) if collection is not None else {}
+    except Exception as exc:
+        print(f"CHANGE QUEUE START READ ERROR uid={uid}: {exc}", flush=True)
+        tg("sendMessage", {"chat_id": int(uid), "text": "MongoDB could not read the /changeT queue status. No task was started; check MongoDB and retry."})
+        return
+    total = max(queue_count, int(record.get("total_count") or queue_count))
+    if not _queue_set_status(uid, running=True, total_count=total):
+        tg("sendMessage", {"chat_id": int(uid), "text": "Could not mark the /changeT queue as running in MongoDB. No task was started; check MongoDB and retry."})
         return
     _TASK_QUEUE_RUNNING.add(int(uid))
     try:
-        total = len(queue)
-        for index, saved in enumerate(queue, 1):
+        while True:
+            remaining = _queue_count(uid)
+            if remaining is None:
+                tg("sendMessage", {"chat_id": int(uid), "text": "Queue storage became unavailable. Remaining tasks are still saved in MongoDB."})
+                break
+            if not remaining:
+                _queue_clear(uid)
+                tg("sendMessage", {"chat_id": int(uid), "text": "All {} /changeT tasks finished in the saved order.".format(total), "reply_markup": {"remove_keyboard": True}})
+                break
+            saved = _queue_peek(uid)
+            if saved is None:
+                tg("sendMessage", {"chat_id": int(uid), "text": "MongoDB could not load the next /changeT task. Remaining tasks were left saved."})
+                break
             task = dict(saved)
             task["change_task_id"] = str(task.get("change_task_id") or secrets.token_hex(12))
             task["change_delivery_cursors"] = dict(task.get("change_delivery_cursors") or {})
             task.pop("change_task_failed", None)
+            index = total - remaining + 1
             task.update({
                 "step": "source_last", "queue_mode": False,
                 "bot_messages": [], "count": int(task.get("count") or 0),
             })
             task.pop("destination_prompt_message_id", None)
-            queue[index - 1] = task
-            if not _queue_persist(
-                uid, queue[index - 1:], running=True,
-                active_task_id=task["change_task_id"],
+            if not _queue_update_task(uid, task) or not _queue_set_status(
+                uid, running=True, active_task_id=task["change_task_id"], total_count=total,
             ):
                 tg("sendMessage", {
                     "chat_id": int(uid),
@@ -1198,8 +1385,6 @@ def _run_change_task_queue(uid, tg, is_admin, admin_ids, initial_report_mid=0):
                 })
                 break
             report_mid = int(saved.get("change_report_message_id") or 0)
-            if not report_mid and index == 1:
-                report_mid = int(initial_report_mid or 0)
             if not report_mid:
                 initial = tg("sendMessage", {
                     "chat_id": int(uid), "text": "Task {} of {}: Processing...".format(index, total),
@@ -1207,22 +1392,25 @@ def _run_change_task_queue(uid, tg, is_admin, admin_ids, initial_report_mid=0):
                 })
                 if initial.get("ok"):
                     report_mid = int((initial.get("result") or {}).get("message_id") or 0)
-            if report_mid:
-                saved["change_report_message_id"] = report_mid
-                task["change_report_message_id"] = report_mid
-                queue[index - 1] = task
-                if not _queue_persist(
-                    uid, queue[index - 1:], running=True,
-                    active_task_id=task["change_task_id"],
-                ):
-                    tg("sendMessage", {
-                        "chat_id": int(uid),
-                        "text": "Could not save the /changeT report reference before processing. No task was started; check MongoDB and retry.",
-                        "reply_markup": {"remove_keyboard": True},
-                    })
-                    break
-                task["progress_message_id"] = report_mid
-                task["bot_messages"] = [report_mid]
+            if not report_mid:
+                _queue_set_status(uid, running=False, active_task_id="")
+                tg("sendMessage", {
+                    "chat_id": int(uid),
+                    "text": "Could not create or restore the /changeT process report panel. The task remains saved and was not started.",
+                    "reply_markup": {"remove_keyboard": True},
+                })
+                break
+            task["change_report_message_id"] = report_mid
+            if not _queue_update_task(uid, task):
+                _queue_set_status(uid, running=False, active_task_id="")
+                tg("sendMessage", {
+                    "chat_id": int(uid),
+                    "text": "Could not save the /changeT report reference before processing. No task was started; check MongoDB and retry.",
+                    "reply_markup": {"remove_keyboard": True},
+                })
+                break
+            task["progress_message_id"] = report_mid
+            task["bot_messages"] = [report_mid]
             _STATES[int(uid)] = task
             report = {"text": "Task {} of {} processing...".format(index, total), "message_id": report_mid}
             def task_tg(method, payload=None):
@@ -1237,6 +1425,32 @@ def _run_change_task_queue(uid, tg, is_admin, admin_ids, initial_report_mid=0):
                     edit_payload["message_id"] = int(report["message_id"])
                     return tg("editMessageText", edit_payload)
                 return tg(method, payload)
+            if task.get("change_report_completed"):
+                if not _queue_pop(uid, task["change_task_id"]):
+                    _queue_set_status(uid, running=False, active_task_id="")
+                    tg("sendMessage", {
+                        "chat_id": int(uid),
+                        "text": "The /changeT report was already completed, but MongoDB could not advance the queue. The report was left unchanged.",
+                    })
+                    break
+                continue
+            if task.get("change_report_pending"):
+                try:
+                    _complete_change_task_report(
+                        task_tg, uid, task, task.get("change_report_text") or "",
+                    )
+                except _ChangeQueueCheckpointFailed as exc:
+                    _queue_set_status(uid, running=False, active_task_id="")
+                    tg("sendMessage", {"chat_id": int(uid), "text": str(exc)})
+                    break
+                if not _queue_pop(uid, task["change_task_id"]):
+                    _queue_set_status(uid, running=False, active_task_id="")
+                    tg("sendMessage", {
+                        "chat_id": int(uid),
+                        "text": "The /changeT report was completed, but MongoDB could not advance the queue. The report was left unchanged.",
+                    })
+                    break
+                continue
             synthetic = {
                 "message_id": 0,
                 "from": {"id": int(uid)},
@@ -1259,26 +1473,31 @@ def _run_change_task_queue(uid, tg, is_admin, admin_ids, initial_report_mid=0):
                 else:
                     tg("sendMessage", {"chat_id": int(uid), "text": report["text"]})
             if task.get("change_task_failed"):
-                queue[index - 1] = task
-                _queue_persist(
-                    uid, queue[index - 1:], running=False, active_task_id="",
-                )
+                _queue_update_task(uid, task)
+                _queue_set_status(uid, running=False, active_task_id="")
                 tg("sendMessage", {
                     "chat_id": int(uid),
                     "text": "The /changeT task was paused with its MongoDB delivery cursor saved. Review its report before restarting.",
                     "reply_markup": {"remove_keyboard": True},
                 })
                 break
-            if not _queue_persist(uid, queue[index:], running=True, active_task_id=""):
+            if not task.get("change_report_completed"):
+                task["change_task_failed"] = True
+                _queue_update_task(uid, task)
+                _queue_set_status(uid, running=False, active_task_id="")
                 tg("sendMessage", {
                     "chat_id": int(uid),
-                    "text": "The task report is complete, but MongoDB could not update the remaining /changeT queue. Check the database before retrying to avoid duplicate processing.",
+                    "text": "The /changeT task returned without a saved final report. Its task and delivery cursor remain in MongoDB for review; the queue was paused.",
+                })
+                break
+            if not _queue_pop(uid, task["change_task_id"]):
+                _queue_set_status(uid, running=False, active_task_id="")
+                tg("sendMessage", {
+                    "chat_id": int(uid),
+                    "text": "The task report is complete, but MongoDB could not advance the /changeT queue. The completed task remains saved; inspect its report before retrying to avoid duplicates.",
                     "reply_markup": {"remove_keyboard": True},
                 })
                 break
-        else:
-            _queue_clear(uid)
-            tg("sendMessage", {"chat_id": int(uid), "text": "All {} /changeT tasks finished in the saved order.".format(total), "reply_markup": {"remove_keyboard": True}})
     finally:
         _TASK_QUEUE_RUNNING.discard(int(uid))
         _STATES.pop(int(uid), None)
@@ -1299,12 +1518,18 @@ def recover_queued_tasks(tg, is_admin, admin_ids):
             continue
         if not record.get("running"):
             continue
-        queue = _queue_restore(uid)
-        if not queue:
+        queue_count = _queue_count(uid)
+        if queue_count is None:
+            print(f"CHANGE QUEUE STARTUP RECOVERY UNAVAILABLE uid={uid}", flush=True)
+            continue
+        if not queue_count:
             print(f"CHANGE QUEUE STARTUP RECOVERY EMPTY uid={uid}", flush=True)
             continue
+        head = _queue_peek(uid)
+        if head is None:
+            print(f"CHANGE QUEUE STARTUP RECOVERY HEAD MISSING uid={uid}", flush=True)
+            continue
         active_task_id = str(record.get("active_task_id") or "")
-        head = queue[0]
         if active_task_id and str(head.get("change_task_id") or "") != active_task_id:
             print(f"CHANGE QUEUE STARTUP RECOVERY MISMATCH uid={uid}", flush=True)
             continue
@@ -1317,9 +1542,8 @@ def recover_queued_tasks(tg, is_admin, admin_ids):
                     "text": "This /changeT Multiple task was interrupted. Automatic replay is paused because its delivery cursor is not checkpointed; inspect this report before manually retrying.",
                     "reply_markup": {"remove_keyboard": True},
                 })
-            _queue_persist(uid, queue, running=False, active_task_id="")
+            _queue_set_status(uid, running=False, active_task_id="")
             continue
-        _TASK_QUEUES[uid] = queue
         _TASK_QUEUE_RUNNING.add(uid)
         threading.Thread(
             target=_run_change_task_queue,
@@ -1357,11 +1581,19 @@ def handle_message(msg, tg, is_admin, admin_ids):
             if prev:
                 _cleanup(tg, uid, prev)
             if command == "/changet":
-                queue = _queue_restore(uid)
-                if queue:
-                    _TASK_QUEUES[uid] = queue
+                queue_count = _queue_count(uid)
+                if queue_count is None:
+                    tg("sendMessage", {"chat_id": uid, "text": "Queue storage is unavailable. /changeT was not started; check MongoDB and retry."})
+                    _delete(tg, cid, mid)
+                    return True
+                if queue_count:
+                    head = _queue_peek(uid)
+                    if head is None:
+                        tg("sendMessage", {"chat_id": uid, "text": "MongoDB could not load the first saved /changeT task. The queue is unchanged; check MongoDB and retry."})
+                        _delete(tg, cid, mid)
+                        return True
                     recovery_notice = ""
-                    if (queue[0] or {}).get("change_report_message_id"):
+                    if head.get("change_report_message_id"):
                         recovery_notice = (
                             " The head task has a saved processing report from an interrupted run. "
                             "Inspect it before Start: retrying the source range may repeat messages already delivered."
@@ -1382,7 +1614,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     _progress_prompt(
                         tg, uid, state,
                         "Recovered {} saved /changeT tasks in their original order. Tap Start to resume.{}".format(
-                            len(queue), recovery_notice,
+                            queue_count, recovery_notice,
                         ),
                         markup,
                     )
@@ -1395,8 +1627,6 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 "destination_id": _FIXED_DESTINATIONS[0],
                 "queue_mode": command == "/changet",
             }
-            if command == "/changet":
-                _TASK_QUEUES[uid] = _queue_restore(uid)
             _STATES[uid] = state
             prompt = "<i>Send the new caption. Variables: {count} for numbering, {quality} for quality, {qualityd} for quality with labels like 480p [SD]. Then choose a video cover and One by One or Range. Use /cancel to stop.</i>"
             # Send plain text here: the old hand-counted entity offsets overlapped,
@@ -1426,11 +1656,15 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if not state:
             return False
         if command in {"/cancel", "/stop"} or text.lower() == "cancel":
-            _TASK_QUEUES.pop(uid, None)
-            _queue_clear(uid)
-            _cleanup(tg, uid, state, mid)
+            queue_cleared = not state.get("queue_mode") or _queue_clear(uid)
+            _cleanup(tg, uid, state, mid, keep_progress=False)
             _STATES.pop(uid, None)
-            tg("sendMessage", {"chat_id": uid, "text": "Change cancelled."})
+            text = (
+                "Change cancelled."
+                if queue_cleared
+                else "Change cancelled, but MongoDB could not clear the saved /changeT queue. Its tasks remain saved; check the database before retrying."
+            )
+            tg("sendMessage", {"chat_id": uid, "text": text})
             return True
         if command == "/reset":
             state["count"] = 0
@@ -1484,13 +1718,17 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if state.get("step") == "queue_confirm":
             choice = text.strip().lower()
             if choice in {"next process", "next"}:
-                queue = _TASK_QUEUES.setdefault(uid, _queue_restore(uid))
-                if len(queue) >= 100:
+                queue_count = _queue_count(uid)
+                if queue_count is None:
+                    _progress_prompt(tg, uid, state, "Queue storage is unavailable. Saved tasks were not changed; check MongoDB and retry.")
+                    _delete(tg, cid, mid)
+                    return True
+                if queue_count >= 100:
                     _progress_prompt(tg, uid, state, "Maximum 100 tasks reached. Tap Start to process the saved queue.")
                     _delete(tg, cid, mid)
                     return True
-                _cleanup(tg, uid, state, mid)
                 progress_mid = int(state.get("progress_message_id") or 0)
+                _cleanup(tg, uid, state, mid if mid != progress_mid else None)
                 fresh = {
                     "step": "caption", "count": 0,
                     "caption": None, "entities": [],
@@ -1498,16 +1736,18 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     "destination_id": _FIXED_DESTINATIONS[0],
                     "queue_mode": True,
                     "progress_message_id": progress_mid,
-                    "bot_messages": [progress_mid] if progress_mid else [],
+                    "bot_messages": [],
                 }
                 _STATES[uid] = fresh
-                _prompt(tg, uid, fresh, "Task {} of 100: Send the new caption. Configure this task as usual, then forward its FIRST and LAST source messages.".format(len(queue) + 1))
+                _prompt(tg, uid, fresh, "Task {} of 100: Send the new caption. Configure this task as usual, then forward its FIRST and LAST source messages.".format(queue_count + 1))
                 return True
             if choice in {"start", "done"}:
-                _TASK_QUEUES[uid] = _queue_restore(uid)
-                _cleanup(tg, uid, state, mid)
+                progress_mid = int(state.get("progress_message_id") or 0)
+                _cleanup(tg, uid, state, mid if mid != progress_mid else None)
+                if progress_mid and mid != progress_mid:
+                    _delete(tg, uid, progress_mid)
                 _STATES.pop(uid, None)
-                _run_change_task_queue(uid, tg, is_admin, admin_ids, int(state.get("progress_message_id") or 0))
+                _run_change_task_queue(uid, tg, is_admin, admin_ids)
                 return True
             _progress_prompt(tg, uid, state, "Tap Next Process to save another task, or Start to run the saved tasks in order.")
             _delete(tg, cid, mid)
@@ -1967,8 +2207,11 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 return True
             state["source_last_id"] = source_mid
             if state.get("queue_mode") and uid not in _TASK_QUEUE_RUNNING:
-                queue = _TASK_QUEUES.setdefault(uid, _queue_restore(uid))
-                if len(queue) >= 100:
+                queue_count = _queue_count(uid)
+                if queue_count is None:
+                    _progress_prompt(tg, uid, state, "Task was not saved because queue storage is unavailable. Nothing was queued; check MongoDB and retry the LAST forward.")
+                    return True
+                if queue_count >= 100:
                     _progress_prompt(tg, uid, state, "Maximum 100 tasks reached. Tap Start to process the saved queue.")
                     _delete(tg, cid, mid)
                     return True
@@ -1979,22 +2222,35 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 task["step"] = "source_last"
                 task["queue_mode"] = False
                 task["change_task_id"] = str(task.get("change_task_id") or secrets.token_hex(12))
+                state["change_task_id"] = task["change_task_id"]
                 task["change_delivery_cursors"] = {}
                 task["bot_messages"] = []
                 task.pop("progress_message_id", None)
                 task.pop("destination_prompt_message_id", None)
-                candidate_queue = queue + [task]
-                if not _queue_persist(uid, candidate_queue):
+                report_mid = int(state.get("progress_message_id") or 0)
+                if not report_mid:
+                    _progress_prompt(tg, uid, state, "Task was not saved because its persistent process panel is missing. Restart /changeT and retry.")
+                    return True
+                task["change_report_message_id"] = report_mid
+                if not _queue_append(uid, task):
                     _progress_prompt(tg, uid, state, "Task was not saved because MongoDB is unavailable. Nothing was queued; check the database and retry the LAST forward.")
                     return True
-                queue.append(task)
                 _cleanup(tg, uid, state, mid)
-                state["step"] = "queue_confirm"
+                _progress_prompt(tg, uid, state, "Task {} saved. This panel will show its processing status and final report.".format(queue_count + 1))
+                control_state = {
+                    "step": "queue_confirm",
+                    "count": 0,
+                    "bot_messages": [],
+                    "destination_ids": list(_FIXED_DESTINATIONS),
+                    "destination_id": _FIXED_DESTINATIONS[0],
+                    "queue_mode": True,
+                }
+                _STATES[uid] = control_state
                 markup = {"inline_keyboard": [[
                     {"text": "Next Process", "callback_data": "change:queue:next"},
                     {"text": "Start", "callback_data": "change:queue:start"},
                 ]]}
-                _prompt(tg, uid, state, "Task {} saved in sequence. Next Process adds another task; Start runs the saved queue in order.".format(len(queue)), markup)
+                _prompt(tg, uid, control_state, "Task {} saved in sequence. Next Process adds another task; Start runs the saved queue in order.".format(queue_count + 1), markup)
                 return True
             token = os.getenv("BOT_TOKEN", "").strip()
             if not token:
@@ -2016,7 +2272,10 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     )
                     if scan_errors:
                         report += "\nRange scan stopped: " + " | ".join(scan_errors[:2])
-                    _progress_prompt(tg, uid, state, report)
+                    _complete_change_task_report(tg, uid, state, report)
+                except _ChangeQueueCheckpointFailed as exc:
+                    state["change_task_failed"] = True
+                    tg("sendMessage", {"chat_id": uid, "text": str(exc)})
                 except Exception as exc:
                     state["change_task_failed"] = True
                     _progress_prompt(tg, uid, state, "Multiple Quality range failed: " + str(exc)[:250])
@@ -2171,7 +2430,10 @@ def handle_message(msg, tg, is_admin, admin_ids):
                         summary += "\nCurrent Quality Progress: " + " | ".join(stages)
                     if outcome["errors"]:
                         summary += "\nErrors: " + " | ".join(outcome["errors"][:2])
-                _progress_prompt(tg, uid, state, summary)
+                _complete_change_task_report(tg, uid, state, summary)
+            except _ChangeQueueCheckpointFailed as exc:
+                state["change_task_failed"] = True
+                tg("sendMessage", {"chat_id": uid, "text": str(exc)})
             except Exception as exc:
                 state["change_task_failed"] = True
                 _prompt(tg, uid, state, "⚠️ Error while processing the range: " + str(exc)[:250])

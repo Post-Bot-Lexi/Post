@@ -4,6 +4,94 @@ from unittest.mock import patch
 import change
 
 
+class FakeMongoResult:
+    def __init__(self, matched_count=1, deleted_count=1):
+        self.matched_count = matched_count
+        self.deleted_count = deleted_count
+
+
+class FakeMongoCursor(list):
+    def sort(self, key, direction):
+        self[:] = sorted(self, key=lambda record: record.get(key, 0), reverse=direction < 0)
+        return self
+
+
+class FakeQueueCollection:
+    def __init__(self):
+        self.headers = {}
+        self.items = {}
+        self.database = self
+        self.name = "change_task_queues"
+
+    def __getitem__(self, name):
+        return self
+
+    def create_index(self, *args, **kwargs):
+        return None
+
+    def find_one(self, query, sort=None):
+        if "uid" not in query:
+            return self.headers.get(query["_id"])
+        records = [
+            record for record in self.items.values()
+            if all(record.get(key) == value for key, value in query.items())
+        ]
+        if sort and records:
+            key, direction = sort[0]
+            records.sort(key=lambda record: record.get(key, 0), reverse=direction < 0)
+        return dict(records[0]) if records else None
+
+    def find_one_and_update(self, query, update, **kwargs):
+        header = self.headers.setdefault(query["_id"], {"_id": query["_id"]})
+        for key, value in update.get("$inc", {}).items():
+            header[key] = int(header.get(key) or 0) + value
+        return dict(header)
+
+    def find(self, query, projection=None):
+        if "uid" in query:
+            return FakeMongoCursor([
+                dict(record) for record in self.items.values()
+                if record.get("uid") == query["uid"]
+            ])
+        return FakeMongoCursor([])
+
+    def count_documents(self, query):
+        return sum(record.get("uid") == query["uid"] for record in self.items.values())
+
+    def update_one(self, query, update, upsert=False):
+        is_item = (
+            "uid" in query
+            or any(key in update.get("$set", {}) for key in ("uid", "sequence", "task"))
+        )
+        if not is_item:
+            header = self.headers.setdefault(query["_id"], {"_id": query["_id"]})
+            for key, value in update.get("$set", {}).items():
+                header[key] = value
+            for key in update.get("$unset", {}):
+                header.pop(key, None)
+            for key, value in update.get("$inc", {}).items():
+                header[key] = int(header.get(key) or 0) + value
+            return FakeMongoResult()
+        item = self.items.setdefault(query["_id"], {"_id": query["_id"]})
+        for key, value in update.get("$set", {}).items():
+            if key.startswith("task."):
+                item.setdefault("task", {})[key[5:]] = value
+            else:
+                item[key] = value
+        return FakeMongoResult()
+
+    def delete_one(self, query):
+        if "uid" not in query:
+            return FakeMongoResult(deleted_count=int(self.headers.pop(query["_id"], None) is not None))
+        return FakeMongoResult(deleted_count=int(self.items.pop(query["_id"], None) is not None))
+
+    def delete_many(self, query):
+        ids = [key for key, record in self.items.items() if record.get("uid") == query["uid"]]
+        for key in ids:
+            del self.items[key]
+        return FakeMongoResult(deleted_count=len(ids))
+
+
 class ChangePersistentPromptTests(unittest.TestCase):
     def test_failed_prompt_edit_surfaces_error_without_replacing_panel(self):
         calls = []
@@ -97,7 +185,7 @@ class ChangePanelRegressionTests(unittest.TestCase):
             return {"ok": True, "result": {"message_id": payload.get("message_id", 99)}}
 
         try:
-            with patch.object(change, "_queue_persist", return_value=True):
+            with patch.object(change, "_queue_count", return_value=1):
                 handled = change.handle_message(
                     {"chat": {"id": uid, "type": "private"}, "from": {"id": uid},
                      "message_id": 90, "text": "Next Process"},
@@ -105,7 +193,9 @@ class ChangePanelRegressionTests(unittest.TestCase):
                 )
             self.assertTrue(handled)
             self.assertEqual(change._STATES[uid]["step"], "caption")
+            self.assertEqual(change._STATES[uid]["progress_message_id"], 77)
             self.assertTrue(any(method == "editMessageText" and payload.get("message_id") == 77
+                                and "Task 2 of 100" in payload.get("text", "")
                                 for method, payload in calls))
         finally:
             change._STATES.pop(uid, None)
@@ -1121,58 +1211,57 @@ class FixedChangeDestinationTests(unittest.TestCase):
 
 class ChangeTaskQueueTests(unittest.TestCase):
     def tearDown(self):
-        change._TASK_QUEUES.clear()
         change._TASK_QUEUE_RUNNING.clear()
         for uid in (70101, 70102):
             change._STATES.pop(uid, None)
 
-    def test_changeT_queue_restores_tasks_from_durable_storage(self):
-        class FakeCollection:
-            def __init__(self):
-                self.records = {}
-
-            def update_one(self, query, update, upsert=False):
-                self.records[query["_id"]] = dict(update["$set"])
-
-            def find_one(self, query):
-                return self.records.get(query["_id"])
-
+    def test_changeT_queue_head_restores_from_durable_storage(self):
         uid = 70105
-        collection = FakeCollection()
-        tasks = [{"source_chat_id": -1001, "source_first_id": 10, "source_last_id": 20}]
-        with patch.object(change, "_queue_collection", return_value=collection):
-            self.assertTrue(change._queue_persist(uid, tasks))
-            change._TASK_QUEUES.clear()
-            self.assertEqual(change._queue_restore(uid), tasks)
+        collection = FakeQueueCollection()
+        task = {"change_task_id": "saved-task", "source_chat_id": -1001,
+                "source_first_id": 10, "source_last_id": 20}
+        with patch.object(change, "_queue_collection", return_value=collection), \
+             patch.object(change, "_queue_items_collection", return_value=collection):
+            self.assertTrue(change._queue_append(uid, task))
+            self.assertEqual(change._queue_count(uid), 1)
+            self.assertEqual(change._queue_peek(uid), task)
+
+    def test_changeT_legacy_queue_is_migrated_to_ordered_task_documents(self):
+        uid = 70110
+        collection = FakeQueueCollection()
+        collection.headers[str(uid)] = {
+            "_id": str(uid),
+            "tasks": [
+                {"change_task_id": "first", "source_first_id": 1},
+                {"change_task_id": "second", "source_first_id": 2},
+            ],
+        }
+        with patch.object(change, "_queue_collection", return_value=collection), \
+             patch.object(change, "_queue_items_collection", return_value=collection):
+            self.assertEqual(change._queue_count(uid), 2)
+            self.assertEqual(change._queue_peek(uid)["change_task_id"], "first")
+        self.assertNotIn("tasks", collection.headers[str(uid)])
+        self.assertEqual(
+            sorted(record["sequence"] for record in collection.items.values()),
+            [1, 2],
+        )
 
     def test_changeT_delivery_cursor_is_saved_in_mongo(self):
-        class FakeCollection:
-            def __init__(self):
-                self.record = {
-                    "active_task_id": "task-1",
-                    "tasks": [{"change_task_id": "task-1"}],
-                }
-
-            def update_one(self, query, update):
-                if query["active_task_id"] != self.record["active_task_id"]:
-                    return type("Result", (), {"matched_count": 0})()
-                self.record["tasks"][0]["change_delivery_cursors"] = (
-                    update["$set"]["tasks.0.change_delivery_cursors"]
-                )
-                return type("Result", (), {"matched_count": 1})()
-
         uid = 70106
-        collection = FakeCollection()
+        collection = FakeQueueCollection()
         task = {
             "change_task_id": "task-1",
             "change_delivery_cursors": {
                 "-1001": {"message_id": 25, "copied": 12},
             },
         }
-        with patch.object(change, "_queue_collection", return_value=collection):
+        collection.items[f"{uid}:task-1"] = {
+            "_id": f"{uid}:task-1", "uid": uid, "task": {"change_task_id": "task-1"},
+        }
+        with patch.object(change, "_queue_items_collection", return_value=collection):
             self.assertTrue(change._queue_progress_persist(uid, task))
         self.assertEqual(
-            collection.record["tasks"][0]["change_delivery_cursors"],
+            collection.items[f"{uid}:task-1"]["task"]["change_delivery_cursors"],
             task["change_delivery_cursors"],
         )
 
@@ -1188,7 +1277,8 @@ class ChangeTaskQueueTests(unittest.TestCase):
                 }
 
         with patch.object(change, "_queue_collection", return_value=FakeCollection()), \
-             patch.object(change, "_queue_restore", return_value=queued), \
+             patch.object(change, "_queue_count", return_value=1), \
+             patch.object(change, "_queue_peek", return_value=queued[0]), \
              patch.object(change.threading, "Thread") as thread:
             change.recover_queued_tasks(
                 lambda method, payload: {"ok": True},
@@ -1213,8 +1303,9 @@ class ChangeTaskQueueTests(unittest.TestCase):
                 return {"running": True, "active_task_id": "task-multiple"}
 
         with patch.object(change, "_queue_collection", return_value=FakeCollection()), \
-             patch.object(change, "_queue_restore", return_value=queued), \
-             patch.object(change, "_queue_persist", return_value=True), \
+             patch.object(change, "_queue_count", return_value=1), \
+             patch.object(change, "_queue_peek", return_value=queued[0]), \
+             patch.object(change, "_queue_set_status", return_value=True), \
              patch.object(change.threading, "Thread") as thread:
             change.recover_queued_tasks(
                 lambda method, payload: calls.append((method, dict(payload))) or {"ok": True},
@@ -1238,38 +1329,36 @@ class ChangeTaskQueueTests(unittest.TestCase):
             "change_report_message_id": 800,
         }
 
-        class FakeCollection:
-            def __init__(self):
-                self.record = {}
-
-            def update_one(self, query, update, upsert=False):
-                self.record.update(update["$set"])
-
-            def find_one(self, query):
-                return self.record
-
-        collection = FakeCollection()
-        change._TASK_QUEUES[uid] = [task]
+        collection = FakeQueueCollection()
+        collection.items[f"{uid}:task-failed"] = {
+            "_id": f"{uid}:task-failed", "uid": uid, "sequence": 1, "task": task,
+        }
 
         def fail_task(*args, **kwargs):
             raise RuntimeError("checkpoint failure")
 
         with patch.object(change, "_queue_collection", return_value=collection), \
+             patch.object(change, "_queue_items_collection", return_value=collection), \
              patch.object(change, "handle_message", side_effect=fail_task):
             change._run_change_task_queue(
                 uid, lambda method, payload: {"ok": True},
                 lambda user_id: True, {uid},
             )
-        self.assertEqual(len(collection.record["tasks"]), 1)
-        self.assertEqual(collection.record["tasks"][0]["change_task_id"], "task-failed")
-        self.assertFalse(collection.record["running"])
+        self.assertEqual(len(collection.items), 1)
+        self.assertEqual(collection.items[f"{uid}:task-failed"]["task"]["change_task_id"], "task-failed")
+        self.assertFalse(collection.headers[str(uid)]["running"])
 
     def test_changeT_queue_uses_one_report_message_per_task(self):
         uid = 70103
-        change._TASK_QUEUES[uid] = [{
-            "source_chat_id": -1001, "source_first_id": 10, "source_last_id": 11,
-            "caption": "caption",
-        }]
+        collection = FakeQueueCollection()
+        with patch.object(change, "_queue_collection", return_value=collection), \
+             patch.object(change, "_queue_items_collection", return_value=collection):
+            self.assertTrue(change._queue_append(uid, {
+                "change_task_id": "report-task",
+                "source_chat_id": -1001, "source_first_id": 10, "source_last_id": 11,
+                "caption": "caption",
+                "change_report_message_id": 800,
+            }))
         calls = []
         def fake_tg(method, payload):
             calls.append((method, dict(payload)))
@@ -1278,14 +1367,46 @@ class ChangeTaskQueueTests(unittest.TestCase):
             return {"ok": True, "result": {"message_id": payload.get("message_id", 800)}}
         def fake_handle(msg, task_tg, is_admin, admin_ids):
             task_tg("sendMessage", {"chat_id": uid, "text": "Processing..."})
-            task_tg("editMessageText", {"chat_id": uid, "message_id": 800, "text": "Finished report"})
+            change._complete_change_task_report(task_tg, uid, change._STATES[uid], "Finished report")
         with patch.object(change, "handle_message", side_effect=fake_handle), \
-             patch.object(change, "_queue_persist", return_value=True):
-            change._run_change_task_queue(uid, fake_tg, lambda user_id: True, {uid}, initial_report_mid=800)
+             patch.object(change, "_queue_collection", return_value=collection), \
+             patch.object(change, "_queue_items_collection", return_value=collection):
+            change._run_change_task_queue(uid, fake_tg, lambda user_id: True, {uid})
         edits = [payload for method, payload in calls if method == "editMessageText"]
         self.assertTrue(any(payload.get("message_id") == 800 and payload.get("text") == "Processing..." for payload in edits))
         self.assertTrue(any(payload.get("message_id") == 800 and payload.get("text") == "Finished report" for payload in edits))
         self.assertFalse(any(method == "sendMessage" and payload.get("text", "").startswith("CHANGE TASK") for method,payload in calls))
+
+    def test_completed_changeT_report_is_not_edited_during_queue_recovery(self):
+        uid = 70111
+        collection = FakeQueueCollection()
+        task = {
+            "change_task_id": "already-complete",
+            "change_report_message_id": 990,
+            "change_report_completed": True,
+            "change_report_text": "Final report",
+            "source_chat_id": -1001,
+            "source_first_id": 1,
+            "source_last_id": 2,
+        }
+        with patch.object(change, "_queue_collection", return_value=collection), \
+             patch.object(change, "_queue_items_collection", return_value=collection):
+            self.assertTrue(change._queue_append(uid, task))
+        calls = []
+
+        def fake_tg(method, payload):
+            calls.append((method, dict(payload)))
+            return {"ok": True, "result": {"message_id": payload.get("message_id", 991)}}
+
+        with patch.object(change, "handle_message", side_effect=AssertionError("completed task must not be replayed")), \
+             patch.object(change, "_queue_collection", return_value=collection), \
+             patch.object(change, "_queue_items_collection", return_value=collection):
+            change._run_change_task_queue(uid, fake_tg, lambda user_id: True, {uid})
+
+        self.assertFalse(any(
+            method == "editMessageText" and payload.get("message_id") == 990
+            for method, payload in calls
+        ))
 
     def test_changet_queue_allows_100_tasks_but_blocks_the_101st(self):
         uid = 70104
@@ -1293,37 +1414,30 @@ class ChangeTaskQueueTests(unittest.TestCase):
         def fake_tg(method, payload):
             calls.append((method, dict(payload)))
             return {"ok": True, "result": {"message_id": 901}}
-        change._TASK_QUEUES[uid] = [
-            {"source_chat_id": -1001, "source_first_id": n, "source_last_id": n, "caption": "saved"}
-            for n in range(24)
-        ]
+        queue_count = [24]
         change._STATES[uid] = {"step": "queue_confirm", "queue_mode": True, "bot_messages": [800]}
-        handled = change.handle_message(
-            {"chat": {"id": uid, "type": "private"}, "from": {"id": uid},
-             "message_id": 14, "text": "Next Process"},
-            fake_tg, lambda user_id: True, {uid},
-        )
+        with patch.object(change, "_queue_count", side_effect=lambda user_id: queue_count[0]):
+            handled = change.handle_message(
+                {"chat": {"id": uid, "type": "private"}, "from": {"id": uid},
+                 "message_id": 14, "text": "Next Process"},
+                fake_tg, lambda user_id: True, {uid},
+            )
         self.assertTrue(handled)
-        self.assertEqual(len(change._TASK_QUEUES[uid]), 24)
         self.assertEqual(change._STATES[uid]["step"], "caption")
         self.assertTrue(any("Task 25 of 100" in payload.get("text", "") for method, payload in calls))
 
         change._STATES[uid] = {"step": "queue_confirm", "queue_mode": True, "bot_messages": [800]}
-        change._TASK_QUEUES[uid].extend([
-            {"source_chat_id": -1001, "source_first_id": n, "source_last_id": n, "caption": "saved"}
-            for n in range(24, 100)
-        ])
+        queue_count[0] = 100
         calls.clear()
-        handled = change.handle_message(
-            {"chat": {"id": uid, "type": "private"}, "from": {"id": uid},
-             "message_id": 15, "text": "Next Process"},
-            fake_tg, lambda user_id: True, {uid},
-        )
+        with patch.object(change, "_queue_count", side_effect=lambda user_id: queue_count[0]):
+            handled = change.handle_message(
+                {"chat": {"id": uid, "type": "private"}, "from": {"id": uid},
+                 "message_id": 15, "text": "Next Process"},
+                fake_tg, lambda user_id: True, {uid},
+            )
         self.assertTrue(handled)
-        self.assertEqual(len(change._TASK_QUEUES[uid]), 100)
         self.assertEqual(change._STATES[uid]["step"], "queue_confirm")
         self.assertTrue(any("Maximum 100 tasks reached" in payload.get("text", "") for method, payload in calls))
-        change._TASK_QUEUES.pop(uid, None)
         change._STATES.pop(uid, None)
 
     def test_changet_restores_saved_queue_instead_of_starting_an_empty_task(self):
@@ -1338,7 +1452,8 @@ class ChangeTaskQueueTests(unittest.TestCase):
             calls.append((method, dict(payload)))
             return {"ok": True, "result": {"message_id": 950}}
 
-        with patch.object(change, "_queue_restore", return_value=queued), \
+        with patch.object(change, "_queue_count", return_value=1), \
+             patch.object(change, "_queue_peek", return_value=queued[0]), \
              patch.object(change, "_queue_collection", return_value=object()):
             handled = change.handle_message(
                 {"chat": {"id": uid, "type": "private"}, "from": {"id": uid},
@@ -1347,17 +1462,14 @@ class ChangeTaskQueueTests(unittest.TestCase):
             )
         self.assertTrue(handled)
         self.assertEqual(change._STATES[uid]["step"], "queue_confirm")
-        self.assertEqual(change._TASK_QUEUES[uid], queued)
         self.assertTrue(any("Recovered 1 saved /changeT tasks" in p.get("text", "") for _, p in calls))
         self.assertTrue(any("may repeat messages already delivered" in p.get("text", "") for _, p in calls))
         self.assertTrue(any(p.get("reply_markup", {}).get("inline_keyboard") for _, p in calls))
-        change._TASK_QUEUES.pop(uid, None)
         change._STATES.pop(uid, None)
 
     def test_superseding_workflow_keeps_durable_change_queue(self):
         uid = 70106
         queued = [{"source_chat_id": -1001, "source_first_id": 10, "source_last_id": 12}]
-        change._TASK_QUEUES[uid] = queued
         change._STATES[uid] = {"step": "queue_confirm", "queue_mode": True, "bot_messages": []}
         with patch.object(change, "_cleanup"), patch.object(change, "_queue_clear") as clear_queue:
             handled = change.handle_message(
@@ -1367,8 +1479,6 @@ class ChangeTaskQueueTests(unittest.TestCase):
             )
         self.assertTrue(handled)
         clear_queue.assert_not_called()
-        self.assertEqual(change._TASK_QUEUES[uid], queued)
-        change._TASK_QUEUES.pop(uid, None)
         change._STATES.pop(uid, None)
 
     def test_changet_starts_the_existing_change_setup_with_queue_mode(self):
@@ -1378,7 +1488,7 @@ class ChangeTaskQueueTests(unittest.TestCase):
             calls.append((method, payload))
             return {"ok": True, "result": {"message_id": 900}}
         with patch.object(change, "_queue_collection", return_value=object()), \
-             patch.object(change, "_queue_restore", return_value=[]):
+             patch.object(change, "_queue_count", return_value=0):
             handled = change.handle_message(
                 {"chat": {"id": uid, "type": "private"}, "from": {"id": uid},
                  "message_id": 12, "text": "/changeT"},
@@ -1401,7 +1511,8 @@ class ChangeTaskQueueTests(unittest.TestCase):
         def fake_tg(method, payload):
             calls.append((method, dict(payload)))
             return {"ok": True, "result": {"message_id": 901}}
-        with patch.object(change, "_queue_persist", return_value=True):
+        with patch.object(change, "_queue_count", return_value=0), \
+             patch.object(change, "_queue_append", return_value=True) as append:
             handled = change.handle_message(
                 {"chat": {"id": uid, "type": "private"}, "from": {"id": uid},
                  "message_id": 13, "forward_origin": {
@@ -1411,12 +1522,14 @@ class ChangeTaskQueueTests(unittest.TestCase):
                 fake_tg, lambda user_id: True, {uid},
             )
         self.assertTrue(handled)
-        self.assertEqual(len(change._TASK_QUEUES[uid]), 1)
-        task = change._TASK_QUEUES[uid][0]
+        task = append.call_args.args[1]
         self.assertEqual((task["source_chat_id"], task["source_first_id"], task["source_last_id"]),
                          (-100123, 10, 20))
         self.assertEqual(task["caption"], "caption")
+        self.assertEqual(task["change_report_message_id"], 800)
         self.assertEqual(change._STATES[uid]["step"], "queue_confirm")
+        self.assertEqual(change._STATES[uid]["progress_message_id"], 901)
+        self.assertNotEqual(change._STATES[uid]["progress_message_id"], task["change_report_message_id"])
         keyboards = [p.get("reply_markup", {}).get("inline_keyboard") for m, p in calls if m in {"sendMessage", "editMessageText"}]
         self.assertIn([[
             {"text": "Next Process", "callback_data": "change:queue:next"},
@@ -1452,10 +1565,17 @@ class ChangeFloodWaitTests(unittest.TestCase):
 
     def test_saved_tasks_run_in_order_and_each_report_is_kept(self):
         uid = 70103
-        change._TASK_QUEUES[uid] = [
-            {"source_chat_id": -1001, "source_first_id": 10, "source_last_id": 12, "caption": "first"},
-            {"source_chat_id": -1002, "source_first_id": 20, "source_last_id": 22, "caption": "second"},
+        collection = FakeQueueCollection()
+        tasks = [
+            {"change_task_id": "task-first", "change_report_message_id": 801, "source_chat_id": -1001, "source_first_id": 10, "source_last_id": 12, "caption": "first"},
+            {"change_task_id": "task-second", "change_report_message_id": 802, "source_chat_id": -1002, "source_first_id": 20, "source_last_id": 22, "caption": "second"},
         ]
+        with patch.object(change, "_queue_collection", return_value=collection), \
+             patch.object(change, "_queue_items_collection", return_value=collection):
+            for task in tasks:
+                self.assertTrue(change._queue_append(uid, task))
+            self.assertTrue(change._queue_append(uid, tasks[0]))
+            self.assertEqual(change._queue_count(uid), 2)
         order = []
         sent = []
         next_message_id = [700]
@@ -1463,7 +1583,9 @@ class ChangeFloodWaitTests(unittest.TestCase):
             state = change._STATES[uid]
             origin = msg["forward_origin"]
             order.append((state["caption"], origin["chat"]["id"], origin["message_id"]))
-            tg("editMessageText", {"chat_id": uid, "message_id": state["progress_message_id"], "text": "Final report for " + state["caption"]})
+            change._complete_change_task_report(
+                tg, uid, state, "Final report for " + state["caption"],
+            )
             change._STATES.pop(uid, None)
             return True
         def fake_tg(method, payload):
@@ -1473,17 +1595,21 @@ class ChangeFloodWaitTests(unittest.TestCase):
                 next_message_id[0] += 1
             return {"ok": True, "result": {"message_id": result_id}}
         with patch.object(change, "handle_message", side_effect=fake_handle), \
-             patch.object(change, "_queue_persist", return_value=True):
+             patch.object(change, "_queue_collection", return_value=collection), \
+             patch.object(change, "_queue_items_collection", return_value=collection):
+            self.assertEqual(
+                sorted(record["sequence"] for record in collection.items.values()),
+                [1, 2],
+            )
             change._run_change_task_queue(uid, fake_tg, lambda user_id: True, {uid})
         self.assertEqual(order, [
             ("first", -1001, 12),
             ("second", -1002, 22),
         ])
         report_edits = [p for method, p in sent if method == "editMessageText" and "Final report" in p.get("text", "")]
-        self.assertEqual([p["message_id"] for p in report_edits], [700, 701])
+        self.assertEqual([p["message_id"] for p in report_edits], [801, 802])
         self.assertIn("Final report for first", report_edits[0]["text"])
         self.assertIn("Final report for second", report_edits[1]["text"])
         self.assertFalse(any("Final report" in p.get("text", "") for method, p in sent if method == "sendMessage"))
-        self.assertNotIn(uid, change._TASK_QUEUES)
         self.assertNotIn(uid, change._STATES)
 

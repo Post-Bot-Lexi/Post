@@ -33,10 +33,12 @@ def keyboard(state):
                 {"text": "CHANNEL", "request_chat": {
                     "request_id": ids["channel"], "chat_is_channel": True,
                     "bot_is_member": True, "request_title": True, "request_username": True,
+                    "user_administrator_rights": {"can_manage_chat": True},
                 }},
                 {"text": "GROUP", "request_chat": {
                     "request_id": ids["group"], "chat_is_channel": False,
                     "bot_is_member": True, "request_title": True, "request_username": True,
+                    "user_administrator_rights": {"can_manage_chat": True},
                 }},
             ],
             [{"text": "CONFIRM"}],
