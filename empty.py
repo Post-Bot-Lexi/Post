@@ -294,6 +294,22 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return False
         if chat.get("type") != "private" or uid not in admin_ids or not is_admin(uid):
             return False
+        if state.get("step") == "confirm":
+            normalized = text.strip().lower()
+            if normalized in {"confirm delete", "confirm", "delete"}:
+                _delete(tg, cid, mid)
+                handle_callback({"data": "empty:confirm", "from": msg.get("from") or {},
+                    "message": {"chat": {"type": "private"}}}, tg, is_admin, admin_ids)
+                return True
+            if normalized in {"cancel", "cancel delete"}:
+                handle_callback({"data": "empty:cancel", "from": msg.get("from") or {},
+                    "message": {"chat": {"type": "private"}}}, tg, is_admin, admin_ids)
+                _delete(tg, cid, mid)
+                return True
+            _delete(tg, cid, mid)
+            _prompt(tg, uid, state, "Choose CONFIRM DELETE or CANCEL from the keyboard.",
+                    {"keyboard": [["CONFIRM DELETE", "CANCEL"]], "resize_keyboard": True})
+            return True
         try:
             source_id, message_id = _source_message(msg, tg=tg, text=text)
         except Exception as exc:
@@ -321,22 +337,6 @@ def handle_message(msg, tg, is_admin, admin_ids):
             state["step"] = "last"
             _cleanup(tg, uid, state, mid)
             _prompt(tg, uid, state, "Now forward the LAST message from the same channel or send its Telegram link.", {"remove_keyboard": True})
-            return True
-        if state.get("step") == "confirm":
-            normalized = text.strip().lower()
-            if normalized in {"confirm delete", "confirm", "delete"}:
-                _delete(tg, cid, mid)
-                handle_callback({"data": "empty:confirm", "from": msg.get("from") or {},
-                    "message": {"chat": {"type": "private"}}}, tg, is_admin, admin_ids)
-                return True
-            if normalized in {"cancel", "cancel delete"}:
-                handle_callback({"data": "empty:cancel", "from": msg.get("from") or {},
-                    "message": {"chat": {"type": "private"}}}, tg, is_admin, admin_ids)
-                _delete(tg, cid, mid)
-                return True
-            _delete(tg, cid, mid)
-            _prompt(tg, uid, state, "Choose CONFIRM DELETE or CANCEL from the keyboard.",
-                    {"keyboard": [["CONFIRM DELETE", "CANCEL"]], "resize_keyboard": True})
             return True
         if state.get("step") == "last":
             first_id = int(state.get("first_message_id") or 0)
