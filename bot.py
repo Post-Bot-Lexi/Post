@@ -9732,6 +9732,12 @@ def _initialize_background_services():
     except Exception as exc:
         print(f"ANIME QUEUE RECOVERY ERROR: {type(exc).__name__}: {exc}", flush=True)
         traceback.print_exc()
+    try:
+        if _change_feature and hasattr(_change_feature, "recover_queued_tasks"):
+            _change_feature.recover_queued_tasks(tg, is_admin, ADMIN_IDS)
+    except Exception as exc:
+        print(f"CHANGE QUEUE RECOVERY ERROR: {type(exc).__name__}: {exc}", flush=True)
+        traceback.print_exc()
 
 
 def start_update_receiver():

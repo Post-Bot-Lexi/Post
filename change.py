@@ -4,6 +4,7 @@ import destination_picker as _destination_picker
 import os
 import json
 import re
+import secrets
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -38,16 +39,40 @@ def _queue_collection():
         print(f"CHANGE QUEUE DB INIT ERROR: {exc}", flush=True)
         return None
 
-def _queue_persist(uid, queue):
+def _queue_persist(uid, queue, running=None, active_task_id=None):
     collection = _queue_collection()
     if collection is None:
         print(f"CHANGE QUEUE DB UNAVAILABLE uid={uid}; queue persistence skipped", flush=True)
         return False
     try:
-        collection.update_one({"_id": str(int(uid))}, {"$set": {"tasks": list(queue or []), "updated_at": time.time()}}, upsert=True)
+        values = {"tasks": list(queue or []), "updated_at": time.time()}
+        if running is not None:
+            values["running"] = bool(running)
+        if active_task_id is not None:
+            values["active_task_id"] = str(active_task_id or "")
+        collection.update_one({"_id": str(int(uid))}, {"$set": values}, upsert=True)
         return True
     except Exception as exc:
         print(f"CHANGE QUEUE SAVE ERROR uid={uid}: {exc}", flush=True)
+        return False
+
+
+def _queue_progress_persist(uid, task):
+    collection = _queue_collection()
+    task_id = str((task or {}).get("change_task_id") or "")
+    if collection is None or not task_id:
+        return False
+    try:
+        result = collection.update_one(
+            {"_id": str(int(uid)), "active_task_id": task_id},
+            {"$set": {
+                "tasks.0.change_delivery_cursors": dict(task.get("change_delivery_cursors") or {}),
+                "updated_at": time.time(),
+            }},
+        )
+        return getattr(result, "matched_count", 1) > 0
+    except Exception as exc:
+        print(f"CHANGE QUEUE CHECKPOINT ERROR uid={uid} task={task_id}: {exc}", flush=True)
         return False
 
 def _queue_restore(uid):
@@ -77,6 +102,10 @@ _PROCESS_CANCEL_CHECKER = None
 
 class _ChangeProcessCancelled(BaseException):
     """Stop a superseded /change task without entering its normal error path."""
+
+
+class _ChangeQueueCheckpointFailed(Exception):
+    """Stop a durable queue task when its delivery cursor cannot be saved."""
 
 def set_process_cancel_checker(callback):
     global _PROCESS_CANCEL_CHECKER
@@ -749,15 +778,17 @@ def _telegram_with_retry(call, *args, **kwargs):
         time.sleep(_telegram_retry_delay(result, attempt))
         attempt += 1
 
-def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption, entities, count_start, token="", cover_id=None, metadata_chat_id=None, start_ordinal=1, source_message_override=None, quality_shift=0, quality_start=0, quality_final=3, progress_callback=None, quality_stage_override=None, round_count=False):
+def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption, entities, count_start, token="", cover_id=None, metadata_chat_id=None, start_ordinal=1, source_message_override=None, quality_shift=0, quality_start=0, quality_final=3, progress_callback=None, quality_stage_override=None, round_count=False, resume_after_id=0, completed_before=0):
     """Copy in ascending message-ID order; stop at the first unavailable or failed item."""
-    copied = skipped = missing = ignored = 0
+    copied = max(0, int(completed_before or 0))
+    skipped = missing = ignored = 0
     errors = []
     quality_final_stage = max(0, min(3, int(quality_final if quality_final is not None else 3)))
     quality_start_stage = min(quality_final_stage, max(0, int(quality_start or 0)))
     metadata_chat_id = int(metadata_chat_id or destination)
 
-    for source_mid in range(first_id, last_id + 1):
+    resume_after_id = max(int(first_id) - 1, int(resume_after_id or 0))
+    for source_mid in range(resume_after_id + 1, last_id + 1):
         _check_process_cancelled()
         source_message = dict(source_message_override or {}) if source_message_override is not None else {}
         if source_message_override is None:
@@ -939,6 +970,7 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
                 progress_callback(copied, skipped, source_mid)
             except Exception as progress_exc:
                 print("CHANGE PROGRESS CALLBACK ERROR: {}".format(progress_exc), flush=True)
+                raise
         if stop_after_current:
             break
     return {"copied": copied, "skipped": skipped, "missing": missing, "ignored": ignored, "errors": errors}
@@ -1145,19 +1177,26 @@ def _run_change_task_queue(uid, tg, is_admin, admin_ids, initial_report_mid=0):
     try:
         total = len(queue)
         for index, saved in enumerate(queue, 1):
-            if not _queue_persist(uid, queue[index - 1:]):
+            task = dict(saved)
+            task["change_task_id"] = str(task.get("change_task_id") or secrets.token_hex(12))
+            task["change_delivery_cursors"] = dict(task.get("change_delivery_cursors") or {})
+            task.pop("change_task_failed", None)
+            task.update({
+                "step": "source_last", "queue_mode": False,
+                "bot_messages": [], "count": int(task.get("count") or 0),
+            })
+            task.pop("destination_prompt_message_id", None)
+            queue[index - 1] = task
+            if not _queue_persist(
+                uid, queue[index - 1:], running=True,
+                active_task_id=task["change_task_id"],
+            ):
                 tg("sendMessage", {
                     "chat_id": int(uid),
                     "text": "Could not persist the /changeT queue before processing. No task was started; check MongoDB and retry.",
                     "reply_markup": {"remove_keyboard": True},
                 })
                 break
-            task = dict(saved)
-            task.update({
-                "step": "source_last", "queue_mode": False,
-                "bot_messages": [], "count": int(task.get("count") or 0),
-            })
-            task.pop("destination_prompt_message_id", None)
             report_mid = int(saved.get("change_report_message_id") or 0)
             if not report_mid and index == 1:
                 report_mid = int(initial_report_mid or 0)
@@ -1171,7 +1210,11 @@ def _run_change_task_queue(uid, tg, is_admin, admin_ids, initial_report_mid=0):
             if report_mid:
                 saved["change_report_message_id"] = report_mid
                 task["change_report_message_id"] = report_mid
-                if not _queue_persist(uid, queue[index - 1:]):
+                queue[index - 1] = task
+                if not _queue_persist(
+                    uid, queue[index - 1:], running=True,
+                    active_task_id=task["change_task_id"],
+                ):
                     tg("sendMessage", {
                         "chat_id": int(uid),
                         "text": "Could not save the /changeT report reference before processing. No task was started; check MongoDB and retry.",
@@ -1209,12 +1252,24 @@ def _run_change_task_queue(uid, tg, is_admin, admin_ids, initial_report_mid=0):
             except _ChangeProcessCancelled:
                 raise
             except Exception as exc:
+                task["change_task_failed"] = True
                 report["text"] = "Task {} failed: {}".format(index, str(exc)[:250])
                 if report.get("message_id"):
                     tg("editMessageText", {"chat_id": int(uid), "message_id": int(report["message_id"]), "text": report["text"]})
                 else:
                     tg("sendMessage", {"chat_id": int(uid), "text": report["text"]})
-            if not _queue_persist(uid, queue[index:]):
+            if task.get("change_task_failed"):
+                queue[index - 1] = task
+                _queue_persist(
+                    uid, queue[index - 1:], running=False, active_task_id="",
+                )
+                tg("sendMessage", {
+                    "chat_id": int(uid),
+                    "text": "The /changeT task was paused with its MongoDB delivery cursor saved. Review its report before restarting.",
+                    "reply_markup": {"remove_keyboard": True},
+                })
+                break
+            if not _queue_persist(uid, queue[index:], running=True, active_task_id=""):
                 tg("sendMessage", {
                     "chat_id": int(uid),
                     "text": "The task report is complete, but MongoDB could not update the remaining /changeT queue. Check the database before retrying to avoid duplicate processing.",
@@ -1227,6 +1282,52 @@ def _run_change_task_queue(uid, tg, is_admin, admin_ids, initial_report_mid=0):
     finally:
         _TASK_QUEUE_RUNNING.discard(int(uid))
         _STATES.pop(int(uid), None)
+
+
+def recover_queued_tasks(tg, is_admin, admin_ids):
+    """Resume durably checkpointed /changeT queues after a service restart."""
+    collection = _queue_collection()
+    if collection is None:
+        return
+    for uid in sorted({int(value) for value in admin_ids if int(value) > 0}):
+        if not is_admin(uid) or uid in _TASK_QUEUE_RUNNING:
+            continue
+        try:
+            record = collection.find_one({"_id": str(uid)}) or {}
+        except Exception as exc:
+            print(f"CHANGE QUEUE STARTUP RECOVERY READ ERROR uid={uid}: {exc}", flush=True)
+            continue
+        if not record.get("running"):
+            continue
+        queue = _queue_restore(uid)
+        if not queue:
+            print(f"CHANGE QUEUE STARTUP RECOVERY EMPTY uid={uid}", flush=True)
+            continue
+        active_task_id = str(record.get("active_task_id") or "")
+        head = queue[0]
+        if active_task_id and str(head.get("change_task_id") or "") != active_task_id:
+            print(f"CHANGE QUEUE STARTUP RECOVERY MISMATCH uid={uid}", flush=True)
+            continue
+        if active_task_id and head.get("multiple_quality"):
+            report_mid = int(head.get("change_report_message_id") or 0)
+            if report_mid:
+                tg("editMessageText", {
+                    "chat_id": uid,
+                    "message_id": report_mid,
+                    "text": "This /changeT Multiple task was interrupted. Automatic replay is paused because its delivery cursor is not checkpointed; inspect this report before manually retrying.",
+                    "reply_markup": {"remove_keyboard": True},
+                })
+            _queue_persist(uid, queue, running=False, active_task_id="")
+            continue
+        _TASK_QUEUES[uid] = queue
+        _TASK_QUEUE_RUNNING.add(uid)
+        threading.Thread(
+            target=_run_change_task_queue,
+            args=(uid, tg, is_admin, admin_ids),
+            daemon=True,
+            name=f"changeT-recovery-{uid}",
+        ).start()
+
 
 def handle_message(msg, tg, is_admin, admin_ids):
     chat = msg.get("chat") or {}
@@ -1877,6 +1978,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 task["source_last_id"] = int(source_mid)
                 task["step"] = "source_last"
                 task["queue_mode"] = False
+                task["change_task_id"] = str(task.get("change_task_id") or secrets.token_hex(12))
+                task["change_delivery_cursors"] = {}
                 task["bot_messages"] = []
                 task.pop("progress_message_id", None)
                 task.pop("destination_prompt_message_id", None)
@@ -1915,6 +2018,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                         report += "\nRange scan stopped: " + " | ".join(scan_errors[:2])
                     _progress_prompt(tg, uid, state, report)
                 except Exception as exc:
+                    state["change_task_failed"] = True
                     _progress_prompt(tg, uid, state, "Multiple Quality range failed: " + str(exc)[:250])
                 finally:
                     _STATES.pop(uid, None)
@@ -1927,7 +2031,14 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 destination_names = {str(item.get("id")): str(item.get("title") or "Destination") for item in state.get("destination_names") or []}
                 progress_lock = threading.Lock()
                 destination_progress = {
-                    int(destination): {"done": 0, "skipped": 0}
+                    int(destination): {
+                        "done": int(
+                            (state.get("change_delivery_cursors") or {})
+                            .get(str(int(destination)), {})
+                            .get("copied") or 0
+                        ),
+                        "skipped": 0,
+                    }
                     for destination in destinations
                 }
 
@@ -1936,6 +2047,16 @@ def handle_message(msg, tg, is_admin, admin_ids):
 
                     def _range_progress(done, skipped, source_message_id):
                         _check_process_cancelled()
+                        if state.get("change_task_id"):
+                            cursors = state.setdefault("change_delivery_cursors", {})
+                            cursors[str(int(destination))] = {
+                                "message_id": int(source_message_id),
+                                "copied": int(done),
+                            }
+                            if not _queue_progress_persist(uid, state):
+                                raise _ChangeQueueCheckpointFailed(
+                                    "MongoDB could not save the /changeT delivery cursor."
+                                )
                         with progress_lock:
                             destination_progress[int(destination)] = {
                                 "done": int(done), "skipped": int(skipped)
@@ -2001,6 +2122,9 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 results_by_destination = {}
                 def _run_destination_range(destination):
                     _check_process_cancelled()
+                    cursor = (
+                        state.get("change_delivery_cursors") or {}
+                    ).get(str(int(destination)), {})
                     return _copy_change_range(
                         tg, range_args["source_chat"], range_args["first_id"],
                         range_args["last_id"], int(destination),
@@ -2012,6 +2136,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
                         quality_start=range_args["quality_start"],
                         quality_final=range_args["quality_final"],
                         start_ordinal=range_args["start_ordinal"],
+                        resume_after_id=int(cursor.get("message_id") or first_id - 1),
+                        completed_before=int(cursor.get("copied") or 0),
                         progress_callback=_make_range_progress(int(destination)),
                     )
                 with ThreadPoolExecutor(max_workers=min(8, len(destinations))) as executor:
@@ -2047,6 +2173,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                         summary += "\nErrors: " + " | ".join(outcome["errors"][:2])
                 _progress_prompt(tg, uid, state, summary)
             except Exception as exc:
+                state["change_task_failed"] = True
                 _prompt(tg, uid, state, "⚠️ Error while processing the range: " + str(exc)[:250])
             finally:
                 _STATES.pop(uid, None)
