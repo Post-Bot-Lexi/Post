@@ -1061,15 +1061,20 @@ class AnimeTQueueTests(unittest.TestCase):
         self.assertEqual(len(queue), 1)
         self.assertEqual(queue[0]["posts"][0]["text"], "First")
         self.assertFalse(queue[0]["queue_mode"])
-        self.assertEqual(state["step"], "queue_confirm")
-        self.assertEqual(len(state["animeT_queue_tasks"]), 1)
-        self.assertEqual(state["animeT_queue_tasks"][0]["posts"][0]["text"], "First")
-        self.assertEqual(state["animeT_queue_tasks"][0]["animeT_details_message_id"], 99)
-        details_send = next(payload for method, payload in calls if method == "sendMessage" and "Process 1 · Saved" in payload.get("text", ""))
-        self.assertEqual(details_send["reply_markup"], {"inline_keyboard": []})
-        self.assertEqual(calls[-1][0], "editMessageText")
-        self.assertEqual(calls[-1][1]["message_id"], 98)
-        self.assertEqual(calls[-1][1]["reply_markup"]["inline_keyboard"][0][0]["text"], "Next Process")
+        self.assertEqual(anime._STATES[uid]["step"], "queue_confirm")
+        self.assertNotIn("animeT_queue_tasks", state)
+        self.assertEqual(queue[0]["animeT_details_message_id"], 98)
+        report_edit = next(
+            payload for method, payload in calls
+            if method == "editMessageText" and "Process 1 · Saved" in payload.get("text", "")
+        )
+        self.assertEqual(report_edit["message_id"], 98)
+        self.assertEqual(report_edit["reply_markup"], {"inline_keyboard": []})
+        queue_control = next(
+            payload for method, payload in calls
+            if method == "sendMessage" and "Next Process" in str(payload.get("reply_markup", ""))
+        )
+        self.assertEqual(queue_control["reply_markup"]["inline_keyboard"][0][0]["text"], "Next Process")
 
     def test_queue_enforces_maximum_of_100_processes(self):
         uid = 12345
@@ -1085,9 +1090,23 @@ class AnimeTQueueTests(unittest.TestCase):
 
     def test_queue_runner_invokes_tasks_sequentially(self):
         uid = 12345
+        class FakeCollection:
+            def __init__(self):
+                self.records = {}
+
+            def update_one(self, query, update, upsert=False):
+                self.records[query["_id"]] = dict(update["$set"])
+
+            def find_one(self, query):
+                return self.records.get(query["_id"])
+
+            def delete_one(self, query):
+                self.records.pop(query["_id"], None)
+
+        collection = FakeCollection()
         anime._ANIME_TASK_QUEUES[uid] = [
-            {"mode": "single", "posts": [{"text": "A"}]},
-            {"mode": "single", "posts": [{"text": "B"}]},
+            {"mode": "single", "animeT_task_id": "task-a", "posts": [{"text": "A"}]},
+            {"mode": "single", "animeT_task_id": "task-b", "posts": [{"text": "B"}]},
         ]
         anime._ANIME_QUEUE_TOTALS[uid] = 2
         order = []
@@ -1098,7 +1117,7 @@ class AnimeTQueueTests(unittest.TestCase):
 
         with patch.object(anime, "_send_round", side_effect=fake_send_round), \
              patch.object(anime, "_persist_state", return_value=True), \
-             patch.object(anime, "_anime_queue_persist", return_value=True), \
+             patch.object(anime, "_anime_queue_collection", return_value=collection), \
              patch.object(anime, "_cleanup_prompt"), \
              patch.object(anime, "_delete_saved_state"):
             anime._anime_queue_run_next(lambda m, p: {"ok": True}, uid)
@@ -1141,7 +1160,7 @@ class AnimeTQueueTests(unittest.TestCase):
 
         uid = 12346
         collection = FakeCollection()
-        task = {"mode": "single", "posts": [{"text": "Durable"}]}
+        task = {"mode": "single", "animeT_task_id": "task-durable", "posts": [{"text": "Durable"}]}
         anime._ANIME_TASK_QUEUES[uid] = [task]
         anime._ANIME_QUEUE_TOTALS[uid] = 1
 
@@ -1149,6 +1168,7 @@ class AnimeTQueueTests(unittest.TestCase):
             persisted = anime._anime_queue_load(user_id)
             self.assertEqual(len(persisted), 1)
             self.assertEqual(persisted[0]["posts"], task["posts"])
+            self.assertEqual(collection.find_one({"_id": str(uid)})["active_task_id"], "task-durable")
             anime._anime_queue_task_finished(tg, user_id, state)
 
         with patch.object(anime, "_anime_queue_collection", return_value=collection), \
@@ -1180,6 +1200,26 @@ class AnimeTQueueTests(unittest.TestCase):
         self.assertEqual(thread.call_args.kwargs["target"], anime._anime_range_delivery_worker)
         self.assertEqual(thread.call_args.kwargs["args"][-2:], ([1, 2, 3], True))
 
+    def test_startup_resumes_mongo_marked_active_anime_queue(self):
+        class FakeCollection:
+            def __init__(self, record):
+                self.record = record
+
+            def find_one(self, query):
+                return self.record
+
+        uid = 12349
+        task = {"animeT_task_id": "task-active", "queue_task_active": True}
+        record = {"tasks": [task], "running": True, "task_count": 1,
+                  "active_task_id": "task-active"}
+        state = {"queue_task_active": True, "animeT_task_id": "task-active"}
+        with patch.object(anime, "_anime_queue_collection", return_value=FakeCollection(record)), \
+             patch.object(anime, "_get_state", return_value=state), \
+             patch.object(anime, "_anime_queue_recover_active", return_value=True) as recover:
+            anime.recover_queued_tasks(lambda method, payload: {"ok": True}, lambda user_id: True, {uid})
+        recover.assert_called_once()
+        self.assertEqual(recover.call_args.args[1:], (uid, state))
+
     def test_superseding_workflow_does_not_clear_saved_queue(self):
         uid = 12348
         anime._ANIME_TASK_QUEUES[uid] = [{"posts": [{"text": "Keep me"}]}]
@@ -1201,6 +1241,46 @@ class AnimeTQueueTests(unittest.TestCase):
 
 
 class AnimeTStarterAndDirectLinkTrackingTests(unittest.TestCase):
+    def test_generated_link_batches_are_written_to_mongo(self):
+        class FakeOperation:
+            def __init__(self, query, update, upsert=False):
+                self.query = query
+                self.update = update
+                self.upsert = upsert
+
+        class FakeCollection:
+            def bulk_write(self, operations, ordered=False):
+                self.operations = list(operations)
+                self.ordered = ordered
+
+        collection = FakeCollection()
+        state = {"animeT_task_id": "task-3"}
+        payloads = [
+            {"message_id": 41, "text": "Episode 1 720p"},
+            {"message_id": 42, "text": "Episode 2 720p"},
+        ]
+        with patch.object(anime, "_anime_generated_link_collection", return_value=collection), \
+             patch.object(anime, "UpdateOne", FakeOperation):
+            anime._anime_generated_links_store_batch(54325, state, payloads)
+        self.assertEqual(len(collection.operations), 2)
+        self.assertEqual(collection.operations[0].query, {"_id": "54325:task-3:41"})
+        self.assertEqual(collection.operations[0].update["$set"]["payload"], payloads[0])
+        self.assertFalse(collection.ordered)
+
+    def test_filebot_links_are_detected_from_hidden_telegram_url_entities(self):
+        message = SimpleNamespace(
+            message="Open File Bot",
+            entities=[SimpleNamespace(url="https://t.me/ExampleBot?start=episode12")],
+        )
+        self.assertEqual(anime_autolinks._link_messages([message], "@ExampleBot"), [message])
+        payload_text = anime_autolinks._generated_link_text(
+            message, SimpleNamespace(message="Episode 12 720p")
+        )
+        url, metadata = anime._bulk_extract_link({"text": payload_text})
+        self.assertEqual(url, "https://t.me/ExampleBot?start=episode12")
+        self.assertEqual(anime._bulk_detect_episode(metadata), 12)
+        self.assertEqual(anime._bulk_detect_quality(metadata), "720")
+
     def test_generated_filebot_payload_separates_original_episode_metadata(self):
         link_message = SimpleNamespace(message="https://t.me/ExampleBot?start=one")
         source_message = SimpleNamespace(message="Episode 12 720p")
@@ -1318,6 +1398,115 @@ class AnimeTStarterAndDirectLinkTrackingTests(unittest.TestCase):
             self.assertEqual(calls, [])
             self.assertEqual(state["range_scan_failed_ids"], [])
             deliver.assert_called_once()
+        finally:
+            anime._STATES.pop(uid, None)
+
+    def test_generated_channel_payloads_are_loaded_in_batches_from_mongo(self):
+        uid = 54322
+        state = {
+            "step": "links_range_scanning",
+            "animeT_task_id": "task-1",
+            "button_refs": [{"text": "720p"}],
+            "posts": [{"text": "Episode {count}", "reply_markup": {"inline_keyboard": [[{"text": "720p"}]]}}],
+        }
+        anime._STATES[uid] = state
+        records = {
+            41: {"message_id": 41, "text": "https://t.me/ExampleBot?start=one\nEpisode 1 720p"},
+        }
+        with patch.object(anime, "_persist_state", return_value=True), \
+             patch.object(anime, "_cleanup_prompt"), \
+             patch.object(anime, "_anime_generated_links_load", return_value=records) as load_links, \
+             patch.object(anime, "_anime_generated_links_clear", return_value=True) as clear_links, \
+             patch.object(anime, "_anime_range_delivery_worker") as deliver, \
+             patch.object(anime.time, "sleep"):
+            anime._anime_links_range_worker(
+                lambda method, payload: self.fail("database-backed links must not be forwarded"),
+                uid, state, 41, 41, -1005822555597, [41], True,
+            )
+        try:
+            load_links.assert_called_once_with(uid, state, [41])
+            self.assertEqual(state["range_episode_links"], {
+                1: {"720": "https://t.me/ExampleBot?start=one"},
+            })
+            clear_links.assert_called_once_with(uid, state)
+            deliver.assert_called_once()
+        finally:
+            anime._STATES.pop(uid, None)
+
+    def test_auto_range_worker_persists_payload_batches_without_session_snapshot(self):
+        uid = 54323
+        state = {
+            "step": "auto_generating",
+            "animeT_task_id": "task-2",
+            "animeT_process": True,
+            "posts": [],
+        }
+        anime._STATES[uid] = state
+        payload = {"message_id": 41, "text": "Episode 1 720p https://t.me/ExampleBot?start=one"}
+
+        async def fake_run_range(source_chat, first_id, last_id, status, payload_callback=None):
+            payload_callback(payload)
+            return -1005822555597, 41, 41, -1005822555597, [41], []
+
+        with patch.object(anime, "_anime_generated_link_collection", return_value=object()), \
+             patch.object(anime, "_anime_generated_links_clear", return_value=True), \
+             patch.object(anime, "_anime_generated_links_store_batch") as store_batch, \
+             patch.object(anime, "_persist_state", return_value=True), \
+             patch.object(anime, "_get_state", return_value=state), \
+             patch.object(anime, "_anime_start_links_range", return_value=True) as start_scan, \
+             patch.object(anime_autolinks, "run_range", side_effect=fake_run_range):
+            anime._anime_auto_range_worker(lambda method, body: {"ok": True}, uid, state, -1001, 1, 1)
+        try:
+            store_batch.assert_called_once_with(uid, state, [payload])
+            self.assertNotIn("auto_link_payloads", state)
+            start_scan.assert_called_once()
+            self.assertIs(start_scan.call_args.kwargs["direct_messages"], True)
+        finally:
+            anime._STATES.pop(uid, None)
+
+    def test_completed_animeT_report_is_the_last_edit_to_its_process_panel(self):
+        uid = 54324
+        state = {
+            "step": "range_processing",
+            "animeT_process": True,
+            "animeT_process_number": 1,
+            "animeT_task_id": "task-final",
+            "animeT_status_message_id": 800,
+            "range_panel_id": 800,
+            "range_processing": True,
+            "range_delivery_cursor": 0,
+            "range_complete_episodes": [1],
+            "posts": [{"text": "Episode {count}"}],
+            "button_refs": [],
+            "range_episode_links": {},
+        }
+        anime._STATES[uid] = state
+        calls = []
+
+        def fake_send_round(tg, user_id, active_state):
+            active_state["range_delivery_cursor"] = 1
+            active_state["range_processing"] = True
+            active_state["step"] = "range_processing"
+
+        with patch.object(anime, "_persist_state", return_value=True), \
+             patch.object(anime, "_send_round", side_effect=fake_send_round), \
+             patch.object(anime, "_anime_queue_task_finished", return_value=True), \
+             patch.object(anime, "_anime_process_identity", return_value=("Title", "")):
+            anime._anime_range_delivery_worker(
+                lambda method, payload: calls.append((method, dict(payload))) or {"ok": True},
+                uid, state, [1],
+            )
+        try:
+            final_edits = [
+                (index, payload) for index, (method, payload) in enumerate(calls)
+                if method == "editMessageText"
+                and payload.get("message_id") == 800
+                and "Delivery complete." in payload.get("text", "")
+            ]
+            self.assertEqual(len(final_edits), 1)
+            self.assertEqual(final_edits[0][1]["message_id"], 800)
+            self.assertEqual(final_edits[0][0], len(calls) - 1)
+            self.assertEqual(state["step"], "range_complete")
         finally:
             anime._STATES.pop(uid, None)
 

@@ -36,13 +36,32 @@ def _read_settings():
 
 
 def _message_text(message):
+    if isinstance(message, str):
+        return message
     return str(getattr(message, "message", None) or getattr(message, "text", None) or "")
+
+
+def _message_urls(message):
+    text = _message_text(message)
+    urls = re.findall(r"(?:https?://|tg://|(?:www\.)?t\.me/)[^\s<>]+", text, re.I)
+    for entity in getattr(message, "entities", None) or []:
+        url = getattr(entity, "url", None)
+        if url:
+            urls.append(str(url))
+    for entity in getattr(message, "caption_entities", None) or []:
+        url = getattr(entity, "url", None)
+        if url:
+            urls.append(str(url))
+    return urls
 
 
 def _generated_link_text(link_message, source_message):
     """Keep generated link text and its original episode metadata separable."""
+    parts = [_message_text(link_message).strip()]
+    parts.extend(_message_urls(link_message))
+    parts.append(_message_text(source_message).strip())
     return "\n".join(
-        text for text in (_message_text(link_message).strip(), _message_text(source_message).strip())
+        text for text in parts
         if text
     )
 
@@ -55,8 +74,11 @@ def _is_service_or_empty(message):
 
 def _link_messages(messages, bot_username):
     username = re.escape(bot_username.lstrip("@").lower())
-    pattern = re.compile(r"https?://t\.me/" + username + r"\?start=[^\s<>]+", re.I)
-    return [m for m in messages if pattern.search(_message_text(m))]
+    pattern = re.compile(r"(?:https?://)?(?:www\.)?t\.me/" + username + r"\?start=[^\s<>]+", re.I)
+    return [
+        message for message in messages
+        if any(pattern.search(url) for url in _message_urls(message))
+    ]
 
 
 async def _find_prompt(client, bot, sent_at):
@@ -161,7 +183,7 @@ async def _wait_generation(client, bot, expected, started_at, links_channel):
     raise TimeoutError(f"{bot}: generation did not report {expected}/{expected} completion")
 
 
-async def _run(client, source_chat, first_id, last_id, links_channel, status_callback):
+async def _run(client, source_chat, first_id, last_id, links_channel, status_callback, payload_callback=None):
     if first_id <= 0 or last_id < first_id:
         raise ValueError("The source message range is invalid.")
     if last_id - first_id + 1 > 10000:
@@ -169,11 +191,14 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
 
     source = await client.get_entity(source_chat)
     messages = []
+    source_metadata = {}
     async for message in client.iter_messages(
         source, min_id=first_id - 1, max_id=last_id + 1, reverse=True
     ):
         if first_id <= int(message.id) <= last_id and not _is_service_or_empty(message):
-            messages.append(message)
+            source_id = int(message.id)
+            messages.append(source_id)
+            source_metadata[source_id] = _message_text(message)[:1024]
     if not messages:
         raise RuntimeError("No usable messages were found in the selected source range.")
 
@@ -234,8 +259,8 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
             else:
                 sent_at = sent_at_by_bot[bot]
             try:
-                for source_message in assigned:
-                    await client.forward_messages(bot, source_message)
+                for source_message_id in assigned:
+                    await client.forward_messages(bot, source_message_id)
                     await asyncio.sleep(0.12)
                 panel, actual = await _find_count_panel(client, bot, sent_at, expected)
                 if panel is None or actual != expected:
@@ -270,45 +295,54 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
         await _wait_generation(client, bot, expected, started_at, links_channel)
 
     latest = await client.get_messages(links_channel, limit=1)
-    last_id = int(latest[0].id) if latest else 0
-    new_messages = []
-    if last_id > before_id:
-        async for message in client.iter_messages(
-            links_channel, min_id=before_id, max_id=last_id + 1, reverse=True
+    output_last_id = int(latest[0].id) if latest else 0
+    generated_ids = []
+    generated_payloads = []
+    received_by_bot = {bot: 0 for bot, _, _ in ready}
+    assigned_index = {bot: 0 for bot, _, _ in ready}
+    expected_by_bot = {bot: expected for bot, expected, _ in ready}
+    if output_last_id > before_id:
+        async for link_message in client.iter_messages(
+            links_channel, min_id=before_id, max_id=output_last_id + 1, reverse=True
         ):
-            new_messages.append(message)
-    generated = []
+            for bot, _, _ in ready:
+                if received_by_bot[bot] >= expected_by_bot[bot] or not _link_messages([link_message], bot):
+                    continue
+                source_id = allocation[bot][assigned_index[bot]]
+                assigned_index[bot] += 1
+                received_by_bot[bot] += 1
+                generated_ids.append(int(link_message.id))
+                payload = {
+                    "message_id": int(link_message.id),
+                    "text": _generated_link_text(link_message, source_metadata.get(source_id, "")),
+                }
+                if callable(payload_callback):
+                    payload_callback(payload)
+                else:
+                    generated_payloads.append(payload)
+                break
+            if all(received_by_bot[bot] >= expected_by_bot[bot] for bot, _, _ in ready):
+                break
     for bot, expected, _started in ready:
-        matches = _link_messages(new_messages, bot)
-        if len(matches) < expected:
-            raise RuntimeError(f"{bot}: completion confirmed, but only {len(matches)}/{expected} link posts were found.")
-        generated.extend(matches[:expected])
-    generated_ids = sorted({int(message.id) for message in generated})
+        if received_by_bot[bot] < expected:
+            raise RuntimeError(f"{bot}: completion confirmed, but only {received_by_bot[bot]}/{expected} link posts were found.")
+    generated_ids = sorted(set(generated_ids))
     if len(generated_ids) != expected_total:
         raise RuntimeError(f"Expected {expected_total} generated link posts, collected {len(generated_ids)}.")
-    generated_payloads = []
-    # Preserve each bot's input order so the channel link can be paired with
-    # its original episode/quality metadata even when the bot's link caption
-    # contains only the anime title.
-    for bot, expected, _started in ready:
-        assigned = allocation[bot]
-        matches = _link_messages(new_messages, bot)[:expected]
-        for link_message, source_message in zip(matches, assigned):
-            generated_payloads.append({
-                "message_id": int(link_message.id),
-                "text": _generated_link_text(link_message, source_message),
-            })
     status_callback(f"Generated and verified {len(generated_ids)}/{expected_total} links; captured channel messages directly.")
     return links_channel, generated_ids[0], generated_ids[-1], links_channel, generated_ids, generated_payloads
 
 
-async def run_range(source_chat, first_id, last_id, status_callback):
+async def run_range(source_chat, first_id, last_id, status_callback, payload_callback=None):
     api_id, api_hash, session, links_channel = _read_settings()
     client = TelegramClient(StringSession(session), api_id, api_hash)
     await client.connect()
     try:
         if not await client.is_user_authorized():
             raise RuntimeError("MT_SESSION is not authorized. Regenerate it locally; do not paste it into chat.")
-        return await _run(client, source_chat, int(first_id), int(last_id), links_channel, status_callback)
+        return await _run(
+            client, source_chat, int(first_id), int(last_id), links_channel,
+            status_callback, payload_callback,
+        )
     finally:
         await client.disconnect()
