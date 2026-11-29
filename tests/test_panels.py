@@ -17,6 +17,77 @@ class DetailsReplyKeyboardCleanupTests(unittest.TestCase):
         self.assertIn(("sendMessage", {"chat_id": 123, "text": "\u2063", "reply_markup": {"remove_keyboard": True}}), calls)
         self.assertIn(("deleteMessage", {"chat_id": 123, "message_id": 999}), calls)
 
+    def test_details_completion_clears_session_and_dismisses_keyboard(self):
+        with (
+            patch.object(bot, "_clear_session") as clear_session,
+            patch.object(bot, "_dismiss_native_reply_keyboard") as dismiss_keyboard,
+        ):
+            bot._finish_details_workflow(123, 123)
+        clear_session.assert_called_once_with(123)
+        dismiss_keyboard.assert_called_once_with(123)
+
+
+class PostDestinationPromptTests(unittest.TestCase):
+    def test_destination_additions_edit_the_existing_selector_prompt(self):
+        uid = 12345
+        state = {}
+        calls = []
+
+        def fake_tg(method, payload):
+            calls.append((method, dict(payload)))
+            if method == "sendMessage":
+                return {"ok": True, "result": {"message_id": 500}}
+            return {"ok": True}
+
+        with (
+            patch.object(bot, "_session", return_value=state),
+            patch.object(bot, "_set_session", side_effect=lambda _uid, value: state.update(value)),
+            patch.object(bot, "_destination_resolve_names"),
+            patch.object(bot, "_destination_targets", return_value=[]),
+            patch.object(bot, "_active_panel_for_chat", return_value=(uid, 77)),
+            patch.object(bot, "edit", return_value={"ok": True}) as edit,
+            patch.object(bot, "tg", side_effect=fake_tg),
+        ):
+            draft = {"id": "draft-1", "created_by": uid, "targets": []}
+            bot.destination_menu(uid, 77, draft)
+            bot.destination_menu(uid, 77, draft)
+
+        self.assertEqual([method for method, _ in calls].count("sendMessage"), 1)
+        prompt_edits = [payload for method, payload in calls if method == "editMessageText"]
+        self.assertEqual(len(prompt_edits), 1)
+        self.assertEqual(prompt_edits[0]["message_id"], 500)
+        self.assertNotIn("Choose Group, Channel, or User", edit.call_args.args[2])
+
+    def test_title_uses_caption_with_media_and_deletes_consumed_input(self):
+        uid = 12345
+        state = {"flow": "post_builder", "step": "title", "pid": "draft-1"}
+        draft = {"id": "draft-1"}
+        media = {"type": "photo", "file_id": "photo-file"}
+        msg = {
+            "message_id": 501,
+            "text": "",
+            "caption": "A normal title",
+            "caption_entities": [],
+            "photo": [{"file_id": "photo-file"}],
+        }
+        with (
+            patch.object(bot, "_session", return_value=state),
+            patch.object(bot, "draft_load", return_value=draft),
+            patch.object(bot, "extract_media", return_value=media),
+            patch.object(bot, "draft_save", return_value=True),
+            patch.object(bot, "log_activity"),
+            patch.object(bot, "_title_emoji_panel_clear"),
+            patch.object(bot, "_delete_admin_input_async") as delete_input,
+            patch.object(bot, "_post_return", return_value={"ok": True}),
+        ):
+            handled = bot._handle_admin_text_unlocked(uid, uid, msg)
+
+        self.assertTrue(handled)
+        self.assertEqual(draft["title"], "A normal title")
+        self.assertEqual(draft["media_items"], [media])
+        delete_input.assert_called_once_with(uid, 501)
+
+
 class PublishedButtonLabelTests(unittest.TestCase):
     def test_published_button_label_is_preserved_through_keyboard_and_telegram_send(self):
         original_label = "ᴏᴘᴇɴ NOW"
@@ -504,9 +575,11 @@ class PersistentPanelTests(unittest.TestCase):
         self.assertNotIn("destination_picker", saved_state)
         self.assertNotIn("destination_picker_requests", saved_state)
         self.assertNotIn("active_destination_draft", saved_state)
-        self.assertIn("destination_keyboard_prompt", saved_state)
-        tg.assert_called_once()
-        self.assertEqual(tg.call_args.args[1]["reply_markup"], {"remove_keyboard": True})
+        self.assertNotIn("destination_keyboard_prompt", saved_state)
+        self.assertTrue(any(
+            args[0] == "sendMessage" and args[1].get("reply_markup") == {"remove_keyboard": True}
+            for args, _ in tg.call_args_list
+        ))
         destination_menu.assert_called_once_with(uid, 77, draft)
 
     def test_destination_bot_admin_check_uses_bot_id_from_token(self):

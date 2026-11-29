@@ -47,6 +47,7 @@ class DestinationPickerTests(unittest.TestCase):
         self.assertIn("My Channel", rendered)
         self.assertNotIn("-100123", rendered)
         self.assertIn("DESTINATION SELECTION", rendered)
+        self.assertNotIn("Select and verify", rendered)
 
 
 if __name__ == "__main__":

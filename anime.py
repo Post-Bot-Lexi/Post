@@ -22,6 +22,7 @@ _MAX_POSTS = 5
 _FIXED_DESTINATIONS = tuple(int(value.strip()) for value in os.environ.get("ANIME_DESTINATION_ID", "").split(",") if value.strip())
 _DB_CLIENT = None
 _DB_COLLECTION = None
+_QUEUE_COLLECTION = None
 
 def _session_collection():
     global _DB_CLIENT, _DB_COLLECTION
@@ -108,15 +109,97 @@ def _delete_saved_state(uid):
             print(f"ANIME SESSION DELETE ERROR uid={uid}: {exc}", flush=True)
     _STATES.pop(int(uid), None)
 
+
+def _anime_queue_collection():
+    """Return the durable queue collection alongside this bot's Anime sessions."""
+    global _QUEUE_COLLECTION
+    if _QUEUE_COLLECTION is not None:
+        return _QUEUE_COLLECTION
+    sessions = _session_collection()
+    if sessions is None:
+        return None
+    try:
+        name = str(sessions.name)
+        suffix = "anime_sessions"
+        prefix = name[:-len(suffix)] if name.endswith(suffix) else ""
+        _QUEUE_COLLECTION = sessions.database[prefix + "anime_task_queues"]
+        return _QUEUE_COLLECTION
+    except Exception as exc:
+        print(f"ANIME QUEUE DB INIT ERROR: {exc}", flush=True)
+        return None
+
+
+def _anime_queue_load(uid):
+    collection = _anime_queue_collection()
+    if collection is None:
+        print(f"ANIME QUEUE DB UNAVAILABLE uid={uid}", flush=True)
+        return None
+    try:
+        record = collection.find_one({"_id": str(int(uid))}) or {}
+        return [copy.deepcopy(task) for task in record.get("tasks") or [] if isinstance(task, dict)]
+    except Exception as exc:
+        print(f"ANIME QUEUE LOAD ERROR uid={uid}: {exc}", flush=True)
+        return None
+
+
+def _anime_queue_persist(uid, tasks):
+    collection = _anime_queue_collection()
+    if collection is None:
+        print(f"ANIME QUEUE DB UNAVAILABLE uid={uid}; queue persistence skipped", flush=True)
+        return False
+    try:
+        collection.update_one(
+            {"_id": str(int(uid))},
+            {"$set": {"tasks": _bson_safe_state(copy.deepcopy(list(tasks or []))),
+                      "updated_at": datetime.now(timezone.utc)}},
+            upsert=True,
+        )
+        return True
+    except Exception as exc:
+        print(f"ANIME QUEUE SAVE ERROR uid={uid}: {exc}", flush=True)
+        return False
+
+
+def _anime_queue_clear(uid):
+    collection = _anime_queue_collection()
+    if collection is None:
+        print(f"ANIME QUEUE DB UNAVAILABLE uid={uid}; queue clear skipped", flush=True)
+        return False
+    try:
+        collection.delete_one({"_id": str(int(uid))})
+        return True
+    except Exception as exc:
+        print(f"ANIME QUEUE CLEAR ERROR uid={uid}: {exc}", flush=True)
+        return False
+
+
 _ANIME_TASK_QUEUES = {}
 _ANIME_QUEUE_RUNNING = set()
 _ANIME_QUEUE_TOTALS = {}
+_ANIME_QUEUE_PANEL_IDS = {}
 
 def _anime_queue_prompt(tg, uid, state, message):
-    keyboard = {"keyboard": [["Next Process", "Start"]], "resize_keyboard": True, "one_time_keyboard": True}
+    markup = {"inline_keyboard": [[
+        {"text": "Next Process", "callback_data": "animeT:queue:next"},
+        {"text": "Start", "callback_data": "animeT:queue:start"},
+    ]]}
     state["step"] = "queue_confirm"
     _persist_state(uid, state)
-    tg("sendMessage", {"chat_id": int(uid), "text": message + "\nUse /cancel to cancel the queue.", "reply_markup": keyboard})
+    panel_id = int(state.get("animeT_panel_id") or 0)
+    payload = {"chat_id": int(uid), "text": message + "\nUse /cancel to cancel the queue.", "reply_markup": markup}
+    if panel_id:
+        result = tg("editMessageText", dict(payload, message_id=panel_id))
+        if not result.get("ok"):
+            print(f"ANIME QUEUE PANEL EDIT ERROR uid={uid} message_id={panel_id}: {result}", flush=True)
+            result = tg("sendMessage", payload)
+    else:
+        result = tg("sendMessage", payload)
+    if result.get("ok"):
+        mid = int((result.get("result") or {}).get("message_id") or panel_id or 0)
+        if mid:
+            state["animeT_panel_id"] = mid
+            state["prompt_ids"] = [mid]
+            _persist_state(uid, state)
 
 def _animeT_starters_prompt(tg, uid, state, notice=None):
     state["step"] = "animeT_starters"
@@ -160,6 +243,9 @@ def _animeT_starters_finish(tg, uid, state, none=False):
         _anime_range_delivery_worker(tg, int(uid), state, state.get("range_complete_episodes") or [], False)
         return True
     if state.get("queue_mode") and state.get("animeT_process"):
+        panel_id = int(state.get("animeT_panel_id") or 0)
+        if panel_id:
+            state["anime_posts_panel_id"] = panel_id
         state["step"] = "posts"
         state.setdefault("posts", [])
         _persist_state(uid, state)
@@ -202,7 +288,8 @@ def _anime_process_identity(state):
 def _anime_process_details_text(state, process_number, status="Saved · Waiting"):
     title, season = _anime_process_identity(state)
     qualities = sorted({q for post in (state.get("posts") or []) for button in _buttons(post)
-                       if (q := _bulk_detect_quality(button.get("text") or ""))})
+                       if (q := _bulk_detect_quality(button.get("text") or ""))},
+                      key=_quality_order)
     count_token = ""
     for post in (state.get("posts") or []):
         for field in ("text", "caption"):
@@ -229,7 +316,13 @@ def _anime_process_details_text(state, process_number, status="Saved · Waiting"
 
 
 def _anime_queue_save_task(tg, uid, state):
-    queue = _ANIME_TASK_QUEUES.setdefault(int(uid), [])
+    uid = int(uid)
+    queue = _ANIME_TASK_QUEUES.get(uid)
+    if queue is None:
+        queue = _anime_queue_load(uid)
+    if queue is None:
+        tg("sendMessage", {"chat_id": uid, "text": "Queue storage is unavailable. This process was not queued; check MongoDB and try again."})
+        return True
     if len(queue) >= 100:
         _anime_queue_prompt(tg, uid, state, "Maximum 100 Anime processes saved. Tap Start to run them in sequence.")
         return True
@@ -237,21 +330,34 @@ def _anime_queue_save_task(tg, uid, state):
     task["queue_mode"] = False
     task.pop("queue_task_active", None)
     task.pop("queue_index", None)
+    task["animeT_queue_panel_id"] = int(state.get("animeT_panel_id") or 0)
     task["prompt_ids"] = []
     task.pop("anime_posts_panel_id", None)
+    task.pop("animeT_panel_id", None)
     task.pop("destination_prompt_id", None)
     task.pop("bulk_prompt_id", None)
     task.pop("range_panel_id", None)
-    queue.append(task)
-    state["animeT_queue_tasks"] = copy.deepcopy(queue)
-    details = _anime_process_details_text(task, len(queue))
+    details = _anime_process_details_text(task, len(queue) + 1)
     # An explicit empty inline keyboard prevents the admin-panel wrapper
     # from injecting its generic Back button onto permanent process reports.
     saved = tg("sendMessage", {"chat_id": int(uid), "text": details,
                                "reply_markup": {"inline_keyboard": []}})
-    if saved.get("ok"):
-        task["animeT_details_message_id"] = int((saved.get("result") or {}).get("message_id") or 0)
-        queue[-1]["animeT_details_message_id"] = task["animeT_details_message_id"]
+    if not saved.get("ok"):
+        print(f"ANIME QUEUE DETAILS SEND ERROR uid={uid}: {saved}", flush=True)
+        tg("sendMessage", {"chat_id": uid, "text": "The process report could not be created, so the task was not queued. Please retry."})
+        return True
+    task["animeT_details_message_id"] = int((saved.get("result") or {}).get("message_id") or 0)
+    task["animeT_panel_id"] = task["animeT_details_message_id"]
+    task["anime_posts_panel_id"] = task["animeT_details_message_id"]
+    candidate = queue + [task]
+    if not _anime_queue_persist(uid, candidate):
+        if task["animeT_details_message_id"]:
+            _delete(tg, uid, task["animeT_details_message_id"])
+        tg("sendMessage", {"chat_id": uid, "text": "Queue storage failed. This process was not queued; check MongoDB and retry."})
+        return True
+    queue = candidate
+    _ANIME_TASK_QUEUES[uid] = queue
+    _ANIME_QUEUE_PANEL_IDS[uid] = int(task.get("animeT_queue_panel_id") or 0)
     # Snapshot after assigning the permanent details message ID so a restored
     # queue retains the same status/report message references.
     state["animeT_queue_tasks"] = copy.deepcopy(queue)
@@ -260,28 +366,56 @@ def _anime_queue_save_task(tg, uid, state):
     return True
 
 def _anime_queue_run_next(tg, uid):
-    queue = list(_ANIME_TASK_QUEUES.get(int(uid)) or [])
+    uid = int(uid)
+    queue = _ANIME_TASK_QUEUES.get(uid)
+    if queue is None:
+        queue = _anime_queue_load(uid)
+    if queue is None:
+        tg("sendMessage", {"chat_id": uid, "text": "Queue storage is unavailable. No AnimeT task was started; check MongoDB and retry."})
+        _ANIME_QUEUE_RUNNING.discard(uid)
+        return
+    queue = list(queue)
     if not queue:
+        panel_id = int(_ANIME_QUEUE_PANEL_IDS.pop(int(uid), 0) or 0)
         _ANIME_TASK_QUEUES.pop(int(uid), None)
         _ANIME_QUEUE_RUNNING.discard(int(uid))
         _ANIME_QUEUE_TOTALS.pop(int(uid), None)
         _STATES.pop(int(uid), None)
-        tg("sendMessage", {"chat_id": int(uid), "text": "All queued /animeT processes completed in the configured order.", "reply_markup": {"remove_keyboard": True}})
+        _anime_queue_clear(uid)
+        text = "All queued /animeT processes completed in the configured order."
+        if panel_id:
+            result = tg("editMessageText", {
+                "chat_id": int(uid), "message_id": panel_id, "text": text,
+                "reply_markup": {"inline_keyboard": []},
+            })
+            if not result.get("ok"):
+                print(f"ANIME QUEUE FINAL PANEL EDIT ERROR uid={uid} message_id={panel_id}: {result}", flush=True)
+        else:
+            tg("sendMessage", {"chat_id": int(uid), "text": text})
         return
-    task = queue.pop(0)
+    task = queue[0]
+    if not _anime_queue_persist(uid, queue):
+        _ANIME_TASK_QUEUES[uid] = queue
+        tg("sendMessage", {"chat_id": uid, "text": "Could not persist the /animeT queue before processing. No task was started; check MongoDB and retry."})
+        _ANIME_QUEUE_RUNNING.discard(uid)
+        return
     _ANIME_TASK_QUEUES[int(uid)] = queue
+    if not _ANIME_QUEUE_PANEL_IDS.get(uid):
+        _ANIME_QUEUE_PANEL_IDS[uid] = int((queue[0] or {}).get("animeT_queue_panel_id") or 0)
     task["animeT_queue_tasks"] = copy.deepcopy(queue)
     queue_total = int(_ANIME_QUEUE_TOTALS.get(int(uid), len(queue) + 1))
-    process_number = max(1, queue_total - len(queue))
+    process_number = max(1, queue_total - len(queue) + 1)
     task["animeT_process_number"] = process_number
+    task["animeT_queue_total"] = queue_total
     task["queue_task_active"] = True
     task["queue_mode"] = False
     task["prompt_ids"] = []
     details_mid = int(task.get("animeT_details_message_id") or 0)
     if details_mid:
+        task["animeT_panel_id"] = details_mid
+        task["anime_posts_panel_id"] = details_mid
         task["range_panel_id"] = details_mid
         task["animeT_status_message_id"] = details_mid
-        title, season = _anime_process_identity(task)
         tg("editMessageText", {"chat_id": int(uid), "message_id": details_mid,
             "text": _anime_process_details_text(task, process_number, "Generating Links..."),
             "reply_markup": {"inline_keyboard": []}})
@@ -320,8 +454,6 @@ def _anime_queue_run_next(tg, uid):
         return
     _STATES[int(uid)] = task
     _persist_state(uid, task)
-    total = queue_total
-    tg("sendMessage", {"chat_id": int(uid), "text": "AnimeT process {}/{} starting.".format(process_number, total), "reply_markup": {"remove_keyboard": True}})
     if task.get("mode") == "bulk":
         task["step"] = "bulk_processing"
         if task.get("bulk_no_links"):
@@ -396,16 +528,107 @@ def _anime_queue_task_finished(tg, uid, state):
     _cleanup_prompt(tg, uid, state)
     _animeT_delete_starters(tg, uid, state)
     _delete_saved_state(uid)
+    queue = list(_ANIME_TASK_QUEUES.get(int(uid)) or [])
+    if queue:
+        remaining = queue[1:]
+        if not _anime_queue_persist(uid, remaining):
+            tg("sendMessage", {
+                "chat_id": int(uid),
+                "text": "The process finished, but MongoDB could not advance the /animeT queue. The completed task remains saved; check the database before retrying to avoid duplicate delivery.",
+            })
+            _ANIME_QUEUE_RUNNING.discard(int(uid))
+            return True
+        _ANIME_TASK_QUEUES[int(uid)] = remaining
     # Start the next process immediately after this process fully completes.
     _anime_queue_run_next(tg, int(uid))
     return True
 
 def _anime_queue_start(tg, uid, state):
+    queue = _ANIME_TASK_QUEUES.get(int(uid))
+    if not queue:
+        queue = _anime_queue_load(uid)
+        if queue is None:
+            tg("sendMessage", {"chat_id": int(uid), "text": "Queue storage is unavailable. No AnimeT task was started; check MongoDB and retry."})
+            return True
+    _ANIME_QUEUE_PANEL_IDS[int(uid)] = int(state.get("animeT_panel_id") or (queue[0] or {}).get("animeT_queue_panel_id") or 0)
+    _ANIME_TASK_QUEUES[int(uid)] = queue
+    panel_id = _ANIME_QUEUE_PANEL_IDS[int(uid)]
+    if panel_id:
+        result = tg("editMessageText", {
+            "chat_id": int(uid), "message_id": panel_id,
+            "text": "Starting {} saved /animeT processes in order.".format(len(queue)),
+            "reply_markup": {"inline_keyboard": []},
+        })
+        if not result.get("ok"):
+            print(f"ANIME QUEUE START PANEL EDIT ERROR uid={uid} message_id={panel_id}: {result}", flush=True)
     _cleanup_prompt(tg, uid, state)
     _STATES.pop(int(uid), None)
     _ANIME_QUEUE_RUNNING.add(int(uid))
-    _ANIME_QUEUE_TOTALS[int(uid)] = len(_ANIME_TASK_QUEUES.get(int(uid)) or [])
+    _ANIME_QUEUE_TOTALS[int(uid)] = len(queue)
     _anime_queue_run_next(tg, int(uid))
+    return True
+
+
+def _anime_queue_recover_active(tg, uid, state):
+    queue = _anime_queue_load(uid)
+    if queue is None:
+        tg("sendMessage", {"chat_id": int(uid), "text": "Queue storage is unavailable. The active task was not resumed; check MongoDB and retry."})
+        return True
+    if not queue or not state.get("queue_task_active"):
+        return False
+    _ANIME_TASK_QUEUES[int(uid)] = queue
+    _ANIME_QUEUE_TOTALS[int(uid)] = int(state.get("animeT_queue_total") or len(queue))
+    _ANIME_QUEUE_PANEL_IDS[int(uid)] = int(state.get("animeT_queue_panel_id") or (queue[0] or {}).get("animeT_queue_panel_id") or 0)
+    if int(uid) in _ANIME_QUEUE_RUNNING:
+        tg("sendMessage", {"chat_id": int(uid), "text": "This /animeT process is already running. Its saved queue and delivery progress were kept."})
+        return True
+    _ANIME_QUEUE_RUNNING.add(int(uid))
+    step = str(state.get("step") or "")
+    if step == "auto_generating":
+        required = ("auto_source_chat_id", "auto_source_first_id", "auto_source_last_id")
+        if not all(state.get(key) for key in required):
+            _ANIME_QUEUE_RUNNING.discard(int(uid))
+            tg("sendMessage", {"chat_id": int(uid), "text": "The saved AnimeT source range is incomplete. Its queue remains saved; correct the source selection before retrying."})
+            return True
+        args = (
+            tg, int(uid), state, int(state["auto_source_chat_id"]),
+            int(state["auto_source_first_id"]), int(state["auto_source_last_id"]),
+        )
+        worker = _anime_auto_range_worker
+    elif step == "links_range_scanning" and state.get("auto_link_payloads"):
+        args = (
+            tg, int(uid), state, int(state["auto_link_source_chat"]),
+            int(state["auto_link_first_id"]), int(state["auto_link_last_id"]),
+        )
+        worker = lambda *worker_args: _anime_links_range_worker(
+            *worker_args,
+            exact_ids=state.get("auto_link_exact_ids"),
+            direct_messages=state.get("auto_link_payloads"),
+        )
+    elif step == "range_processing":
+        args = (tg, int(uid), state, state.get("range_complete_episodes") or [], True)
+        worker = _anime_range_delivery_worker
+    elif step == "bulk_processing":
+        if state.get("bulk_no_links"):
+            _bulk_process_without_links(tg, int(uid), state)
+        else:
+            _bulk_process(tg, int(uid), state)
+        return True
+    elif step in {"links", "paused_delivery"}:
+        if step == "paused_delivery":
+            _ANIME_QUEUE_RUNNING.discard(int(uid))
+            tg("sendMessage", {"chat_id": int(uid), "text": "The saved task is paused. Use its Retry button to resume from the persisted delivery ledger."})
+            return True
+        _send_round(tg, int(uid), state)
+        return True
+    else:
+        _ANIME_QUEUE_RUNNING.discard(int(uid))
+        tg("sendMessage", {"chat_id": int(uid), "text": "The saved /animeT task is not in a resumable processing step. Its queue remains saved; use /cancel only if you intend to discard it."})
+        return True
+    threading.Thread(
+        target=worker, args=args, daemon=True,
+        name=f"animeT-recovery-{int(uid)}",
+    ).start()
     return True
 
 def _get_state(uid):
@@ -446,10 +669,18 @@ def _delete(tg, chat_id, mid):
 def _cleanup_prompt(tg, uid, state, incoming_mid=None):
     if incoming_mid:
         _delete(tg, uid, incoming_mid)
+    persistent_animeT_panel = (
+        int(state.get("animeT_panel_id") or state.get("anime_posts_panel_id") or 0)
+        if state.get("animeT_process") or state.get("queue_task_active")
+        else 0
+    )
     for mid in list(state.get("prompt_ids") or []):
+        if persistent_animeT_panel and int(mid or 0) == persistent_animeT_panel:
+            continue
         _delete(tg, uid, mid)
-    state["prompt_ids"] = []
-    state.pop("anime_posts_panel_id", None)
+    state["prompt_ids"] = [persistent_animeT_panel] if persistent_animeT_panel else []
+    if not persistent_animeT_panel:
+        state.pop("anime_posts_panel_id", None)
     state.pop("destination_prompt_id", None)
 
 
@@ -504,6 +735,8 @@ def _send_prompt(tg, uid, state, text, done=False, done_cancel=True, done_label=
         rows = []
         if state.get("posts"):
             rows.append([{"text": str(done_label), "callback_data": "anime:done"}])
+            if done_cancel:
+                rows.append([{"text": "Cancel", "callback_data": "anime:cancel"}])
         payload["reply_markup"] = {"inline_keyboard": rows} if rows else {"inline_keyboard": []}
     else:
         payload["reply_markup"] = {"inline_keyboard": []}
@@ -1417,7 +1650,8 @@ def _anime_range_report_text(state):
     links = state.get("range_episode_links") or {}
     start, step = _bulk_count_spec(state)
     qualities = sorted({q for ref in (state.get("button_refs") or [])
-                        if (q := _bulk_detect_quality(ref.get("text") or ""))})
+                        if (q := _bulk_detect_quality(ref.get("text") or ""))},
+                       key=_quality_order)
     valid_found = sorted(ep for ep in links if ep >= start and (ep-start) % step == 0)
     count_mode = _bulk_has_count_token(state)
     if count_mode:
@@ -1520,7 +1754,8 @@ def _anime_range_panel(tg, uid, state, notice=None):
 
 def _anime_links_range_worker(tg, uid, state, first_id, last_id, source_chat_id, exact_ids=None, direct_messages=None):
     expected_qualities = sorted({q for ref in (state.get("button_refs") or [])
-                                 if (q := _bulk_detect_quality(ref.get("text") or ""))})
+                                 if (q := _bulk_detect_quality(ref.get("text") or ""))},
+                                key=_quality_order)
     links_by_episode, failed_ids, issues = {}, [], []
     scan_ids = sorted(set(int(x) for x in exact_ids)) if exact_ids is not None else list(range(int(first_id), int(last_id) + 1))
     direct_by_id = {int(item.get("message_id") or 0): item for item in (direct_messages or [])}
@@ -1575,7 +1810,7 @@ def _anime_links_range_worker(tg, uid, state, first_id, last_id, source_chat_id,
                     failed_ids.append(source_id)
                     issues.append(f"Generated channel message {source_id}: message content was not captured.")
                     continue
-                parsed_message = {"text": str(result.get("text") or "")}
+                parsed_message = result
             else:
                 if not isinstance(result, dict) or not result.get("ok"):
                     failed_ids.append(source_id)
@@ -1766,6 +2001,10 @@ def _bulk_detect_quality(value):
                 found.add(standalone[candidates.strip()])
     return next(iter(found)) if len(found) == 1 else None
 
+
+def _quality_order(quality):
+    return {"480": 0, "720": 1, "1080": 2, "4k": 3}.get(str(quality), 99)
+
 def _bulk_detect_episode(value):
     text = _normalise_bulk_text(value)
     patterns = (
@@ -1794,13 +2033,21 @@ def _bulk_extract_link(msg):
         for entity in msg.get(entity_key) or []:
             if str(entity.get("type") or "") == "text_link" and entity.get("url"):
                 entity_urls.append(str(entity["url"]))
-    urls = list(entity_urls)
+    button_parts, button_urls = [], []
+    markup = msg.get("reply_markup") or {}
+    for row in markup.get("inline_keyboard") or []:
+        for button in row or []:
+            if button.get("text"):
+                button_parts.append(str(button["text"]))
+            if button.get("url"):
+                button_urls.append(str(button["url"]))
+    urls = list(entity_urls) + button_urls
     for source in own_parts + reply_parts:
         urls.extend(re.findall(r"(?:https?://|tg://|(?:www\.)?t\.me/)[^\s<>]+", source, re.I))
     url = urls[0].rstrip(".,;:!?)]}") if urls else ""
     if url.lower().startswith(("t.me/", "www.t.me/")):
         url = "https://" + url
-    metadata = "\n".join(own_parts + reply_parts)
+    metadata = "\n".join(own_parts + reply_parts + button_parts)
     metadata = re.sub(r"(?:https?://|tg://|(?:www\.)?t\.me/)[^\s<>]+", " ", metadata, flags=re.I)
     metadata = re.sub(r"\s+", " ", metadata).strip()
     if not url or not _valid_url(url):
@@ -2600,7 +2847,7 @@ def _bulk_finish_posts(tg, uid, state):
 
 def handle_callback(cq, tg, is_admin, admin_ids):
     data = str(cq.get("data") or "")
-    if not (data.startswith("anime:") or data.startswith("animeT:starter:")):
+    if not (data.startswith("anime:") or data.startswith("animeT:starter:") or data.startswith("animeT:queue:")):
         return False
     uid = int((cq.get("from") or {}).get("id") or 0)
     chat = (cq.get("message") or {}).get("chat") or {}
@@ -2610,6 +2857,14 @@ def handle_callback(cq, tg, is_admin, admin_ids):
         state = _get_state(uid)
         if uid not in admin_ids or not is_admin(uid) or str(chat.get("type") or "") != "private" or not state:
             return True
+        if data in {"animeT:queue:next", "animeT:queue:start"} and state.get("step") == "queue_confirm":
+            synthetic = {
+                "message_id": 0,
+                "from": {"id": uid},
+                "chat": {"id": cid, "type": "private"},
+                "text": "Next Process" if data.endswith(":next") else "Start",
+            }
+            return handle_message(synthetic, tg, is_admin, admin_ids)
         if data in {"animeT:starter:none", "animeT:starter:continue"} and state.get("step") == "animeT_starters":
             if data == "animeT:starter:continue" and not state.get("animeT_starter_messages"):
                 _animeT_starters_prompt(tg, uid, state, "Save at least one starter, or choose No Starters.")
@@ -2757,7 +3012,10 @@ def handle_callback(cq, tg, is_admin, admin_ids):
             return True
         if data == "anime:cancel":
             queued = list(_ANIME_TASK_QUEUES.pop(uid, []) or [])
+            _anime_queue_clear(uid)
             _ANIME_QUEUE_RUNNING.discard(uid)
+            _ANIME_QUEUE_TOTALS.pop(uid, None)
+            _ANIME_QUEUE_PANEL_IDS.pop(uid, None)
             for queued_task in queued:
                 _animeT_delete_starters(tg, uid, queued_task)
             _animeT_delete_starters(tg, uid, state)
@@ -2855,10 +3113,45 @@ def handle_message(msg, tg, is_admin, admin_ids):
             if str(chat.get("type") or "") != "private" or uid not in admin_ids or not is_admin(uid):
                 return True
             queue_mode = command == "/animet"
+            prior_state = state
             if queue_mode:
+                recovered_queue = _anime_queue_load(uid)
+                if recovered_queue is None:
+                    tg("sendMessage", {"chat_id": uid, "text": "Queue storage is unavailable. /animeT was not started; check MongoDB and retry."})
+                    return True
+                if prior_state and prior_state.get("queue_task_active"):
+                    _anime_queue_recover_active(tg, uid, prior_state)
+                    _delete(tg, cid, mid)
+                    return True
+                if recovered_queue:
+                    _ANIME_TASK_QUEUES[uid] = recovered_queue
+                    restored_panel_id = int((recovered_queue[0] or {}).get("animeT_queue_panel_id") or 0)
+                    restored_state = {
+                        "step": "queue_confirm",
+                        "mode": "single",
+                        "prompt_ids": [restored_panel_id] if restored_panel_id else [],
+                        "animeT_panel_id": restored_panel_id,
+                        "queue_mode": True,
+                        "animeT_process": True,
+                        "destinations": copy.deepcopy((recovered_queue[0] or {}).get("destinations") or []),
+                        "destination_ids": list((recovered_queue[0] or {}).get("destination_ids") or []),
+                        "destination_id": (recovered_queue[0] or {}).get("destination_id"),
+                    }
+                    _STATES[uid] = restored_state
+                    _persist_state(uid, restored_state)
+                    _anime_queue_prompt(
+                        tg, uid, restored_state,
+                        "Recovered {} saved /animeT processes in their original order. Tap Start to resume.".format(len(recovered_queue)),
+                    )
+                    _delete(tg, cid, mid)
+                    return True
+                if not _anime_queue_clear(uid):
+                    tg("sendMessage", {"chat_id": uid, "text": "Queue storage is unavailable. /animeT was not started; check MongoDB and retry."})
+                    return True
                 _ANIME_TASK_QUEUES[uid] = []
                 _ANIME_QUEUE_RUNNING.discard(uid)
-            prior_state = state
+                _ANIME_QUEUE_TOTALS.pop(uid, None)
+                _ANIME_QUEUE_PANEL_IDS.pop(uid, None)
             state = {
                 "step": "animeT_starters" if queue_mode else "posts", "mode": "single", "prompt_ids": [], "posts": [], "count": 0,
                 "destinations": [{"id": int(destination_id), "title": str(destination_id)} for destination_id in _FIXED_DESTINATIONS],
@@ -2902,8 +3195,17 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if str(chat.get("type") or "") != "private" or uid not in admin_ids or not is_admin(uid):
             return False
         if command in {"/cancel", "/stop"}:
+            if msg.get("superseding_workflow"):
+                if uid in _ANIME_QUEUE_RUNNING:
+                    return True
+                _cleanup_prompt(tg, uid, state, mid)
+                _delete_saved_state(uid)
+                return True
             queued_tasks = list(_ANIME_TASK_QUEUES.pop(uid, None) or [])
+            _anime_queue_clear(uid)
             _ANIME_QUEUE_RUNNING.discard(uid)
+            _ANIME_QUEUE_TOTALS.pop(uid, None)
+            _ANIME_QUEUE_PANEL_IDS.pop(uid, None)
             # Cancellation must clean up the original starter DMs for both the
             # active process and every queued process, just like the inline
             # cancellation callback. Keep the details/report messages intact.
@@ -2916,22 +3218,25 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return True
         if command:
             _cleanup_prompt(tg, uid, state)
-            _ANIME_TASK_QUEUES.pop(uid, None)
-            _ANIME_QUEUE_RUNNING.discard(uid)
             _delete_saved_state(uid)
             return False
         if state.get("step") == "queue_confirm":
             choice = text.strip().lower()
-            if choice in {"next process", "next", "start", "done"}:
-                tg("sendMessage", {"chat_id": uid, "text": "\u2063", "reply_markup": {"remove_keyboard": True}})
             if choice in {"next process", "next"}:
-                queue = _ANIME_TASK_QUEUES.setdefault(uid, [])
+                queue = _ANIME_TASK_QUEUES.get(uid)
+                if queue is None:
+                    queue = _anime_queue_load(uid)
+                    if queue is None:
+                        tg("sendMessage", {"chat_id": uid, "text": "Queue storage is unavailable. The saved processes were not changed; check MongoDB and retry."})
+                        return True
+                    _ANIME_TASK_QUEUES[uid] = queue
                 if len(queue) >= 100:
-                    _send_prompt(tg, uid, state, "Maximum 25 Anime processes saved. Tap Start to run the queue.")
+                    _anime_queue_prompt(tg, uid, state, "Maximum 100 Anime processes saved. Tap Start to run the queue.")
                     _delete(tg, uid, mid)
                     return True
                 fresh = {
                     "step": "animeT_starters", "mode": "single", "prompt_ids": [], "posts": [], "count": 0,
+                    "animeT_panel_id": int(state.get("animeT_panel_id") or 0),
                     "destinations": copy.deepcopy(state.get("destinations") or []),
                     "destination_ids": list(state.get("destination_ids") or []),
                     "destination_id": state.get("destination_id"),

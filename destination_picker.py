@@ -64,7 +64,7 @@ def prompt_text(notice, destinations):
     lines = [
         "<b><u>🎯 DESTINATION SELECTION</u></b>",
         "",
-        "<i>" + html.escape(str(notice or "Select CHANNEL or GROUP destinations. Add more, then tap CONFIRM. CANCEL stops the complete process.")) + "</i>",
+        "<i>" + html.escape(str(notice or "Select CHANNEL or GROUP destinations, then tap CONFIRM.")) + "</i>",
     ]
     names = []
     for item in destinations or []:
@@ -76,7 +76,6 @@ def prompt_text(notice, destinations):
     if names:
         lines.extend(["", "<b>Added Destinations:</b>"])
         lines.extend("<i>{}. {}</i>".format(index, html.escape(name)) for index, name in enumerate(names, 1))
-    lines.extend(["", "<i>Select more destinations or tap CONFIRM to continue.</i>"])
     return "\n".join(lines)
 
 

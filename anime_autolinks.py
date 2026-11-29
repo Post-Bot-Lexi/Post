@@ -39,6 +39,14 @@ def _message_text(message):
     return str(getattr(message, "message", None) or getattr(message, "text", None) or "")
 
 
+def _generated_link_text(link_message, source_message):
+    """Keep generated link text and its original episode metadata separable."""
+    return "\n".join(
+        text for text in (_message_text(link_message).strip(), _message_text(source_message).strip())
+        if text
+    )
+
+
 def _is_service_or_empty(message):
     if getattr(message, "action", None):
         return True
@@ -288,7 +296,7 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
         for link_message, source_message in zip(matches, assigned):
             generated_payloads.append({
                 "message_id": int(link_message.id),
-                "text": _message_text(link_message) + "\\n" + _message_text(source_message),
+                "text": _generated_link_text(link_message, source_message),
             })
     status_callback(f"Generated and verified {len(generated_ids)}/{expected_total} links; captured channel messages directly.")
     return links_channel, generated_ids[0], generated_ids[-1], links_channel, generated_ids, generated_payloads

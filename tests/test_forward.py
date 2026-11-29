@@ -106,6 +106,39 @@ class ForwardAutomaticSelectionTests(unittest.TestCase):
             "chat_id": -100456, "from_chat_id": uid, "message_id": 51,
         })
 
+    def test_range_processing_prompt_does_not_leak_html_tags(self):
+        uid = 765433
+        state = {
+            "step": "range_last", "progress_message_id": 77,
+            "bot_messages": [77], "source_chat_id": -100123,
+            "source_first_id": 10, "source_title": "Source",
+            "destinations": [{"id": -100456, "title": "Target"}],
+            "destination_ids": [-100456],
+        }
+        forward._STATES[uid] = state
+        calls = []
+
+        def fake_tg(method, payload):
+            calls.append((method, dict(payload)))
+            return {"ok": True, "result": {"message_id": payload.get("message_id", 99)}}
+
+        with patch.object(forward.threading, "Thread") as thread:
+            handled = forward.handle_message(
+                {"chat": {"id": uid, "type": "private"}, "from": {"id": uid},
+                 "message_id": 90, "forward_origin": {
+                     "type": "channel", "chat": {"id": -100123, "type": "channel"},
+                     "message_id": 20,
+                 }},
+                fake_tg, lambda user_id: True, {uid},
+            )
+
+        self.assertTrue(handled)
+        edit = next(payload for method, payload in calls if method == "editMessageText")
+        self.assertEqual(edit["message_id"], 77)
+        self.assertEqual(edit["text"], "<i>Processing...</i>")
+        self.assertEqual(edit["parse_mode"], "HTML")
+        thread.return_value.start.assert_called_once()
+
 
 class ForwardDestinationPanelTests(unittest.TestCase):
     def test_added_destination_edits_the_original_picker_prompt(self):
@@ -582,7 +615,7 @@ class ForwardRangeTests(unittest.TestCase):
             self.assertTrue(handled)
             self.assertNotIn(uid, forward._STATES)
             self.assertEqual(set(deleted), {901, 902, 903})
-            self.assertTrue(any(m == "sendMessage" and p.get("text") == "Forward cancelled."
+            self.assertTrue(any(m == "sendMessage" and p.get("text") == "Copy cancelled."
                                 for m, p in sent))
         finally:
             forward._STATES.pop(uid, None)
@@ -634,6 +667,7 @@ class ForwardRangeTests(unittest.TestCase):
         try:
             forward._run_copy_job(fake_tg, uid, state, -1001, 1, 1, -1002)
             report = next(p["text"] for m, p in sent if m == "sendMessage")
+            self.assertIn("Copy task complete.", report)
             self.assertIn("Source: Source Chat", report)
             self.assertIn("Destination: Target Chat", report)
             self.assertNotIn("Full records:", report)

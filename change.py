@@ -108,20 +108,27 @@ def _delete(tg, uid, mid):
     return {"ok": False}
 
 
-def _quality_keyboard(labels, include_default=False):
-    choices=list(labels)
-    rows=[choices[index:index+2] for index in range(0,len(choices),2)]
+def _quality_keyboard(labels, include_default=False, callback_prefix="quality"):
+    choices = list(labels)
+    rows = []
     if include_default:
-        # Keep the default preset at the top, above the quality choices.
-        rows.insert(0, ["Dᴇғᴀᴜʟᴛ"])
-    return {"keyboard":rows,"resize_keyboard":True,"one_time_keyboard":True}
+        rows.append([{"text": "Dᴇғᴀᴜʟᴛ", "callback_data": "change:quality-default"}])
+    rows.extend([
+        [{"text": label, "callback_data": "change:{}:{}".format(callback_prefix, label.lower())}
+         for label in choices[index:index + 2]]
+        for index in range(0, len(choices), 2)
+    ])
+    return {"inline_keyboard": rows}
 
 
 def _quality_mode_prompt(tg, uid, state):
     return _prompt(
         tg, uid, state,
         "Quality variable detected. Choose processing mode:",
-        {"keyboard": [["Batch", "Multiple"]], "resize_keyboard": True, "one_time_keyboard": True},
+        {"inline_keyboard": [[
+            {"text": "Batch", "callback_data": "change:quality-mode:batch"},
+            {"text": "Multiple", "callback_data": "change:quality-mode:multiple"},
+        ]]},
     )
 
 
@@ -129,7 +136,7 @@ def _batch_start_prompt(tg, uid, state):
     return _prompt(
         tg, uid, state,
         "Batch mode selected. Select Starting Quality (480p, 720p, 1080p, or 4K):",
-        _quality_keyboard(("480p", "720p", "1080p", "4K"), include_default=True),
+        _quality_keyboard(("480p", "720p", "1080p", "4K"), include_default=True, callback_prefix="batch-start"),
     )
 
 
@@ -139,17 +146,17 @@ def _batch_final_prompt(tg, uid, state):
     return _prompt(
         tg, uid, state,
         "Select Final Quality for Batch mode (same as or higher than Starting Quality):",
-        _quality_keyboard(labels[start:]),
+        _quality_keyboard(labels[start:], callback_prefix="batch-final"),
     )
 
 
 def _quality_start_prompt(tg, uid, state):
-    return _prompt(tg, uid, state, "Multiple mode selected. Select Starting Quality (480p, 720p, 1080p, or 4K):", _quality_keyboard(("480p", "720p", "1080p", "4K"), include_default=True))
+    return _prompt(tg, uid, state, "Multiple mode selected. Select Starting Quality (480p, 720p, 1080p, or 4K):", _quality_keyboard(("480p", "720p", "1080p", "4K"), include_default=True, callback_prefix="quality-start"))
 
 def _quality_final_prompt(tg, uid, state):
     labels = ("480p", "720p", "1080p", "4K")
     start = max(0, min(3, int(state.get("quality_start") or 0)))
-    return _prompt(tg, uid, state, "Select Final Quality (same as or higher than Starting Quality):", _quality_keyboard(labels[start:]))
+    return _prompt(tg, uid, state, "Select Final Quality (same as or higher than Starting Quality):", _quality_keyboard(labels[start:], callback_prefix="quality-final"))
 
 
 def _quality_sequence_label(start, final):
@@ -216,11 +223,7 @@ def _prompt(tg, uid, state, text, reply_markup=None):
                 _dismiss_reply_keyboard(tg, uid)
             return result if result.get("ok") else {"ok": True, "result": {"message_id": progress_mid}}
         print(f"CHANGE PANEL EDIT FAILED admin={uid} message_id={progress_mid}: {result}", flush=True)
-        # Remove the stale panel before creating its replacement and update the
-        # single tracked panel ID, avoiding two simultaneously visible prompts.
-        _delete(tg, uid, progress_mid)
-        state["progress_message_id"] = 0
-        state["bot_messages"] = [int(mid) for mid in state.get("bot_messages") or [] if int(mid or 0) != progress_mid]
+        return result
     payload = {"chat_id": int(uid), "text": raw, "parse_mode": "HTML"}
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
@@ -1135,7 +1138,6 @@ def _run_change_task_queue(uid, tg, is_admin, admin_ids, initial_report_mid=0):
     queue = list(_TASK_QUEUES.pop(int(uid), []) or [])
     if not queue:
         queue = _queue_restore(uid)
-    _queue_clear(uid)
     if not queue:
         tg("sendMessage", {"chat_id": int(uid), "text": "No saved /changeT tasks. Start /changeT again."})
         return
@@ -1143,14 +1145,22 @@ def _run_change_task_queue(uid, tg, is_admin, admin_ids, initial_report_mid=0):
     try:
         total = len(queue)
         for index, saved in enumerate(queue, 1):
-            _queue_persist(uid, queue[index:])
+            if not _queue_persist(uid, queue[index - 1:]):
+                tg("sendMessage", {
+                    "chat_id": int(uid),
+                    "text": "Could not persist the /changeT queue before processing. No task was started; check MongoDB and retry.",
+                    "reply_markup": {"remove_keyboard": True},
+                })
+                break
             task = dict(saved)
             task.update({
                 "step": "source_last", "queue_mode": False,
                 "bot_messages": [], "count": int(task.get("count") or 0),
             })
             task.pop("destination_prompt_message_id", None)
-            report_mid = int(initial_report_mid or 0) if index == 1 else 0
+            report_mid = int(saved.get("change_report_message_id") or 0)
+            if not report_mid and index == 1:
+                report_mid = int(initial_report_mid or 0)
             if not report_mid:
                 initial = tg("sendMessage", {
                     "chat_id": int(uid), "text": "Task {} of {}: Processing...".format(index, total),
@@ -1159,6 +1169,15 @@ def _run_change_task_queue(uid, tg, is_admin, admin_ids, initial_report_mid=0):
                 if initial.get("ok"):
                     report_mid = int((initial.get("result") or {}).get("message_id") or 0)
             if report_mid:
+                saved["change_report_message_id"] = report_mid
+                task["change_report_message_id"] = report_mid
+                if not _queue_persist(uid, queue[index - 1:]):
+                    tg("sendMessage", {
+                        "chat_id": int(uid),
+                        "text": "Could not save the /changeT report reference before processing. No task was started; check MongoDB and retry.",
+                        "reply_markup": {"remove_keyboard": True},
+                    })
+                    break
                 task["progress_message_id"] = report_mid
                 task["bot_messages"] = [report_mid]
             _STATES[int(uid)] = task
@@ -1195,10 +1214,18 @@ def _run_change_task_queue(uid, tg, is_admin, admin_ids, initial_report_mid=0):
                     tg("editMessageText", {"chat_id": int(uid), "message_id": int(report["message_id"]), "text": report["text"]})
                 else:
                     tg("sendMessage", {"chat_id": int(uid), "text": report["text"]})
-        tg("sendMessage", {"chat_id": int(uid), "text": "All {} /changeT tasks finished in the saved order.".format(total), "reply_markup": {"remove_keyboard": True}})
+            if not _queue_persist(uid, queue[index:]):
+                tg("sendMessage", {
+                    "chat_id": int(uid),
+                    "text": "The task report is complete, but MongoDB could not update the remaining /changeT queue. Check the database before retrying to avoid duplicate processing.",
+                    "reply_markup": {"remove_keyboard": True},
+                })
+                break
+        else:
+            _queue_clear(uid)
+            tg("sendMessage", {"chat_id": int(uid), "text": "All {} /changeT tasks finished in the saved order.".format(total), "reply_markup": {"remove_keyboard": True}})
     finally:
         _TASK_QUEUE_RUNNING.discard(int(uid))
-        _queue_clear(uid)
         _STATES.pop(int(uid), None)
 
 def handle_message(msg, tg, is_admin, admin_ids):
@@ -1217,9 +1244,49 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 tg("sendMessage", {"chat_id": cid, "text": "⛔ Only configured admins can use /change. Verify this Telegram ID in ADMIN_ID/ADMIN_IDS."})
             return True
         with _LOCK:
+            if command == "/changet" and uid in _TASK_QUEUE_RUNNING:
+                tg("sendMessage", {"chat_id": uid, "text": "A /changeT queue is already processing. Its saved queue and report panels were left unchanged."})
+                _delete(tg, cid, mid)
+                return True
+            if command == "/changet" and _queue_collection() is None:
+                tg("sendMessage", {"chat_id": uid, "text": "Queue storage is unavailable. /changeT was not started; check MongoDB and retry."})
+                _delete(tg, cid, mid)
+                return True
             prev = _STATES.pop(uid, None)
             if prev:
                 _cleanup(tg, uid, prev)
+            if command == "/changet":
+                queue = _queue_restore(uid)
+                if queue:
+                    _TASK_QUEUES[uid] = queue
+                    recovery_notice = ""
+                    if (queue[0] or {}).get("change_report_message_id"):
+                        recovery_notice = (
+                            " The head task has a saved processing report from an interrupted run. "
+                            "Inspect it before Start: retrying the source range may repeat messages already delivered."
+                        )
+                    state = {
+                        "step": "queue_confirm",
+                        "count": 0,
+                        "bot_messages": [],
+                        "destination_ids": list(_FIXED_DESTINATIONS),
+                        "destination_id": _FIXED_DESTINATIONS[0],
+                        "queue_mode": True,
+                    }
+                    _STATES[uid] = state
+                    markup = {"inline_keyboard": [[
+                        {"text": "Next Process", "callback_data": "change:queue:next"},
+                        {"text": "Start", "callback_data": "change:queue:start"},
+                    ]]}
+                    _progress_prompt(
+                        tg, uid, state,
+                        "Recovered {} saved /changeT tasks in their original order. Tap Start to resume.{}".format(
+                            len(queue), recovery_notice,
+                        ),
+                        markup,
+                    )
+                    _delete(tg, cid, mid)
+                    return True
             state = {
                 "step": "caption", "count": 0, "bot_messages": [],
                 "caption": None, "entities": [],
@@ -1248,6 +1315,13 @@ def handle_message(msg, tg, is_admin, admin_ids):
         return False
     with _LOCK:
         state = _STATES.get(uid)
+        if command in {"/cancel", "/stop"} and msg.get("superseding_workflow"):
+            if uid in _TASK_QUEUE_RUNNING:
+                return True
+            if state:
+                _cleanup(tg, uid, state, mid)
+                _STATES.pop(uid, None)
+            return True
         if not state:
             return False
         if command in {"/cancel", "/stop"} or text.lower() == "cancel":
@@ -1315,12 +1389,15 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     _delete(tg, cid, mid)
                     return True
                 _cleanup(tg, uid, state, mid)
+                progress_mid = int(state.get("progress_message_id") or 0)
                 fresh = {
-                    "step": "caption", "count": 0, "bot_messages": [],
+                    "step": "caption", "count": 0,
                     "caption": None, "entities": [],
                     "destination_ids": list(_FIXED_DESTINATIONS),
                     "destination_id": _FIXED_DESTINATIONS[0],
                     "queue_mode": True,
+                    "progress_message_id": progress_mid,
+                    "bot_messages": [progress_mid] if progress_mid else [],
                 }
                 _STATES[uid] = fresh
                 _prompt(tg, uid, fresh, "Task {} of 100: Send the new caption. Configure this task as usual, then forward its FIRST and LAST source messages.".format(len(queue) + 1))
@@ -1537,16 +1614,15 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 state["destination_id"] = destinations[0]
                 state["step"] = "mode"
                 _cleanup(tg, uid, state, mid)
-                result = tg("sendMessage", {
-                    "chat_id": uid,
-                    "text": "<b><u><tg-emoji emoji-id=\"5271604874419647061\">📍</tg-emoji> MESSAGE SELECTION</u></b>\n\n<i>One by One processes each message immediately in sequence; no /done needed. Range copies every message between the first and last message from the same source chat. Bot must be an admin in source and destination chats.</i>",
-                    "parse_mode": "HTML",
-                    "reply_markup": {"keyboard": [[{"text": "One by One"}, {"text": "Range"}]], "resize_keyboard": True, "one_time_keyboard": False, "is_persistent": True},
-                })
-                if result.get("ok"):
-                    p_mid = int((result.get("result") or {}).get("message_id") or 0)
-                    if p_mid:
-                        state.setdefault("bot_messages", []).append(p_mid)
+                _prompt(tg, uid, state,
+                    "<b><u>📍 MESSAGE SELECTION</u></b>\n\n"
+                    "<i>One by One processes each message immediately in sequence; no /done needed. "
+                    "Range copies every message between the first and last message from the same source chat. "
+                    "Bot must be an admin in source and destination chats.</i>",
+                    {"inline_keyboard": [[
+                        {"text": "One by One", "callback_data": "change:mode:one-by-one"},
+                        {"text": "Range", "callback_data": "change:mode:range"},
+                    ]]})
                 return True
 
             kind = _destination_picker.selected_kind(state, request_id)
@@ -1804,11 +1880,17 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 task["bot_messages"] = []
                 task.pop("progress_message_id", None)
                 task.pop("destination_prompt_message_id", None)
+                candidate_queue = queue + [task]
+                if not _queue_persist(uid, candidate_queue):
+                    _progress_prompt(tg, uid, state, "Task was not saved because MongoDB is unavailable. Nothing was queued; check the database and retry the LAST forward.")
+                    return True
                 queue.append(task)
-                _queue_persist(uid, queue)
                 _cleanup(tg, uid, state, mid)
                 state["step"] = "queue_confirm"
-                markup = {"keyboard": [["Next Process", "Start"], ["Cancel"]], "resize_keyboard": True, "one_time_keyboard": True}
+                markup = {"inline_keyboard": [[
+                    {"text": "Next Process", "callback_data": "change:queue:next"},
+                    {"text": "Start", "callback_data": "change:queue:start"},
+                ]]}
                 _prompt(tg, uid, state, "Task {} saved in sequence. Next Process adds another task; Start runs the saved queue in order.".format(len(queue)), markup)
                 return True
             token = os.getenv("BOT_TOKEN", "").strip()
@@ -2117,3 +2199,57 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     _delete(tg, cid, mid)
             return True
     return False
+
+
+def handle_callback(cq, tg, is_admin, admin_ids):
+    """Handle inline choices while preserving the active change panel message."""
+    data = str(cq.get("data") or "")
+    if not data.startswith("change:"):
+        return False
+    uid = int((cq.get("from") or {}).get("id") or 0)
+    message = cq.get("message") or {}
+    chat = message.get("chat") or {}
+    if str(chat.get("type") or "") != "private" or uid not in admin_ids or not is_admin(uid):
+        return True
+    with _LOCK:
+        state = _STATES.get(uid)
+        if not state or int(message.get("message_id") or 0) != int(state.get("progress_message_id") or 0):
+            return True
+        allowed = {
+            "quality_mode": {
+                "change:quality-mode:batch": "Batch",
+                "change:quality-mode:multiple": "Multiple",
+            },
+            "mode": {
+                "change:mode:one-by-one": "One by One",
+                "change:mode:range": "Range",
+            },
+            "batch_start": {
+                "change:quality-default": "Default",
+                **{"change:batch-start:" + label: label for label in ("480p", "720p", "1080p", "4k")},
+            },
+            "quality_start": {
+                "change:quality-default": "Default",
+                **{"change:quality-start:" + label: label for label in ("480p", "720p", "1080p", "4k")},
+            },
+            "batch_final": {
+                "change:batch-final:" + label: label for label in ("480p", "720p", "1080p", "4k")
+            },
+            "quality_final": {
+                "change:quality-final:" + label: label for label in ("480p", "720p", "1080p", "4k")
+            },
+            "queue_confirm": {
+                "change:queue:next": "Next Process",
+                "change:queue:start": "Start",
+            },
+        }
+        choice = allowed.get(state.get("step"), {}).get(data)
+        if choice is None:
+            return True
+    synthetic = {
+        "message_id": 0,
+        "from": {"id": uid},
+        "chat": {"id": int(chat.get("id") or uid), "type": "private"},
+        "text": choice,
+    }
+    return handle_message(synthetic, tg, is_admin, admin_ids)

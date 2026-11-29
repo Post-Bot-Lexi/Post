@@ -152,6 +152,16 @@ def _delete_probe_async(tg, chat_id, message_id):
         _delete(tg, chat_id, message_id)
 
 
+def _delete_transient_async(tg, chat_id, message_id):
+    """Remove a Telegram share-service update without delaying the picker edit."""
+    if not chat_id or not message_id:
+        return
+    try:
+        _PROBE_DELETE_POOL.submit(_delete, tg, chat_id, message_id)
+    except RuntimeError:
+        _delete(tg, chat_id, message_id)
+
+
 def cleanup_transients(tg, uid, preserve_state=False):
     """Clear result messages and, unless requested otherwise, cancel stale flow state.
 
@@ -582,7 +592,7 @@ def _run_copy_job(tg, uid, state, source_chat_id, first_id, last_id, destination
                 for value in raw_ids
             ]
         total_copied = total_failed = total_unavailable = 0
-        lines = ["📊 Reports", "Forward task complete.", f"Source: {state.get('source_title') or state['source_chat_id']}"]
+        lines = ["📊 Reports", "Copy task complete.", f"Source: {state.get('source_title') or state['source_chat_id']}"]
         for destination in destinations:
             if cancel_event.is_set():
                 break
@@ -687,9 +697,9 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _delete(tg, uid, local_mid)
             _STATES.pop(uid, None)
             message = (
-                "Forward cancellation requested. Any Telegram copy already in progress may finish; no further messages will be copied."
+                "Copy cancellation requested. Any Telegram copy already in progress may finish; no further messages will be copied."
                 if state.get("step") == "copying"
-                else "Forward cancelled."
+                else "Copy cancelled."
             )
             tg("sendMessage", {"chat_id": cid, "text": message, "reply_markup": {"remove_keyboard": True}})
             return True
@@ -741,7 +751,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 if text.lower() in {"back", "cancel"}:
                     _cleanup(tg, uid, state, mid)
                     _STATES.pop(uid, None)
-                    tg("sendMessage", {"chat_id": cid, "text": "Forward cancelled.", "reply_markup": {"remove_keyboard": True}})
+                    tg("sendMessage", {"chat_id": cid, "text": "Copy cancelled.", "reply_markup": {"remove_keyboard": True}})
                 return True
             try:
                 selected_id = int(selected_id)
@@ -766,7 +776,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _delete(tg, cid, mid)
                 _prompt(tg, uid, state, "Telegram returned an invalid destination. Select it again.")
                 return True
-            _delete(tg, cid, mid)
+            _delete_transient_async(tg, cid, mid)
             _prompt(tg, uid, state, f"Added destination: {title}. Select more destinations or tap Confirm. ({len(state['destinations'])}/10)", _destination_keyboard(state))
             return True
 
@@ -813,7 +823,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             if choice in {"cancel", "back"}:
                 _cleanup(tg, uid, state, mid)
                 _STATES.pop(uid, None)
-                tg("sendMessage", {"chat_id": cid, "text": "Forward cancelled.", "reply_markup": {"remove_keyboard": True}})
+                tg("sendMessage", {"chat_id": cid, "text": "Copy cancelled.", "reply_markup": {"remove_keyboard": True}})
                 return True
             if choice in {"one by one", "one-by-one", "one by one message"}:
                 state["selection_mode"] = "one_by_one"
@@ -871,7 +881,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _cleanup(tg, uid, state, mid)
             state["step"] = "copying"
             state["cancel_event"] = threading.Event()
-            processing = _prompt(tg, uid, state, "<i>Processing...</i>")
+            processing = _prompt(tg, uid, state, "Processing...")
             state["processing_message_id"] = int((processing.get("result") or {}).get("message_id") or 0) if processing.get("ok") else 0
             worker = threading.Thread(
                 target=_run_copy_job,
@@ -891,7 +901,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _STATES.pop(uid, None)
                 tg("sendMessage", {
                     "chat_id": cid,
-                    "text": "Forward complete.\nMessages received: {}\nDelivered to all destinations: {}\nPartial/failed: {}".format(received, delivered, failed),
+                    "text": "Copy complete.\nMessages received: {}\nDelivered to all destinations: {}\nPartial/failed: {}".format(received, delivered, failed),
                     "reply_markup": {"remove_keyboard": True},
                 })
                 return True

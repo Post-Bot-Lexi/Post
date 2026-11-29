@@ -2591,6 +2591,11 @@ def _dismiss_native_reply_keyboard(chat_id):
                 pass
 
 
+def _finish_details_workflow(uid, chat_id):
+    _clear_session(uid)
+    _dismiss_native_reply_keyboard(chat_id)
+
+
 def _details_keyboard():
     return {"keyboard": [[{"text": "👤 User", "request_users": {"request_id": 78101, "user_is_bot": False, "max_quantity": 1, "request_name": True, "request_username": True}}, {"text": "🤖 Bot", "request_users": {"request_id": 78102, "user_is_bot": True, "max_quantity": 1, "request_name": True, "request_username": True}}], [{"text": "📢 Channel", "request_chat": {"request_id": 78103, "chat_is_channel": True, "request_title": True, "request_username": True}}, {"text": "👥 Group", "request_chat": {"request_id": 78104, "chat_is_channel": False, "request_title": True, "request_username": True}}], [{"text": "🏠 My Channel", "request_chat": {"request_id": 78105, "chat_is_channel": True, "chat_is_created": True, "request_title": True, "request_username": True}}, {"text": "🏠 My Group", "request_chat": {"request_id": 78106, "chat_is_channel": False, "chat_is_created": True, "request_title": True, "request_username": True}}]], "resize_keyboard": True, "is_persistent": True}
 
@@ -4473,7 +4478,7 @@ def _destination_sync_legacy(d,targets):
             item for item in (targets or [])
             if not (str(item.get("type") or "") == "channel" and str(item.get("id") or "") == _FIXED_POST_DESTINATION_ID)
         ]
-        targets = [_FIXED_POST_DESTINATION] + extras[:10]
+        targets = [_FIXED_POST_DESTINATION] + extras[:25]
     else:
         targets = []
     d["targets"]=[
@@ -4609,9 +4614,12 @@ def _edit_source_permission(chat_id):
 
 def _destination_picker_error(uid,cid,picker,d,message):
     state=_session(uid)
+    _delete_destination_picker_prompts(uid, state)
     state.pop("destination_picker",None)
     state.pop("destination_picker_requests",None)
     state.pop("active_destination_draft",None)
+    state.pop("destination_keyboard_prompt",None)
+    state.pop("destination_picker_previous_prompt",None)
     _set_session(uid,state)
     tg("sendMessage",{
         "chat_id":cid,
@@ -4626,7 +4634,7 @@ def _destination_picker_error(uid,cid,picker,d,message):
     return False
 
 
-def destination_menu(chat_id,mid,d):
+def destination_menu(chat_id,mid,d,show_picker=True,notice=""):
     # A missing explicit message ID must never create a replacement panel.
     # Resolve the current panel ID for indirect returns such as Publish with
     # no destination configured.
@@ -4642,7 +4650,7 @@ def destination_menu(chat_id,mid,d):
             for i,x in enumerate(targets,1)
         )
     else: summary="No destinations set. Add at least one destination before publishing."
-    text="<b><u>DESTINATION</u></b>\n\n<i>Choose Group, Channel, or User, or forward a message showing the chat name. Up to 25 destinations per post.</i>\n\n"+summary
+    text="<b><u>DESTINATION</u></b>\n\n"+summary
     # The chat panel contains only added destinations/removal actions.
     rows=[]
     for index,item in enumerate(targets):
@@ -4650,6 +4658,8 @@ def destination_menu(chat_id,mid,d):
             continue
         rows.append([btn(f"Remove • {_destination_display_name({'target_type':'user' if item['type']=='user' else 'chat','target':item['id'],'target_name':item.get('title') or ''})}",f"p_dest_remove:{d['id']}:{index}")])
     result=edit(chat_id,mid,text,rows)
+    if not show_picker:
+        return result
     # Request buttons open Telegram's native picker directly on the first tap.
     uid=int(d.get("created_by") or 0)
     state=_session(uid)
@@ -4678,7 +4688,7 @@ def destination_menu(chat_id,mid,d):
         [{"text":"User","request_users":{"request_id":user_id,"user_is_bot":False,"max_quantity":1,"request_name":True,"request_username":True}},
          {"text":"Back"}]
     ],"resize_keyboard":True,"one_time_keyboard":False}
-    prompt_text="Select a destination below, or forward a message from the channel/group you want to use. The bot will detect its source when Telegram shows the chat name."
+    prompt_text=("Destination added: "+str(notice)+"\n\n" if notice else "")+"Select a destination below, or forward a message from the channel/group you want to use."
     old_prompt_id=int(previous_prompt.get("message_id") or 0) if same_draft else 0
     if old_prompt_id:
         prompt=tg("editMessageText",{"chat_id":int(previous_prompt.get("chat_id") or chat_id),"message_id":old_prompt_id,"text":prompt_text})
@@ -4705,15 +4715,43 @@ def _start_destination_picker(uid,cid,pid,dtype,panel_mid):
         return False
     request_id=int(time.time()*1000)%2000000000
     state=_session(uid)
+    previous_prompt = state.get("destination_keyboard_prompt") or {}
     state["destination_picker"]={"pid":str(pid),"type":dtype,"request_id":request_id,"panel_mid":panel_mid,"chat_id":cid}
+    state["destination_picker_previous_prompt"] = previous_prompt
     state["active_destination_draft"]=str(pid)
     _set_session(uid,state)
     if dtype=="user":
         request_button={"text":"Select User","request_users":{"request_id":request_id,"user_is_bot":False,"max_quantity":1,"request_name":True,"request_username":True}}
     else:
         request_button={"text":"Select "+dtype.title(),"request_chat":{"request_id":request_id,"chat_is_channel":dtype=="channel","user_is_admin":True,"bot_is_member":True,"request_title":True,"request_username":True}}
-    tg("sendMessage",{"chat_id":cid,"text":"Choose "+dtype.title()+" using Telegram's native selector. The bot must be an administrator in the selected chat.","reply_markup":{"keyboard":[[request_button],[{"text":"Cancel"}]],"resize_keyboard":True,"one_time_keyboard":False}})
+    prompt = tg("sendMessage",{"chat_id":cid,"text":"Select a "+dtype.title()+" where the bot can post.","reply_markup":{"keyboard":[[request_button],[{"text":"Cancel"}]],"resize_keyboard":True,"one_time_keyboard":False}})
+    if prompt.get("ok"):
+        previous_mid = int(previous_prompt.get("message_id") or 0)
+        if previous_mid:
+            tg("deleteMessage", {
+                "chat_id": int(previous_prompt.get("chat_id") or cid),
+                "message_id": previous_mid,
+            })
+        state["destination_keyboard_prompt"] = {
+            "chat_id": int(cid),
+            "message_id": int((prompt.get("result") or {}).get("message_id") or 0),
+            "pid": str(pid),
+        }
+        state["destination_picker_previous_prompt"] = {}
+        _set_session(uid, state)
     return True
+
+
+def _delete_destination_picker_prompts(uid, state):
+    prompt = state.get("destination_keyboard_prompt") or {}
+    previous = state.get("destination_picker_previous_prompt") or {}
+    for item in (prompt, previous):
+        message_id = int(item.get("message_id") or 0)
+        if message_id:
+            tg("deleteMessage", {
+                "chat_id": int(item.get("chat_id") or uid),
+                "message_id": message_id,
+            })
 
 def _preview_keyboard(rows, button_format=None):
     out=copy.deepcopy(build_published_keyboard(rows, button_format))
@@ -5330,11 +5368,14 @@ def _post_return(uid, chat_id, d, fallback=None, return_cb=None):
 def _message_content(msg, limit=4096):
     """Return incoming text/caption while preserving Premium Emoji entities/codes."""
     raw_text = msg.get("text")
-    if raw_text is None:
+    use_caption = raw_text is None or (
+        not str(raw_text).strip() and msg.get("caption") is not None
+    )
+    if use_caption:
         raw_text = msg.get("caption")
     text = str(raw_text or "")
 
-    entities = msg.get("entities") if msg.get("text") is not None else msg.get("caption_entities")
+    entities = msg.get("caption_entities") if use_caption else msg.get("entities")
     if not isinstance(entities, list):
         entities = []
 
@@ -6022,6 +6063,8 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             panel_send(uid,chat_id,"Dʀᴀғᴛ could not be saved.",[[btn("Back",f"p_open:{pid}",style="primary")]])
             return True
         log_activity(uid,"draft_updated",{"draft_id":pid,"step":str(step)})
+        if step in {"title", "media", "media_replace", "edit_cover"}:
+            _delete_admin_input_async(chat_id, int(msg.get("message_id") or 0))
         _post_return(uid,chat_id,d,fallback=f"p_open:{pid}",return_cb=s.get("return_cb"))
         return True
     d["updated_at"] = time.time()
@@ -6592,6 +6635,8 @@ def callback(cq):
     cid = int((message.get("chat") or {}).get("id") or 0)
     mid = int(message.get("message_id") or 0)
     data = str(cq.get("data") or "")
+    if _session(uid).get("flow") == "details":
+        _finish_details_workflow(uid, cid)
     if _fake_feature:
         try:
             if _feature_panel_call(_fake_feature, "handle_callback", cq, tg, is_admin, ADMIN_IDS):
@@ -6704,6 +6749,14 @@ def callback(cq):
                 return
         except Exception as scan_exc:
             print(f"SCAN CALLBACK ERROR uid={uid}: {scan_exc}", flush=True)
+            traceback.print_exc()
+            return
+    if _change_feature:
+        try:
+            if _feature_panel_call(_change_feature, "handle_callback", cq, tg, is_admin, ADMIN_IDS):
+                return
+        except Exception as change_exc:
+            print(f"CHANGE CALLBACK ERROR uid={uid}: {change_exc}", flush=True)
             traceback.print_exc()
             return
     if _anime_feature:
@@ -7473,7 +7526,7 @@ def callback(cq):
         d=draft_load(pid,uid)
         if d:
             state=_session(uid); state["active_destination_draft"]=str(pid); _set_session(uid,state)
-            destination_menu(cid,mid,d)
+            destination_menu(cid,mid,d,show_picker=False)
             _start_destination_picker(uid,cid,pid,dtype,mid)
         return
     if data.startswith("p_preview:"):
@@ -7735,6 +7788,7 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False):
         "from": {"id": uid},
         "chat": {"id": int(chat_id or uid), "type": "private"},
         "text": "/cancel",
+        "superseding_workflow": not notify,
     }
 
     def quiet_tg(method, payload=None):
@@ -7905,10 +7959,12 @@ def _process_message_impl(msg):
                 if request_id == 78102:
                     shared_user["is_bot"] = True
                 _send_details_user(cid, shared_user)
+            _finish_details_workflow(uid, cid)
             return
         if shared_chat.get("chat_id"):
             req_id = int(shared_chat.get("request_id") or 0)
             _send_details_chat(cid, shared_chat, "channel" if req_id in {78103, 78105} else "group")
+            _finish_details_workflow(uid, cid)
             return
     # /empty owns its private first/last forwarded-message workflow.
     if _empty_feature and not (is_slash_command and incoming_command in core_panel_commands):
@@ -7918,7 +7974,7 @@ def _process_message_impl(msg):
         except Exception as exc:
             print(f"EMPTY COMMAND ERROR uid={uid} chat={cid}: {exc}", flush=True)
             traceback.print_exc()
-    # /forward owns its destination picker and first/last-message conversation.
+    # /copy owns its destination picker and first/last-message conversation.
     # Route it before other optional handlers so shared-chat service updates are
     # consumed by the matching active forward session.
     if _forward_feature and not (is_slash_command and incoming_command in core_panel_commands):
@@ -8139,6 +8195,7 @@ def _process_message_impl(msg):
         except Exception: pass
         pid=str(picker.get("pid") or "")
         panel_mid=int(picker.get("panel_mid") or (_active_panel_for_chat(cid) or (0,0))[1] or 0)
+        _delete_destination_picker_prompts(uid, state)
         _clear_session(uid)
         tg("sendMessage",{"chat_id":cid,"text":"\u2063","reply_markup":{"remove_keyboard":True}})
         d=draft_load(pid,uid)
@@ -8180,7 +8237,14 @@ def _process_message_impl(msg):
         ok,msg_text=_destination_add(d,dtype,target,title=title)
         if ok and draft_save(d):
             log_activity(uid,"destination_added",{"draft_id":pid,"type":dtype,"target":target})
-            _clear_session(uid)
+            if state.get("destination_picker"):
+                _delete_destination_picker_prompts(uid, state)
+                _clear_session(uid)
+            else:
+                state.pop("destination_picker", None)
+                state.pop("destination_picker_previous_prompt", None)
+                state["active_destination_draft"] = pid
+                _set_session(uid, state)
             panel_mid=int(picker.get("panel_mid") or (_active_panel_for_chat(cid) or (0,0))[1] or 0)
             destination_menu(cid,panel_mid,d)
         else:
@@ -8207,7 +8271,14 @@ def _process_message_impl(msg):
         ok,msg_text=_destination_add(d,"user",target,title=user_name)
         if ok and draft_save(d):
             log_activity(uid,"destination_added",{"draft_id":pid,"type":"user","target":target})
-            _clear_session(uid)
+            if state.get("destination_picker"):
+                _delete_destination_picker_prompts(uid, state)
+                _clear_session(uid)
+            else:
+                state.pop("destination_picker", None)
+                state.pop("destination_picker_previous_prompt", None)
+                state["active_destination_draft"] = pid
+                _set_session(uid, state)
             panel_mid=int(picker.get("panel_mid") or (_active_panel_for_chat(cid) or (0,0))[1] or 0)
             destination_menu(cid,panel_mid,d)
         else:
@@ -8256,10 +8327,16 @@ def _process_message_impl(msg):
             tg("deleteMessage",{"chat_id":cid,"message_id":int(msg.get("message_id") or 0)})
             if ok and draft_save(d):
                 log_activity(uid,"destination_added",{"draft_id":pid,"type":dtype,"target":forwarded_target["id"],"source":"forwarded_message"})
-                _clear_session(uid)
+                if state.get("destination_picker"):
+                    _delete_destination_picker_prompts(uid, state)
+                    _clear_session(uid)
+                else:
+                    state.pop("destination_picker", None)
+                    state.pop("destination_picker_previous_prompt", None)
+                    state["active_destination_draft"] = pid
+                    _set_session(uid, state)
                 panel_mid=int((state.get("destination_picker") or {}).get("panel_mid") or (_active_panel_for_chat(cid) or (0,0))[1] or 0)
-                tg("sendMessage",{"chat_id":cid,"text":"Destination detected and added: "+title,"reply_markup":{"remove_keyboard":True}})
-                destination_menu(cid,panel_mid,d)
+                destination_menu(cid,panel_mid,d,notice=title)
             else:
                 picker_context={"pid":pid,"panel_mid":int((state.get("destination_picker") or {}).get("panel_mid") or (_active_panel_for_chat(cid) or (0,0))[1] or 0)}
                 _destination_picker_error(uid,cid,picker_context,original,msg_text if not ok else "The destination could not be saved. Please try again.")
