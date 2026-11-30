@@ -618,9 +618,11 @@ def _run_copy_job(tg, uid, state, source_chat_id, first_id, last_id, destination
         result_ids = []
         processing_mid = int(state.get("processing_message_id") or 0)
         for index, chunk in enumerate(chunks):
+            sent = {"ok": False}
             if index == 0 and processing_mid:
                 sent = tg("editMessageText", {"chat_id": uid, "message_id": processing_mid, "text": chunk})
-            else:
+                # If the panel is stale/uneditable, still deliver the completion report.
+            if not sent.get("ok"):
                 payload = {"chat_id": uid, "text": chunk}
                 if index == len(chunks) - 1:
                     payload["reply_markup"] = {"remove_keyboard": True}
