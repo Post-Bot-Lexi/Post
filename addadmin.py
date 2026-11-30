@@ -260,14 +260,15 @@ def _confirm_destinations(tg, uid, state):
         )
         for index, item in enumerate(destinations, 1)
     ]
-    _prompt_send(
+    # Explicitly hide the chat-picker keyboard at this transition.
+    _send(
         tg, uid,
         "Review before promoting:\nDestinations:\n{}\nUsernames: {}\n\n"
         "MTProto will grant the permissions your logged-in account is authorized to delegate. "
         "Tap Confirm to continue or Cancel to stop.".format(
             "\n".join(destination_lines), names,
         ),
-        {"keyboard": [["Confirm", "Cancel"]], "resize_keyboard": True, "one_time_keyboard": True},
+        {"remove_keyboard": True},
     )
     return True
 
@@ -399,11 +400,10 @@ def handle_message(msg, tg, is_admin, admin_ids):
             if not any(int(item.get("chat_id") or 0) == selected_id for item in destinations):
                 destinations.append(selected)
             _state_save(uid, state)
-            _prompt_send(
-                tg, uid,
-                "{} destination(s) selected. Add another channel/group or tap Confirm.".format(len(destinations)),
-                _chat_picker(),
-            )
+            # Keep the existing chat-picker reply keyboard in place. Sending
+            # another keyboard-bearing prompt (and deleting the previous one)
+            # causes Telegram clients to flicker/hide the picker repeatedly.
+            tg("sendMessage", {"chat_id": int(uid), "text": "{} destination(s) selected. Add another channel/group or tap Confirm.".format(len(destinations))})
             _remove(tg, cid, mid)
             return True
 
