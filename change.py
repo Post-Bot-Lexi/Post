@@ -363,7 +363,7 @@ def _quality_progress(state):
 def _progress_prompt(tg, uid, state, text, reply_markup=None):
     progress_mid = int(state.get("progress_message_id") or 0)
     if progress_mid:
-        payload = {"chat_id": int(uid), "message_id": progress_mid, "text": str(text or ""), "parse_mode": "HTML"}
+        payload = {"chat_id": int(uid), "message_id": progress_mid, "text": str(text or ""), "parse_mode": "HTML", "_bypass_active_panel_router": True}
         if reply_markup is not None and reply_markup != {"remove_keyboard": True}:
             payload["reply_markup"] = reply_markup
         result = tg("editMessageText", payload)
@@ -408,7 +408,7 @@ def _prompt(tg, uid, state, text, reply_markup=None):
         raw = "<i>" + html.escape(raw) + "</i>"
     progress_mid = int(state.get("progress_message_id") or 0)
     if progress_mid:
-        payload = {"chat_id": int(uid), "message_id": progress_mid, "text": raw, "parse_mode": "HTML"}
+        payload = {"chat_id": int(uid), "message_id": progress_mid, "text": raw, "parse_mode": "HTML", "_bypass_active_panel_router": True}
         if reply_markup is not None and reply_markup != {"remove_keyboard": True}:
             payload["reply_markup"] = reply_markup
         result = tg("editMessageText", payload)
@@ -420,7 +420,7 @@ def _prompt(tg, uid, state, text, reply_markup=None):
         # Stale, deleted, or non-editable panel IDs must not block workflow
         # transitions. Fall through to send a new prompt and replace the ID.
         state["progress_message_id"] = 0
-    payload = {"chat_id": int(uid), "text": raw, "parse_mode": "HTML"}
+    payload = {"chat_id": int(uid), "text": raw, "parse_mode": "HTML", "_bypass_active_panel_router": True}
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
     elif reply_markup is None:
