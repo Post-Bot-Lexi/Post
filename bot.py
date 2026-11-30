@@ -1712,6 +1712,25 @@ _CAPTION_FAKE_BUTTONS = {
     ]
 }
 
+def _caption_tg_retry(method, payload):
+    """Never skip caption workflow calls on Telegram 429; wait the exact retry_after and retry."""
+    while True:
+        result = tg(method, payload)
+        if result.get("ok"):
+            return result
+        parameters = result.get("parameters") or {}
+        retry_after = parameters.get("retry_after")
+        is_flood = int(result.get("error_code") or 0) == 429 or retry_after is not None
+        if not is_flood:
+            return result
+        try:
+            wait_seconds = max(1, int(retry_after or 1))
+        except (TypeError, ValueError):
+            wait_seconds = 1
+        print(f"CAPTION FLOOD WAIT: method={method} wait={wait_seconds}s; retrying same operation", flush=True)
+        time.sleep(wait_seconds)
+
+
 def _caption_deliver(chat_id, parsed, media):
     formats = _caption_build_formats(parsed)
     is_photo = bool(media and media.get("type") == "photo")
@@ -1739,10 +1758,10 @@ def _caption_deliver(chat_id, parsed, media):
             payload["reply_markup"] = _CAPTION_FAKE_BUTTONS
         if is_photo:
             payload.update({"photo": media["file_id"], "caption": text})
-            result = tg("sendPhoto", payload)
+            result = _caption_tg_retry("sendPhoto", payload)
         else:
             payload["text"] = text
-            result = tg("sendMessage", payload)
+            result = _caption_tg_retry("sendMessage", payload)
         print("CAPTION DELIVERY: format=%s media=%s ok=%s error=%s" % (index, "photo" if is_photo else "text", bool(result.get("ok")), str(result.get("description") or "")[:250]), flush=True)
         if not result.get("ok"):
             description = str(result.get("description") or "Telegram delivery failed")
@@ -1752,7 +1771,7 @@ def _caption_deliver(chat_id, parsed, media):
             if first_message_id:
                 # Explicitly pin the just-delivered first format. Telegram requires
                 # channel admin rights (edit messages) or group pin permission.
-                pin_result = tg("pinChatMessage", {
+                pin_result = _caption_tg_retry("pinChatMessage", {
                     "chat_id": _CAPTION_DESTINATION,
                     "message_id": first_message_id,
                     "disable_notification": True,
@@ -1768,14 +1787,14 @@ def _caption_deliver(chat_id, parsed, media):
                 parsed["_caption_pin_warning"] = "Format 1 message_id missing from Telegram send result"
                 print("CAPTION PIN: Format 1 sent but message_id unavailable", flush=True)
         if index == 1 and continuation:
-            cont_result = tg("sendMessage", {"chat_id": _CAPTION_DESTINATION, "text": continuation, "parse_mode": "HTML"})
+            cont_result = _caption_tg_retry("sendMessage", {"chat_id": _CAPTION_DESTINATION, "text": continuation, "parse_mode": "HTML"})
             if not cont_result.get("ok"):
                 description = str(cont_result.get("description") or "Telegram continuation failed")
                 return False, f"Format 1 photo sent, but synopsis continuation failed: {description}. Remaining formats stopped."
         # Place the episode counter between Format 2 and Format 3, not after
         # all three formats. This preserves the requested post sequence.
         if index == 2:
-            episode_result = tg("sendMessage", {"chat_id": _CAPTION_DESTINATION, "text": "<b><i>Episode {0count}</i></b>", "parse_mode": "HTML"})
+            episode_result = _caption_tg_retry("sendMessage", {"chat_id": _CAPTION_DESTINATION, "text": "<b><i>Episode {0count}</i></b>", "parse_mode": "HTML"})
             if not episode_result.get("ok"):
                 description = str(episode_result.get("description") or "Episode counter delivery failed")
                 return False, f"Formats 1 and 2 sent, but episode counter failed: {description}. Format 3 stopped."
@@ -1809,7 +1828,7 @@ def _caption_feature_handle(msg, uid, chat_id):
         send(chat_id, "Only a photo attachment is supported for this caption workflow. Please resend as an image.")
         return True
     season_label = "𝐌ᴏᴠɪᴇ:" if parsed["is_movie"] else "𝐒ᴇᴀsᴏɴ:"
-    tg("sendMessage", {"chat_id": _CAPTION_DESTINATION, "text": "<b><i>" + season_label + " " + _caption_html_escape(parsed["season_display"]) + "</i></b>", "parse_mode": "HTML"})
+    _caption_tg_retry("sendMessage", {"chat_id": _CAPTION_DESTINATION, "text": "<b><i>" + season_label + " " + _caption_html_escape(parsed["season_display"]) + "</i></b>", "parse_mode": "HTML"})
     try:
         ok, result_text = _caption_deliver(chat_id, parsed, media)
     except Exception as caption_delivery_exc:
