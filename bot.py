@@ -536,31 +536,38 @@ def tg(method, payload=None):
             except Exception:
                 data = {"ok": False, "description": r.text[:500]}
             if not data.get("ok"):
-                try:
-                    diagnostic_chat_id = int(payload.get("chat_id") or 0)
+                # Telegram reports IDs of already-absent messages as a normal
+                # range-cleanup outcome; avoid flooding production ERROR logs.
+                description = str(data.get("description") or "").lower()
+                already_absent_delete = method == "deleteMessage" and any(
+                    token in description for token in ("message to delete not found", "message_id_invalid")
+                )
+                if not already_absent_delete:
+                    try:
+                        diagnostic_chat_id = int(payload.get("chat_id") or 0)
                 except (TypeError, ValueError):
                     diagnostic_chat_id = 0
-                chat_kind = "private" if diagnostic_chat_id > 0 else (
-                    "group_or_channel" if diagnostic_chat_id < 0 else "unknown"
-                )
-                markup = payload.get("reply_markup")
-                markup_kind = (
-                    "request_chat" if isinstance(markup, dict) and any(
-                        isinstance(button, dict) and "request_chat" in button
-                        for row in (markup.get("keyboard") or []) for button in (row or [])
-                    ) else "request_users" if isinstance(markup, dict) and any(
-                        isinstance(button, dict) and "request_users" in button
-                        for row in (markup.get("keyboard") or []) for button in (row or [])
-                    ) else "other" if markup else "none"
-                )
-                print(
-                    f"TELEGRAM {method} ERROR elapsed={elapsed:.2f}s "
-                    f"chat_id={diagnostic_chat_id} chat_kind={chat_kind} "
-                    f"message_id={payload.get('message_id', 'n/a')} "
-                    f"markup={markup_kind} error={data.get('description', 'unknown')}",
-                    flush=True,
-                )
-            elif elapsed >= 8:
+                    chat_kind = "private" if diagnostic_chat_id > 0 else (
+                        "group_or_channel" if diagnostic_chat_id < 0 else "unknown"
+                    )
+                    markup = payload.get("reply_markup")
+                    markup_kind = (
+                        "request_chat" if isinstance(markup, dict) and any(
+                            isinstance(button, dict) and "request_chat" in button
+                            for row in (markup.get("keyboard") or []) for button in (row or [])
+                        ) else "request_users" if isinstance(markup, dict) and any(
+                            isinstance(button, dict) and "request_users" in button
+                            for row in (markup.get("keyboard") or []) for button in (row or [])
+                        ) else "other" if markup else "none"
+                    )
+                    print(
+                        f"TELEGRAM {method} ERROR elapsed={elapsed:.2f}s "
+                        f"chat_id={diagnostic_chat_id} chat_kind={chat_kind} "
+                        f"message_id={payload.get('message_id', 'n/a')} "
+                        f"markup={markup_kind} error={data.get('description', 'unknown')}",
+                        flush=True,
+                    )
+                elif elapsed >= 8:
                 print(f"TELEGRAM {method} SLOW SUCCESS elapsed={elapsed:.2f}s", flush=True)
             if method in {"deleteMessage", "deleteMessages"}:
                 try:
