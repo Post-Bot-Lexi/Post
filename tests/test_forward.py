@@ -143,7 +143,7 @@ class ForwardAutomaticSelectionTests(unittest.TestCase):
 class ForwardDestinationPanelTests(unittest.TestCase):
     def test_added_destination_edits_the_original_picker_prompt(self):
         calls = []
-        state = {"destination_prompt_id": 77, "bot_messages": [],
+        state = {"destination_prompt_id": 77, "destination_keyboard_message_id": 78, "bot_messages": [78],
                  "destinations": [{"id": -100456, "title": "Target"}]}
         def fake_tg(method, payload):
             calls.append((method, dict(payload)))
