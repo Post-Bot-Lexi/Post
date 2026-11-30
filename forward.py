@@ -743,7 +743,16 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     _delete(tg, cid, mid)
                     _prompt(tg, uid, state, "Please select at least one destination first.", _destination_keyboard(state))
                     return True
-                _exit_destination_picker(tg, uid, state, mid)
+                # Retain the destination selection panel and edit it into the source prompt.
+                # Remove only the keyboard anchor, then hide the persistent keyboard.
+                anchor_mid = int(state.get("destination_keyboard_message_id") or 0)
+                if anchor_mid:
+                    _delete(tg, uid, anchor_mid)
+                state["bot_messages"] = [int(value) for value in state.get("bot_messages") or [] if int(value or 0) != anchor_mid]
+                state.pop("destination_keyboard_message_id", None)
+                if mid:
+                    _delete(tg, uid, mid)
+                _dismiss_reply_keyboard(tg, uid)
                 state["step"] = "source"
                 _prompt(
                     tg, uid, state,
