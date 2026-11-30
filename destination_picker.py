@@ -121,7 +121,7 @@ def show(tg, uid, state, notice=None, destinations=None, prompt_id_key="destinat
             print(f"DESTINATION PANEL SEND FAILED uid={uid}: {result}", flush=True)
             panel_result = result
     if not int(state.get("destination_keyboard_message_id") or 0):
-        keyboard_result = tg("sendMessage", {"chat_id": int(uid), "text": "\u2063", "reply_markup": keyboard(state)})
+        keyboard_result = tg("sendMessage", {"chat_id": int(uid), "text": "<i>Select Option Below. 👇</i>", "parse_mode": "HTML", "reply_markup": keyboard(state)})
         if keyboard_result.get("ok"):
             keyboard_mid = int((keyboard_result.get("result") or {}).get("message_id") or 0)
             if keyboard_mid:
