@@ -2604,7 +2604,23 @@ def handle_callback(cq, tg, is_admin, admin_ids):
         return True
     with _LOCK:
         state = _STATES.get(uid)
-        if not state or int(message.get("message_id") or 0) != int(state.get("progress_message_id") or 0):
+        callback_mid = int(message.get("message_id") or 0)
+        # Recover the durable queue panel state when a Render restart or stale
+        # in-memory state caused a valid queue button callback to be ignored.
+        if (
+            (not state or callback_mid != int(state.get("progress_message_id") or 0))
+            and data in {"change:queue:next", "change:queue:start"}
+        ):
+            saved_count = _queue_count(uid)
+            if saved_count:
+                state = {
+                    "step": "queue_confirm", "count": 0, "bot_messages": [],
+                    "destination_ids": list(_FIXED_DESTINATIONS),
+                    "destination_id": _FIXED_DESTINATIONS[0],
+                    "queue_mode": True, "progress_message_id": callback_mid,
+                }
+                _STATES[uid] = state
+        if not state or callback_mid != int(state.get("progress_message_id") or 0):
             return True
         allowed = {
             "quality_mode": {
