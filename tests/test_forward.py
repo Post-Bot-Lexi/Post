@@ -172,6 +172,34 @@ class ForwardDestinationPanelTests(unittest.TestCase):
         self.assertIn("Target", calls[0][1]["text"])
 
 
+    def test_confirm_edits_picker_panel_into_source_prompt(self):
+        uid = 123456
+        state = {"step": "destination", "bot_messages": [77, 78],
+                 "destination_prompt_id": 77, "destination_keyboard_message_id": 78,
+                 "progress_message_id": 77, "destinations": [{"id": -100456, "title": "Target"}],
+                 "destination_ids": [-100456]}
+        forward._STATES[uid] = state
+        calls = []
+        def fake_tg(method, payload):
+            calls.append((method, dict(payload)))
+            if method == "sendMessage" and payload.get("reply_markup") == {"remove_keyboard": True}:
+                return {"ok": True, "result": {"message_id": 90}}
+            return {"ok": True, "result": {"message_id": payload.get("message_id", 77)}}
+        try:
+            handled = forward.handle_message(
+                {"chat": {"id": uid, "type": "private"}, "from": {"id": uid},
+                 "message_id": 89, "text": "CONFIRM"},
+                fake_tg, lambda user_id: True, {uid})
+            self.assertTrue(handled)
+            edit = next(payload for method, payload in calls if method == "editMessageText")
+            self.assertEqual(edit["message_id"], 77)
+            self.assertIn("Send the first source message", edit["text"])
+            self.assertNotIn(("deleteMessage", {"chat_id": uid, "message_id": 77}), calls)
+            self.assertIn(("deleteMessage", {"chat_id": uid, "message_id": 78}), calls)
+            self.assertEqual(state["progress_message_id"], 77)
+        finally:
+            forward._STATES.pop(uid, None)
+
 class ForwardRangeTests(unittest.TestCase):
     def test_range_endpoint_accepts_public_channel_link(self):
         calls = []
