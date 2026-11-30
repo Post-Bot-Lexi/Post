@@ -748,7 +748,22 @@ def _animeT_deliver_saved_starters(tg, uid, task):
                     error = str((sent or {}).get("description") or "send failed")
                     errors.append(f"{destination_id}: {error}")
                 else:
-                    ledger[key] = {"sent": True}
+                    sent_mid = int(((sent.get("result") or {}).get("message_id") or 0))
+                    ledger[key] = {"sent": True, "message_id": sent_mid}
+                    # Pin only the first starter for each destination. Later starter
+                    # messages must never replace this pin.
+                    if index == 0 and sent_mid:
+                        pinned = tg("pinChatMessage", {
+                            "chat_id": destination_id,
+                            "message_id": sent_mid,
+                            "disable_notification": True,
+                        })
+                        if not isinstance(pinned, dict) or not pinned.get("ok"):
+                            pin_error = str((pinned or {}).get("description") or "pin failed")
+                            errors.append(f"{destination_id}: first starter delivered but could not be pinned: {pin_error}")
+                            print(f"ANIMET FIRST STARTER PIN ERROR uid={uid} destination={destination_id} message_id={sent_mid}: {pin_error}", flush=True)
+                        else:
+                            ledger[key]["pinned"] = True
                 _persist_state(uid, task)
             except Exception as exc:
                 print(f"ANIMET STARTER SEND ERROR uid={uid} destination={destination_id}: {exc}", flush=True)
