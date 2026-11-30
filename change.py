@@ -1633,7 +1633,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             prompt = "<i>Send the new caption. Variables: {count} for numbering, {quality} for quality, {qualityd} for quality with labels like 480p [SD]. Then choose a video cover and One by One or Range. Use /cancel to stop.</i>"
             # Send plain text here: the old hand-counted entity offsets overlapped,
             # which can make Telegram reject the entire /change prompt.
-            result = tg("sendMessage", {"chat_id": uid, "text": prompt, "parse_mode": "HTML", "reply_markup": {"remove_keyboard": True}})
+            result = tg("sendMessage", {"chat_id": uid, "text": prompt, "parse_mode": "HTML", "reply_markup": {"remove_keyboard": True}, "_bypass_active_panel_router": True})
             if result.get("ok"):
                 p_mid = int((result.get("result") or {}).get("message_id") or 0)
                 if p_mid:
