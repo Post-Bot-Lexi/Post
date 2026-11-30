@@ -260,16 +260,16 @@ def _confirm_destinations(tg, uid, state):
         )
         for index, item in enumerate(destinations, 1)
     ]
-    # Explicitly hide the chat-picker keyboard at this transition.
-    _send(
-        tg, uid,
+    review_text = (
         "Review before promoting:\nDestinations:\n{}\nUsernames: {}\n\n"
-        "MTProto will grant the permissions your logged-in account is authorized to delegate. "
-        "Tap Confirm to continue or Cancel to stop.".format(
+        "MTProto will grant the permissions your logged-in account is authorized to delegate.".format(
             "\n".join(destination_lines), names,
-        ),
-        {"remove_keyboard": True},
+        )
     )
+    _prompt_send(tg, uid, review_text, {"inline_keyboard": [[
+        {"text": "Confirm", "callback_data": "addadmin_confirm"},
+        {"text": "Cancel", "callback_data": "addadmin_cancel"},
+    ]]})
     return True
 
 
@@ -432,3 +432,33 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _remove(tg, cid, mid)
             return True
     return False
+
+def handle_callback(cq, tg, is_admin, admin_ids, answer_callback):
+    """Handle addadmin review inline-button actions."""
+    uid = int((cq.get("from") or {}).get("id") or 0)
+    data = str(cq.get("data") or "")
+    if data not in {"addadmin_confirm", "addadmin_cancel"}: return False
+    if uid not in admin_ids or not is_admin(uid):
+        answer_callback(cq.get("id"), "Not authorized.", True); return True
+    with _LOCK:
+        state = _state_get(uid)
+        if not state or state.get("step") != "confirm":
+            answer_callback(cq.get("id"), "This confirmation has expired.", True); return True
+        message = cq.get("message") or {}
+        message_chat_id = int((message.get("chat") or {}).get("id") or uid)
+        message_id = int(message.get("message_id") or 0)
+        if data == "addadmin_cancel":
+            _state_pop(uid); answer_callback(cq.get("id"), "Cancelled.")
+            _send(tg, uid, "Admin promotion cancelled.", {"remove_keyboard": True})
+            try: tg("editMessageReplyMarkup", {"chat_id": message_chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []}})
+            except Exception: pass
+            return True
+        answer_callback(cq.get("id"), "Promotion started.")
+        _send(tg, uid, "Processing administrator promotions...")
+        try: results = _promote_all(uid, tg, state)
+        except Exception as exc: results = ["Promotion process stopped: {}".format(str(exc)[:220])]
+        _state_pop(uid)
+        try: tg("editMessageReplyMarkup", {"chat_id": message_chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []}})
+        except Exception: pass
+        _send_reports(tg, uid, results)
+        return True
