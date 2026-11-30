@@ -82,43 +82,53 @@ def prompt_text(notice, destinations):
 
 
 def show(tg, uid, state, notice=None, destinations=None, prompt_id_key="destination_prompt_id", tracked_ids_key="bot_messages"):
-    """Edit one persistent picker message; create it only when no usable panel exists."""
+    """Keep editable text panel separate from the ReplyKeyboard anchor message."""
     text = prompt_text(notice, destinations)
+    tracked = state.setdefault(tracked_ids_key, [])
     message_id = int(state.get(prompt_id_key) or 0)
     if message_id:
-        result = tg("editMessageText", {
-            "chat_id": int(uid), "message_id": message_id,
-            "text": text, "parse_mode": "HTML",
-        })
+        result = tg("editMessageText", {"chat_id": int(uid), "message_id": message_id, "text": text, "parse_mode": "HTML"})
         description = str(result.get("description") or "").lower()
         if result.get("ok") or "message is not modified" in description:
             state["progress_message_id"] = message_id
-            return result if result.get("ok") else {"ok": True, "result": {"message_id": message_id}}
-        print(
-            f"DESTINATION PANEL EDIT FAILED uid={uid} message_id={message_id}: "
-            f"{result.get('description') or result}",
-            flush=True,
-        )
-        # Remove the stale picker before creating a replacement; clear tracked ID.
-        try:
-            tg("deleteMessage", {"chat_id": int(uid), "message_id": message_id})
-        except Exception as delete_exc:
-            print(f"DESTINATION PANEL STALE DELETE ERROR uid={uid} message_id={message_id}: {delete_exc}", flush=True)
-        state.pop(prompt_id_key, None)
-        if state.get("progress_message_id") == message_id:
-            state.pop("progress_message_id", None)
-        tracked = state.get(tracked_ids_key) or []
-        state[tracked_ids_key] = [int(mid) for mid in tracked if int(mid or 0) != message_id]
-    result = tg("sendMessage", {
-        "chat_id": int(uid), "text": text, "parse_mode": "HTML",
-        "reply_markup": keyboard(state),
-    })
-    if result.get("ok"):
-        new_id = int((result.get("result") or {}).get("message_id") or 0)
-        if new_id:
-            state[prompt_id_key] = new_id
-            state["progress_message_id"] = new_id
-            tracked = state.setdefault(tracked_ids_key, [])
-            if new_id not in tracked:
-                tracked.append(new_id)
-    return result
+            panel_result = result if result.get("ok") else {"ok": True, "result": {"message_id": message_id}}
+        else:
+            print(f"DESTINATION PANEL EDIT FAILED uid={uid} message_id={message_id}: {result.get('description') or result}", flush=True)
+            try:
+                tg("deleteMessage", {"chat_id": int(uid), "message_id": message_id})
+            except Exception as delete_exc:
+                print(f"DESTINATION PANEL STALE DELETE ERROR uid={uid} message_id={message_id}: {delete_exc}", flush=True)
+            state.pop(prompt_id_key, None)
+            if state.get("progress_message_id") == message_id:
+                state.pop("progress_message_id", None)
+            state[tracked_ids_key] = [int(mid) for mid in tracked if int(mid or 0) != message_id]
+            message_id = 0
+            panel_result = None
+    else:
+        panel_result = None
+    if not message_id:
+        result = tg("sendMessage", {"chat_id": int(uid), "text": text, "parse_mode": "HTML"})
+        if result.get("ok"):
+            message_id = int((result.get("result") or {}).get("message_id") or 0)
+            if message_id:
+                state[prompt_id_key] = message_id
+                state["progress_message_id"] = message_id
+                tracked = state.setdefault(tracked_ids_key, [])
+                if message_id not in tracked:
+                    tracked.append(message_id)
+                panel_result = result
+        else:
+            print(f"DESTINATION PANEL SEND FAILED uid={uid}: {result}", flush=True)
+            panel_result = result
+    if not int(state.get("destination_keyboard_message_id") or 0):
+        keyboard_result = tg("sendMessage", {"chat_id": int(uid), "text": "\u2063", "reply_markup": keyboard(state)})
+        if keyboard_result.get("ok"):
+            keyboard_mid = int((keyboard_result.get("result") or {}).get("message_id") or 0)
+            if keyboard_mid:
+                state["destination_keyboard_message_id"] = keyboard_mid
+                tracked = state.setdefault(tracked_ids_key, [])
+                if keyboard_mid not in tracked:
+                    tracked.append(keyboard_mid)
+        else:
+            print(f"DESTINATION KEYBOARD SEND FAILED uid={uid}: {keyboard_result}", flush=True)
+    return panel_result or {"ok": True, "result": {"message_id": message_id}}
