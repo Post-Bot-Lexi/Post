@@ -236,6 +236,25 @@ def _prompt(tg, uid, state, text, reply_markup=None):
         print(f"FORWARD PROMPT FAILED uid={uid}: {result}", flush=True)
     return result
 
+
+
+def _exit_destination_picker(tg, uid, state, incoming_mid=None):
+    """Delete picker panel/anchor and dismiss its persistent keyboard."""
+    ids = set(int(mid or 0) for mid in (state.get("bot_messages") or []))
+    ids.update((int(state.get("destination_prompt_id") or 0), int(state.get("destination_keyboard_message_id") or 0), int(state.get("progress_message_id") or 0)))
+    if incoming_mid:
+        ids.add(int(incoming_mid))
+    for mid in sorted(ids):
+        if mid > 0:
+            _delete(tg, uid, mid)
+    state["bot_messages"] = []
+    state.pop("destination_prompt_id", None)
+    state.pop("destination_keyboard_message_id", None)
+    state.pop("progress_message_id", None)
+    result = tg("sendMessage", {"chat_id": int(uid), "text": "Keyboard dismissed.", "reply_markup": {"remove_keyboard": True}})
+    if result.get("ok"):
+        _delete(tg, uid, int((result.get("result") or {}).get("message_id") or 0))
+
 def _destination_keyboard(state):
     return _destination_picker.keyboard(state)
 
@@ -711,6 +730,9 @@ def handle_message(msg, tg, is_admin, admin_ids):
             tg("sendMessage", {"chat_id": cid, "text": message, "reply_markup": {"remove_keyboard": True}})
             return True
         if command and not (command == "/done" and state.get("step") == "messages"):
+            if state.get("step") == "destination":
+                _exit_destination_picker(tg, uid, state, mid)
+                _STATES.pop(uid, None)
             return False
 
         if state.get("step") == "destination":
@@ -721,7 +743,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     _delete(tg, cid, mid)
                     _prompt(tg, uid, state, "Please select at least one destination first.", _destination_keyboard(state))
                     return True
-                _cleanup(tg, uid, state, mid)
+                _exit_destination_picker(tg, uid, state, mid)
                 state["step"] = "source"
                 _prompt(
                     tg, uid, state,
@@ -756,10 +778,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     flush=True,
                 )
                 if text.lower() in {"back", "cancel"}:
-                    _cleanup(tg, uid, state, mid)
-                    leftover_panel = int(state.get("progress_message_id") or 0)
-                    if leftover_panel:
-                        _delete(tg, uid, leftover_panel)
+                    _exit_destination_picker(tg, uid, state, mid)
                     _STATES.pop(uid, None)
                     tg("sendMessage", {"chat_id": cid, "text": "Copy cancelled.", "reply_markup": {"remove_keyboard": True}})
                 return True
