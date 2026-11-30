@@ -416,8 +416,10 @@ def _prompt(tg, uid, state, text, reply_markup=None):
             if reply_markup is None or reply_markup == {"remove_keyboard": True}:
                 _dismiss_reply_keyboard(tg, uid)
             return result if result.get("ok") else {"ok": True, "result": {"message_id": progress_mid}}
-        print(f"CHANGE PANEL EDIT FAILED admin={uid} message_id={progress_mid}: {result}", flush=True)
-        return result
+        print(f"CHANGE PANEL EDIT FAILED admin={uid} message_id={progress_mid}: {result}; sending fresh prompt", flush=True)
+        # Stale, deleted, or non-editable panel IDs must not block workflow
+        # transitions. Fall through to send a new prompt and replace the ID.
+        state["progress_message_id"] = 0
     payload = {"chat_id": int(uid), "text": raw, "parse_mode": "HTML"}
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
