@@ -7853,6 +7853,19 @@ def _process_message_impl(msg):
     text_hint = str(msg.get("text") or msg.get("caption") or "")[:80]
     print(f"PROCESS MESSAGE START uid={uid} chat={cid} text={text_hint!r}", flush=True)
 
+    # Telegram pin-service notifications are noise: delete them immediately in every chat
+    # where this bot has delete-message permission, including its own /caption pins.
+    if msg.get("pinned_message"):
+        service_mid = int(msg.get("message_id") or 0)
+        if cid and service_mid:
+            try:
+                result = tg("deleteMessage", {"chat_id": cid, "message_id": service_mid})
+                if not result.get("ok"):
+                    print(f"PIN SERVICE MESSAGE DELETE FAILED chat={cid} mid={service_mid}: {result.get('description')}", flush=True)
+            except Exception as exc:
+                print(f"PIN SERVICE MESSAGE DELETE ERROR chat={cid} mid={service_mid}: {exc}", flush=True)
+        return
+
     # Normalize only known Small Caps control words; arbitrary user content stays intact.
     normalized_control = _fontpost_normalize_control_text(msg.get("text"))
     if normalized_control != msg.get("text"):
