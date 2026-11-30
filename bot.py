@@ -536,8 +536,8 @@ def tg(method, payload=None):
             except Exception:
                 data = {"ok": False, "description": r.text[:500]}
             if not data.get("ok"):
-                # Telegram reports IDs of already-absent messages as a normal
-                # range-cleanup outcome; avoid flooding production ERROR logs.
+                # Already absent IDs are expected during inclusive range cleanup.
+                # Suppress noisy ERROR logs for these normal delete outcomes.
                 description = str(data.get("description") or "").lower()
                 already_absent_delete = method == "deleteMessage" and any(
                     token in description for token in ("message to delete not found", "message_id_invalid")
@@ -545,8 +545,8 @@ def tg(method, payload=None):
                 if not already_absent_delete:
                     try:
                         diagnostic_chat_id = int(payload.get("chat_id") or 0)
-                except (TypeError, ValueError):
-                    diagnostic_chat_id = 0
+                    except (TypeError, ValueError):
+                        diagnostic_chat_id = 0
                     chat_kind = "private" if diagnostic_chat_id > 0 else (
                         "group_or_channel" if diagnostic_chat_id < 0 else "unknown"
                     )
@@ -567,7 +567,7 @@ def tg(method, payload=None):
                         f"markup={markup_kind} error={data.get('description', 'unknown')}",
                         flush=True,
                     )
-                elif elapsed >= 8:
+            elif elapsed >= 8:
                 print(f"TELEGRAM {method} SLOW SUCCESS elapsed={elapsed:.2f}s", flush=True)
             if method in {"deleteMessage", "deleteMessages"}:
                 try:
