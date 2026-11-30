@@ -156,9 +156,11 @@ def _delete_one(tg, chat_id, mid):
         time.sleep(delay)
         attempts += 1
         result = _delete(tg, chat_id, mid)
-    if (result or {}).get("ok") or _is_already_absent(result):
-        return mid, True, ""
-    return mid, False, str((result or {}).get("description") or "Telegram rejected deletion")
+    if (result or {}).get("ok"):
+        return mid, "deleted", ""
+    if _is_already_absent(result):
+        return mid, "missing", ""
+    return mid, "failed", str((result or {}).get("description") or "Telegram rejected deletion")
 
 
 def _run_delete(tg, uid, state, chat_id, first_id, last_id):
@@ -180,15 +182,17 @@ def _run_delete(tg, uid, state, chat_id, first_id, last_id):
             try:
                 records.append(future.result())
             except Exception as exc:
-                records.append((mid, False, str(exc)))
+                records.append((mid, "failed", str(exc)))
     records.sort(key=lambda item: item[0])
-    deleted = sum(1 for _, ok, _ in records if ok)
-    failed = [(mid, error) for mid, ok, error in records if not ok]
+    deleted = sum(1 for _, status, _ in records if status == "deleted")
+    missing = sum(1 for _, status, _ in records if status == "missing")
+    failed = [(mid, error) for mid, status, error in records if status == "failed"]
     lines = [
         "📊 Reports",
         "Delete task complete.",
         f"Target: {target_name}",
-        f"Deleted or already missing: {deleted}",
+        f"Deleted: {deleted}",
+        f"Already missing: {missing}",
         f"Failed: {len(failed)}",
     ]
     if failed:
