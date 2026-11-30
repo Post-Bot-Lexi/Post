@@ -33,15 +33,13 @@ def _state_get(uid):
     try:
         doc = _collection().find_one({"_id": int(uid), "expires_at": {"$gt": time.time()}})
         if doc and isinstance(doc.get("state"), dict):
-            _STATES[int(uid)] = doc["state"]; return doc["state"]
+            return doc["state"]
     except Exception as exc: print(f"ADDADMIN STATE LOAD ERROR uid={uid}: {exc}", flush=True)
-    return _STATES.get(int(uid))
+    return None
 def _state_save(uid, state):
-    _STATES[int(uid)] = state
     try: _collection().update_one({"_id": int(uid)}, {"$set": {"state": state, "expires_at": time.time()+_STATE_TTL}}, upsert=True)
     except Exception as exc: print(f"ADDADMIN STATE SAVE ERROR uid={uid}: {exc}", flush=True)
 def _state_pop(uid):
-    _STATES.pop(int(uid), None)
     try: _collection().delete_one({"_id": int(uid)})
     except Exception as exc: print(f"ADDADMIN STATE DELETE ERROR uid={uid}: {exc}", flush=True)
 def _prompt_send(tg, uid, text, markup=None):
