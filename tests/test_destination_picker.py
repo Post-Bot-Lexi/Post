@@ -45,7 +45,7 @@ class DestinationPickerTests(unittest.TestCase):
         self.assertEqual(state["progress_message_id"], 88)
         self.assertNotIn(77, state["bot_messages"])
         self.assertIn(("deleteMessage", {"chat_id": 123, "message_id": 77}), calls)
-        self.assertEqual(sum(method == "sendMessage" for method, _ in calls), 1)
+        self.assertEqual(sum(method == "sendMessage" for method, _ in calls), 2)\n        self.assertEqual(sum(method == "editMessageText" for method, _ in calls), 1)
 
     def test_picker_panel_is_separate_from_keyboard_anchor_and_editable(self):
         calls = []
