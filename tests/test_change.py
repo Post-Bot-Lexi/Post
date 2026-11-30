@@ -1236,7 +1236,7 @@ class FixedChangeDestinationTests(unittest.TestCase):
 class ChangeTaskQueueTests(unittest.TestCase):
     def tearDown(self):
         change._TASK_QUEUE_RUNNING.clear()
-        for uid in (70101, 70102):
+        for uid in (70101, 70102, 70107, 70108, 70112):
             change._STATES.pop(uid, None)
 
     def test_changeT_queue_head_restores_from_durable_storage(self):
@@ -1289,7 +1289,7 @@ class ChangeTaskQueueTests(unittest.TestCase):
             task["change_delivery_cursors"],
         )
 
-    def test_changeT_startup_resumes_checkpointed_running_task(self):
+    def test_changeT_startup_offers_continue_for_checkpointed_running_task(self):
         uid = 70107
         queued = [{"change_task_id": "task-2", "source_first_id": 10,
                    "source_last_id": 20, "change_delivery_cursors": {}}]
@@ -1300,20 +1300,38 @@ class ChangeTaskQueueTests(unittest.TestCase):
                     "active_task_id": "task-2",
                 }
 
+        calls = []
+
+        def fake_tg(method, payload):
+            calls.append((method, dict(payload)))
+            return {"ok": True, "result": {"message_id": 906}}
+
         with patch.object(change, "_queue_collection", return_value=FakeCollection()), \
              patch.object(change, "_queue_count", return_value=1), \
              patch.object(change, "_queue_peek", return_value=queued[0]), \
              patch.object(change.threading, "Thread") as thread:
             change.recover_queued_tasks(
-                lambda method, payload: {"ok": True},
+                fake_tg,
                 lambda user_id: True,
                 {uid},
             )
-        thread.assert_called_once()
-        self.assertEqual(thread.call_args.kwargs["target"], change._run_change_task_queue)
-        self.assertEqual(thread.call_args.kwargs["args"][0], uid)
+        thread.assert_not_called()
+        self.assertTrue(change._STATES[uid]["queue_recovery_pending"])
+        self.assertEqual(change._STATES[uid]["progress_message_id"], 906)
+        markup = next(
+            payload["reply_markup"]
+            for method, payload in calls
+            if method == "sendMessage"
+        )
+        self.assertEqual(
+            markup["inline_keyboard"],
+            [
+                [{"text": "Cᴏɴᴛɪɴᴜᴇ", "callback_data": "change:queue:continue"}],
+                [{"text": "Cʟᴇᴀʀ Qᴜᴇᴜᴇ", "callback_data": "change:queue:clear"}],
+            ],
+        )
 
-    def test_changeT_startup_does_not_replay_uncheckpointed_multiple_task(self):
+    def test_changeT_startup_blocks_continue_for_uncheckpointed_multiple_task(self):
         uid = 70108
         queued = [{
             "change_task_id": "task-multiple",
@@ -1329,7 +1347,6 @@ class ChangeTaskQueueTests(unittest.TestCase):
         with patch.object(change, "_queue_collection", return_value=FakeCollection()), \
              patch.object(change, "_queue_count", return_value=1), \
              patch.object(change, "_queue_peek", return_value=queued[0]), \
-             patch.object(change, "_queue_set_status", return_value=True), \
              patch.object(change.threading, "Thread") as thread:
             change.recover_queued_tasks(
                 lambda method, payload: calls.append((method, dict(payload))) or {"ok": True},
@@ -1337,12 +1354,76 @@ class ChangeTaskQueueTests(unittest.TestCase):
                 {uid},
             )
         thread.assert_not_called()
-        self.assertTrue(any(
-            method == "editMessageText"
-            and payload.get("message_id") == 900
-            and "Automatic replay is paused" in payload.get("text", "")
+        self.assertTrue(change._STATES[uid]["queue_recovery_blocked"])
+        self.assertEqual(
+            calls[0][1]["reply_markup"]["inline_keyboard"],
+            [[{"text": "Cʟᴇᴀʀ Qᴜᴇᴜᴇ", "callback_data": "change:queue:clear"}]],
+        )
+        self.assertIn("Automatic replay is disabled", calls[0][1]["text"])
+
+    def test_changeT_recovery_does_not_edit_a_completed_report(self):
+        uid = 70112
+        queued = [{
+            "change_task_id": "completed",
+            "change_report_message_id": 990,
+            "change_report_completed": True,
+            "change_report_text": "Final report",
+        }]
+
+        class FakeCollection:
+            def find_one(self, query):
+                return {"running": False}
+
+        calls = []
+
+        def fake_tg(method, payload):
+            calls.append((method, dict(payload)))
+            return {"ok": True, "result": {"message_id": 991}}
+
+        with patch.object(change, "_queue_collection", return_value=FakeCollection()), \
+             patch.object(change, "_queue_count", return_value=1), \
+             patch.object(change, "_queue_peek", return_value=queued[0]):
+            change.recover_queued_tasks(fake_tg, lambda user_id: True, {uid})
+
+        self.assertFalse(any(
+            method == "editMessageText" and payload.get("message_id") == 990
             for method, payload in calls
         ))
+        self.assertTrue(any(
+            method == "sendMessage" and payload.get("reply_markup", {}).get("inline_keyboard")
+            for method, payload in calls
+        ))
+
+    def test_changeT_continue_callback_starts_only_after_owner_choice(self):
+        uid = 70112
+        change._STATES[uid] = {
+            "step": "queue_confirm",
+            "progress_message_id": 906,
+            "queue_recovery_pending": True,
+            "queue_recovery_blocked": False,
+            "change_recovery_separate_panel": True,
+        }
+        callback = {
+            "from": {"id": uid},
+            "data": "change:queue:continue",
+            "message": {
+                "message_id": 906,
+                "chat": {"id": uid, "type": "private"},
+            },
+        }
+        with patch.object(change, "_delete") as delete, \
+             patch.object(change.threading, "Thread") as thread:
+            self.assertTrue(
+                change.handle_callback(
+                    callback, lambda method, payload: {"ok": True},
+                    lambda user_id: True, {uid},
+                )
+            )
+        delete.assert_called_once()
+        thread.assert_called_once()
+        self.assertEqual(thread.call_args.kwargs["target"], change._run_change_task_queue)
+        self.assertIn(uid, change._TASK_QUEUE_RUNNING)
+        self.assertNotIn(uid, change._STATES)
 
     def test_failed_changeT_task_stays_saved_for_safe_retry(self):
         uid = 70109

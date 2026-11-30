@@ -1496,20 +1496,65 @@ def _run_change_task_queue(uid, tg, is_admin, admin_ids):
         _STATES.pop(int(uid), None)
 
 
+def _offer_change_queue_recovery(tg, uid, task, queue_count, active_task_id):
+    task = dict(task or {})
+    completed_report = bool(task.get("change_report_completed"))
+    report_mid = int(task.get("change_report_message_id") or 0)
+    blocked = bool(active_task_id and task.get("multiple_quality"))
+    state = {
+        "step": "queue_confirm",
+        "count": int(task.get("count") or 0),
+        "bot_messages": [],
+        "destination_ids": list(_FIXED_DESTINATIONS),
+        "destination_id": _FIXED_DESTINATIONS[0],
+        "queue_mode": True,
+        "queue_recovery_pending": True,
+        "queue_recovery_blocked": blocked,
+        "change_recovery_separate_panel": completed_report or not report_mid,
+        "change_report_completed": completed_report,
+        "change_task_id": str(task.get("change_task_id") or ""),
+        "progress_message_id": 0 if completed_report or not report_mid else report_mid,
+    }
+    if state["progress_message_id"]:
+        state["bot_messages"] = [state["progress_message_id"]]
+    rows = []
+    if not blocked:
+        rows.append([{"text": "Cᴏɴᴛɪɴᴜᴇ", "callback_data": "change:queue:continue"}])
+    rows.append([{"text": "Cʟᴇᴀʀ Qᴜᴇᴜᴇ", "callback_data": "change:queue:clear"}])
+    message = (
+        "An interrupted /changeT Multiple task has no safe delivery checkpoint. "
+        "Automatic replay is disabled; clear the queue only if you intend to discard it."
+        if blocked
+        else "Recovered {} saved /changeT tasks in order. Continue to resume the saved queue, or clear it.".format(queue_count)
+    )
+    _STATES[int(uid)] = state
+    result = _progress_prompt(
+        tg, int(uid), state, message,
+        {"inline_keyboard": rows},
+    )
+    if not result or not result.get("ok"):
+        _STATES.pop(int(uid), None)
+        return False
+    return True
+
+
 def recover_queued_tasks(tg, is_admin, admin_ids):
-    """Resume durably checkpointed /changeT queues after a service restart."""
+    """Offer one explicit Continue/Clear choice for each saved queue at startup."""
     collection = _queue_collection()
     if collection is None:
         return
     for uid in sorted({int(value) for value in admin_ids if int(value) > 0}):
         if not is_admin(uid) or uid in _TASK_QUEUE_RUNNING:
             continue
+        existing_state = _STATES.get(uid)
+        if existing_state:
+            if existing_state.get("queue_recovery_pending"):
+                continue
+            continue
         try:
             record = collection.find_one({"_id": str(uid)}) or {}
         except Exception as exc:
             print(f"CHANGE QUEUE STARTUP RECOVERY READ ERROR uid={uid}: {exc}", flush=True)
-            continue
-        if not record.get("running"):
             continue
         queue_count = _queue_count(uid)
         if queue_count is None:
@@ -1526,24 +1571,8 @@ def recover_queued_tasks(tg, is_admin, admin_ids):
         if active_task_id and str(head.get("change_task_id") or "") != active_task_id:
             print(f"CHANGE QUEUE STARTUP RECOVERY MISMATCH uid={uid}", flush=True)
             continue
-        if active_task_id and head.get("multiple_quality"):
-            report_mid = int(head.get("change_report_message_id") or 0)
-            if report_mid:
-                tg("editMessageText", {
-                    "chat_id": uid,
-                    "message_id": report_mid,
-                    "text": "This /changeT Multiple task was interrupted. Automatic replay is paused because its delivery cursor is not checkpointed; inspect this report before manually retrying.",
-                    "reply_markup": {"remove_keyboard": True},
-                })
-            _queue_set_status(uid, running=False, active_task_id="")
-            continue
-        _TASK_QUEUE_RUNNING.add(uid)
-        threading.Thread(
-            target=_run_change_task_queue,
-            args=(uid, tg, is_admin, admin_ids),
-            daemon=True,
-            name=f"changeT-recovery-{uid}",
-        ).start()
+        if not _offer_change_queue_recovery(tg, uid, head, queue_count, active_task_id):
+            print(f"CHANGE QUEUE STARTUP RECOVERY PROMPT FAILED uid={uid}", flush=True)
 
 
 def handle_message(msg, tg, is_admin, admin_ids):
@@ -1564,6 +1593,9 @@ def handle_message(msg, tg, is_admin, admin_ids):
         with _LOCK:
             if command == "/changet" and uid in _TASK_QUEUE_RUNNING:
                 tg("sendMessage", {"chat_id": uid, "text": "A /changeT queue is already processing. Its saved queue and report panels were left unchanged."})
+                _delete(tg, cid, mid)
+                return True
+            if command == "/changet" and (_STATES.get(uid) or {}).get("queue_recovery_pending"):
                 _delete(tg, cid, mid)
                 return True
             if command == "/changet" and _queue_collection() is None:
@@ -1708,6 +1740,9 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _prompt(tg, uid, state, "<b><u>🖼 COVER IMAGE</u></b>\n\n<i>Send a new cover image as Photo or File/Document (JPG, PNG, WEBP), or send None to keep the original cover. Covers apply to video messages only. Change at least one field.</i>")
             return True
         if state.get("step") == "queue_confirm":
+            if state.get("queue_recovery_pending"):
+                _delete(tg, cid, mid)
+                return True
             choice = text.strip().lower()
             if choice in {"start", "done"}:
                 progress_mid = int(state.get("progress_message_id") or 0)
@@ -2612,6 +2647,37 @@ def handle_callback(cq, tg, is_admin, admin_ids):
                 }
                 _STATES[uid] = state
         if not state or callback_mid != int(state.get("progress_message_id") or 0):
+            return True
+        if data == "change:queue:continue" and state.get("queue_recovery_pending"):
+            if state.get("queue_recovery_blocked"):
+                return True
+            if state.get("change_recovery_separate_panel"):
+                _delete(tg, uid, callback_mid)
+            _STATES.pop(uid, None)
+            _TASK_QUEUE_RUNNING.add(uid)
+            threading.Thread(
+                target=_run_change_task_queue,
+                args=(uid, tg, is_admin, admin_ids),
+                daemon=True,
+                name=f"changeT-recovery-{uid}",
+            ).start()
+            return True
+        if data == "change:queue:clear" and state.get("queue_recovery_pending"):
+            if not _queue_clear(uid):
+                _progress_prompt(
+                    tg, uid, state,
+                    "MongoDB could not clear the /changeT queue. Saved tasks were left unchanged; check the database and retry.",
+                    {"inline_keyboard": []},
+                )
+                return True
+            _progress_prompt(
+                tg, uid, state,
+                "The saved /changeT queue was cleared by the owner.",
+                {"inline_keyboard": []},
+            )
+            _STATES.pop(uid, None)
+            return True
+        if state.get("queue_recovery_pending"):
             return True
         allowed = {
             "quality_mode": {
