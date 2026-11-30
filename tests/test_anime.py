@@ -1161,9 +1161,64 @@ class AnimeTQueueTests(unittest.TestCase):
         self.assertEqual(report_edit["reply_markup"], {"inline_keyboard": []})
         queue_control = next(
             payload for method, payload in calls
-            if method == "sendMessage" and "Next Process" in str(payload.get("reply_markup", ""))
+            if method == "sendMessage" and "Start" in str(payload.get("reply_markup", ""))
         )
-        self.assertEqual(queue_control["reply_markup"]["inline_keyboard"][0][0]["text"], "Next Process")
+        self.assertEqual(
+            queue_control["reply_markup"]["inline_keyboard"],
+            [[{"text": "Start", "callback_data": "animeT:queue:start"}]],
+        )
+        self.assertNotIn("Next Process", str(queue_control["reply_markup"]))
+        self.assertFalse(any(
+            method == "sendMessage" and not str(payload.get("text") or "").strip()
+            for method, payload in calls
+        ))
+
+    def test_queue_control_starts_next_process_from_direct_starter_message(self):
+        uid = 12355
+        state = {
+            "step": "queue_confirm",
+            "queue_mode": True,
+            "animeT_process": True,
+            "queue_control_panel_id": 990,
+            "destinations": [{"id": -1001, "title": "Destination"}],
+            "destination_ids": [-1001],
+            "destination_id": -1001,
+            "prompt_ids": [990],
+        }
+        anime._STATES[uid] = state
+        calls = []
+
+        def fake_tg(method, payload):
+            calls.append((method, dict(payload)))
+            return {"ok": True, "result": {"message_id": payload.get("message_id", 990)}}
+
+        message = {
+            "chat": {"id": uid, "type": "private"},
+            "from": {"id": uid},
+            "message_id": 321,
+            "text": "Starter message",
+        }
+        with patch.object(anime, "_anime_queue_count", return_value=1), \
+             patch.object(anime, "_persist_state", return_value=True), \
+             patch.object(anime, "_delete", return_value=True):
+            self.assertTrue(
+                anime.handle_message(message, fake_tg, lambda user_id: True, {uid})
+            )
+
+        self.assertEqual(anime._STATES[uid]["step"], "animeT_starters")
+        self.assertEqual(
+            anime._STATES[uid]["animeT_starter_messages"][0]["content"]["text"],
+            "Starter message",
+        )
+        self.assertEqual(anime._STATES[uid]["animeT_panel_id"], 990)
+        self.assertTrue(any(
+            method == "editMessageText" and payload.get("message_id") == 990
+            for method, payload in calls
+        ))
+        self.assertFalse(any(
+            "Next Process" in str(payload.get("reply_markup", ""))
+            for _, payload in calls
+        ))
 
     def test_queue_enforces_maximum_of_100_processes(self):
         uid = 12345

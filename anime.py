@@ -444,10 +444,7 @@ _ANIME_QUEUE_TOTALS = {}
 _ANIME_QUEUE_PANEL_IDS = {}
 
 def _anime_queue_prompt(tg, uid, state, message, allow_actions=True):
-    rows = [[
-        {"text": "Next Process", "callback_data": "animeT:queue:next"},
-        {"text": "Start", "callback_data": "animeT:queue:start"},
-    ]] if allow_actions else []
+    rows = [[{"text": "Start", "callback_data": "animeT:queue:start"}]] if allow_actions else []
     markup = {"inline_keyboard": rows}
     state["step"] = "queue_confirm"
     panel_id = int(state.get("queue_control_panel_id") or 0)
@@ -657,7 +654,7 @@ def _anime_queue_save_task(tg, uid, state):
     _STATES[uid] = queue_state
     _anime_queue_prompt(
         tg, uid, queue_state,
-        "Process {} saved. Its setup panel is now its status/report. Tap Next Process to configure another, or Start to run the saved processes sequentially.".format(count + 1),
+        "Process {} saved. Its setup panel is now its status/report. Send the next process starter message, or tap Start to run saved processes sequentially.".format(count + 1),
     )
     return True
 
@@ -3347,12 +3344,12 @@ def handle_callback(cq, tg, is_admin, admin_ids):
         state = _get_state(uid)
         if uid not in admin_ids or not is_admin(uid) or str(chat.get("type") or "") != "private" or not state:
             return True
-        if data in {"animeT:queue:next", "animeT:queue:start"} and state.get("step") == "queue_confirm":
+        if data == "animeT:queue:start" and state.get("step") == "queue_confirm":
             synthetic = {
                 "message_id": int(state.get("queue_control_panel_id") or mid),
                 "from": {"id": uid},
                 "chat": {"id": cid, "type": "private"},
-                "text": "Next Process" if data.endswith(":next") else "Start",
+                "text": "Start",
             }
             return handle_message(synthetic, tg, is_admin, admin_ids)
         if data in {"animeT:starter:none", "animeT:starter:continue"} and state.get("step") == "animeT_starters":
@@ -3664,7 +3661,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     _persist_state(uid, restored_state)
                     _anime_queue_prompt(
                         tg, uid, restored_state,
-                        "Recovered {} saved /animeT processes in their original order. Tap Start to resume.".format(recovered_count),
+                        "Recovered {} saved /animeT processes in their original order. Send the next process starter message, or tap Start to resume.".format(recovered_count),
                     )
                     _delete(tg, cid, mid)
                     return True
@@ -3757,36 +3754,37 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 })
                 _delete(tg, uid, mid)
                 return True
-            if choice in {"next process", "next"}:
-                queue_count = _anime_queue_count(uid)
-                if queue_count is None:
-                    tg("sendMessage", {"chat_id": uid, "text": "Queue storage is unavailable. The saved processes were not changed; check MongoDB and retry."})
-                    return True
-                if queue_count >= 100:
-                    _anime_queue_prompt(tg, uid, state, "Maximum 100 Anime processes saved. Tap Start to run the queue.")
-                    _delete(tg, uid, mid)
-                    return True
-                fresh = {
-                    "step": "animeT_starters", "mode": "single", "prompt_ids": [], "posts": [], "count": 0,
-                    "animeT_panel_id": int(state.get("queue_control_panel_id") or mid),
-                    "destinations": copy.deepcopy(state.get("destinations") or []),
-                    "destination_ids": list(state.get("destination_ids") or []),
-                    "destination_id": state.get("destination_id"),
-                    "queue_mode": True,
-                    "animeT_process": True,
-                    "animeT_starter_messages": [],
-                    "animeT_starters_configured": False,
-                }
-                _STATES[uid] = fresh
-                _animeT_starters_prompt(tg, uid, fresh, "AnimeT Process {} of 100: save starter messages first (up to 20), then continue to Anime posts.".format(queue_count+1))
-                return True
             if choice in {"start", "done"}:
                 _anime_queue_start(tg, uid, state)
                 _delete(tg, uid, mid)
                 return True
-            _send_prompt(tg, uid, state, "Tap Next Process to configure another task, or Start to run the saved queue.")
-            _delete(tg, uid, mid)
-            return True
+            if command:
+                return False
+            queue_count = _anime_queue_count(uid)
+            if queue_count is None:
+                tg("sendMessage", {"chat_id": uid, "text": "Queue storage is unavailable. The saved processes were not changed; check MongoDB and retry."})
+                return True
+            if queue_count >= 100:
+                _anime_queue_prompt(tg, uid, state, "Maximum 100 Anime processes saved. Tap Start to run the queue.")
+                _delete(tg, uid, mid)
+                return True
+            fresh = {
+                "step": "animeT_starters", "mode": "single", "prompt_ids": [], "posts": [], "count": 0,
+                "animeT_panel_id": int(state.get("queue_control_panel_id") or mid),
+                "destinations": copy.deepcopy(state.get("destinations") or []),
+                "destination_ids": list(state.get("destination_ids") or []),
+                "destination_id": state.get("destination_id"),
+                "queue_mode": True,
+                "animeT_process": True,
+                "animeT_starter_messages": [],
+                "animeT_starters_configured": False,
+            }
+            _STATES[uid] = fresh
+            _animeT_starters_prompt(
+                tg, uid, fresh,
+                "AnimeT Process {} of 100: saving this message as the first starter. Send more starters or continue to Anime posts.".format(queue_count + 1),
+            )
+            return handle_message(msg, tg, is_admin, admin_ids)
         if state.get("step") == "auto_source":
             linked_chat, linked_mid = _forward_source(msg)
             if linked_chat and linked_mid:

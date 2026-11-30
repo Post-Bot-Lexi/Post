@@ -364,14 +364,12 @@ def _progress_prompt(tg, uid, state, text, reply_markup=None):
     progress_mid = int(state.get("progress_message_id") or 0)
     if progress_mid:
         payload = {"chat_id": int(uid), "message_id": progress_mid, "text": str(text or ""), "parse_mode": "HTML", "_bypass_active_panel_router": True}
-        if reply_markup is not None and reply_markup != {"remove_keyboard": True}:
+        if reply_markup == {"remove_keyboard": True}:
+            payload["reply_markup"] = {"inline_keyboard": []}
+        elif reply_markup is not None:
             payload["reply_markup"] = reply_markup
         result = tg("editMessageText", payload)
         if result.get("ok") or "message is not modified" in str(result.get("description") or "").lower():
-            if reply_markup == {"remove_keyboard": True}:
-                clear = tg("sendMessage", {"chat_id": int(uid), "text": " ", "reply_markup": reply_markup})
-                if clear.get("ok"):
-                    _delete(tg, uid, int((clear.get("result") or {}).get("message_id") or 0))
             return result if result.get("ok") else {"ok": True, "result": {"message_id": progress_mid}}
         print(f"CHANGE PANEL EDIT FAILED admin={uid} message_id={progress_mid}: {result}", flush=True)
     return _prompt(tg, uid, state, text, reply_markup)
@@ -395,13 +393,6 @@ def _complete_change_task_report(tg, uid, state, text):
     return result
 
 
-def _dismiss_reply_keyboard(tg, uid):
-    """Dismiss any persistent ReplyKeyboard without leaving a visible helper message."""
-    result = tg("sendMessage", {"chat_id": int(uid), "text": "\u2063", "reply_markup": {"remove_keyboard": True}})
-    if result.get("ok"):
-        _delete(tg, uid, int((result.get("result") or {}).get("message_id") or 0))
-
-
 def _prompt(tg, uid, state, text, reply_markup=None):
     raw = str(text or "")
     if "<b>" not in raw and "<i>" not in raw:
@@ -409,12 +400,12 @@ def _prompt(tg, uid, state, text, reply_markup=None):
     progress_mid = int(state.get("progress_message_id") or 0)
     if progress_mid:
         payload = {"chat_id": int(uid), "message_id": progress_mid, "text": raw, "parse_mode": "HTML", "_bypass_active_panel_router": True}
-        if reply_markup is not None and reply_markup != {"remove_keyboard": True}:
+        if reply_markup == {"remove_keyboard": True} or reply_markup is None:
+            payload["reply_markup"] = {"inline_keyboard": []}
+        else:
             payload["reply_markup"] = reply_markup
         result = tg("editMessageText", payload)
         if result.get("ok") or "message is not modified" in str(result.get("description") or "").lower():
-            if reply_markup is None or reply_markup == {"remove_keyboard": True}:
-                _dismiss_reply_keyboard(tg, uid)
             return result if result.get("ok") else {"ok": True, "result": {"message_id": progress_mid}}
         print(f"CHANGE PANEL EDIT FAILED admin={uid} message_id={progress_mid}: {result}; sending fresh prompt", flush=True)
         # Stale, deleted, or non-editable panel IDs must not block workflow
@@ -1726,6 +1717,13 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _STATES.pop(uid, None)
                 _run_change_task_queue(uid, tg, is_admin, admin_ids)
                 return True
+            if command:
+                return False
+            caption = msg.get("text") or msg.get("caption")
+            if not isinstance(caption, str) or not caption.strip():
+                _progress_prompt(tg, uid, state, "Send the next task caption directly, or tap Start to run the saved tasks.")
+                _delete(tg, cid, mid)
+                return True
             queue_count = _queue_count(uid)
             if queue_count is None:
                 _progress_prompt(tg, uid, state, "Queue storage is unavailable. Saved tasks were not changed; check MongoDB and retry.")
@@ -1733,10 +1731,6 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 return True
             if queue_count >= 100:
                 _progress_prompt(tg, uid, state, "Maximum 100 tasks reached. Tap Start to process the saved queue.")
-                _delete(tg, cid, mid)
-                return True
-            if command or not (msg.get("text") or msg.get("caption")):
-                _progress_prompt(tg, uid, state, "Send the next caption to configure another task, or tap Start to run the saved tasks in order.")
                 _delete(tg, cid, mid)
                 return True
             progress_mid = int(state.get("progress_message_id") or 0)
@@ -2643,7 +2637,6 @@ def handle_callback(cq, tg, is_admin, admin_ids):
                 "change:quality-final:" + label: label for label in ("480p", "720p", "1080p", "4k")
             },
             "queue_confirm": {
-                "change:queue:next": "Next Process",
                 "change:queue:start": "Start",
             },
         }

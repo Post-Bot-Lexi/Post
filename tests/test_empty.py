@@ -206,8 +206,8 @@ class EmptyRangeTests(unittest.TestCase):
             thread.assert_not_called()
             prompt = next(payload for method, payload in calls if method == "sendMessage")
             self.assertIn("Messages selected: 6", prompt["text"])
-            buttons = prompt["reply_markup"]["inline_keyboard"][0]
-            self.assertEqual([item["callback_data"] for item in buttons], ["empty:confirm", "empty:cancel"])
+            buttons = prompt["reply_markup"]["keyboard"][0]
+            self.assertEqual(buttons, ["CONFIRM DELETE", "CANCEL"])
         finally:
             empty._STATES.pop(uid, None)
 

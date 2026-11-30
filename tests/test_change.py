@@ -104,7 +104,7 @@ class ChangePersistentPromptTests(unittest.TestCase):
         self.assertTrue(all(payload.get("_bypass_active_panel_router") for _, payload in calls))
         self.assertEqual(state["progress_message_id"], 77)
 
-    def test_failed_prompt_edit_surfaces_error_without_replacing_panel(self):
+    def test_failed_prompt_edit_falls_back_to_new_panel(self):
         calls = []
         def fake_tg(method, payload):
             calls.append((method, dict(payload)))
@@ -115,24 +115,36 @@ class ChangePersistentPromptTests(unittest.TestCase):
             return {"ok": True}
         state = {"progress_message_id": 77, "bot_messages": [77]}
         result = change._prompt(fake_tg, 123, state, "Next step")
-        self.assertFalse(result["ok"])
-        self.assertEqual(state["progress_message_id"], 77)
-        self.assertEqual([method for method, _ in calls], ["editMessageText"])
+        self.assertTrue(result["ok"])
+        self.assertEqual(state["progress_message_id"], 88)
+        self.assertEqual([method for method, _ in calls], ["editMessageText", "sendMessage"])
 
-    def test_prompt_edits_existing_message_and_dismisses_keyboard(self):
+    def test_prompt_edits_existing_message_without_blank_keyboard_helper(self):
         calls = []
         def fake_tg(method, payload):
             calls.append((method, dict(payload)))
             if method == "editMessageText":
                 return {"ok": True, "result": {"message_id": 77}}
-            if method == "sendMessage":
-                return {"ok": True, "result": {"message_id": 99}}
             return {"ok": True}
         state = {"progress_message_id": 77, "bot_messages": [77]}
         change._prompt(fake_tg, 123, state, "Next step")
         self.assertEqual(state["progress_message_id"], 77)
-        self.assertTrue(any(method == "editMessageText" and payload["message_id"] == 77 for method,payload in calls))
-        self.assertIn(("deleteMessage", {"chat_id": 123, "message_id": 99}), calls)
+        self.assertEqual([method for method, _ in calls], ["editMessageText"])
+        self.assertEqual(calls[0][1]["reply_markup"], {"inline_keyboard": []})
+
+    def test_progress_prompt_removes_inline_buttons_without_sending_blank_message(self):
+        calls = []
+
+        def fake_tg(method, payload):
+            calls.append((method, dict(payload)))
+            return {"ok": True, "result": {"message_id": 77}}
+
+        state = {"progress_message_id": 77}
+        change._progress_prompt(
+            fake_tg, 123, state, "Processing", {"remove_keyboard": True},
+        )
+        self.assertEqual([method for method, _ in calls], ["editMessageText"])
+        self.assertEqual(calls[0][1]["reply_markup"], {"inline_keyboard": []})
 
 
 class ChangePanelRegressionTests(unittest.TestCase):
@@ -184,7 +196,7 @@ class ChangePanelRegressionTests(unittest.TestCase):
         finally:
             change._STATES.pop(uid, None)
 
-    def test_changeT_next_process_reuses_the_existing_panel(self):
+    def test_changeT_direct_caption_starts_next_task_on_existing_panel(self):
         uid = 54322
         state = {"step": "queue_confirm", "queue_mode": True,
                  "progress_message_id": 77, "bot_messages": [77]}
@@ -199,11 +211,12 @@ class ChangePanelRegressionTests(unittest.TestCase):
             with patch.object(change, "_queue_count", return_value=1):
                 handled = change.handle_message(
                     {"chat": {"id": uid, "type": "private"}, "from": {"id": uid},
-                     "message_id": 90, "text": "Next Process"},
+                     "message_id": 90, "text": "Next task caption"},
                     fake_tg, lambda user_id: True, {uid},
                 )
             self.assertTrue(handled)
-            self.assertEqual(change._STATES[uid]["step"], "caption")
+            self.assertEqual(change._STATES[uid]["step"], "cover")
+            self.assertEqual(change._STATES[uid]["caption"], "Next task caption")
             self.assertEqual(change._STATES[uid]["progress_message_id"], 77)
             self.assertTrue(any(method == "editMessageText" and payload.get("message_id") == 77
                                 and "Task 2 of 100" in payload.get("text", "")
@@ -1419,7 +1432,7 @@ class ChangeTaskQueueTests(unittest.TestCase):
             for method, payload in calls
         ))
 
-    def test_changet_queue_allows_100_tasks_but_blocks_the_101st(self):
+    def test_changet_direct_caption_starts_next_task_and_blocks_over_limit(self):
         uid = 70104
         calls = []
         def fake_tg(method, payload):
@@ -1430,11 +1443,12 @@ class ChangeTaskQueueTests(unittest.TestCase):
         with patch.object(change, "_queue_count", side_effect=lambda user_id: queue_count[0]):
             handled = change.handle_message(
                 {"chat": {"id": uid, "type": "private"}, "from": {"id": uid},
-                 "message_id": 14, "text": "Next Process"},
+                 "message_id": 14, "text": "Next task caption"},
                 fake_tg, lambda user_id: True, {uid},
             )
         self.assertTrue(handled)
-        self.assertEqual(change._STATES[uid]["step"], "caption")
+        self.assertEqual(change._STATES[uid]["caption"], "Next task caption")
+        self.assertEqual(change._STATES[uid]["step"], "cover")
         self.assertTrue(any("Task 25 of 100" in payload.get("text", "") for method, payload in calls))
 
         change._STATES[uid] = {"step": "queue_confirm", "queue_mode": True, "bot_messages": [800]}
@@ -1443,12 +1457,16 @@ class ChangeTaskQueueTests(unittest.TestCase):
         with patch.object(change, "_queue_count", side_effect=lambda user_id: queue_count[0]):
             handled = change.handle_message(
                 {"chat": {"id": uid, "type": "private"}, "from": {"id": uid},
-                 "message_id": 15, "text": "Next Process"},
+                 "message_id": 15, "text": "Another caption"},
                 fake_tg, lambda user_id: True, {uid},
             )
         self.assertTrue(handled)
         self.assertEqual(change._STATES[uid]["step"], "queue_confirm")
         self.assertTrue(any("Maximum 100 tasks reached" in payload.get("text", "") for method, payload in calls))
+        self.assertFalse(any(
+            "Next Process" in str(payload.get("reply_markup", ""))
+            for _, payload in calls
+        ))
         change._STATES.pop(uid, None)
 
     def test_changet_restores_saved_queue_instead_of_starting_an_empty_task(self):
@@ -1509,7 +1527,7 @@ class ChangeTaskQueueTests(unittest.TestCase):
         self.assertTrue(change._STATES[uid]["queue_mode"])
         self.assertEqual(change._STATES[uid]["step"], "caption")
 
-    def test_last_forward_saves_an_isolated_task_and_shows_next_or_start(self):
+    def test_last_forward_saves_task_and_shows_start_without_blank_message(self):
         uid = 70102
         state = {
             "step": "source_last", "queue_mode": True, "bot_messages": [800],
@@ -1543,10 +1561,14 @@ class ChangeTaskQueueTests(unittest.TestCase):
         self.assertNotEqual(change._STATES[uid]["progress_message_id"], task["change_report_message_id"])
         keyboards = [p.get("reply_markup", {}).get("inline_keyboard") for m, p in calls if m in {"sendMessage", "editMessageText"}]
         self.assertIn([[
-            {"text": "Next Process", "callback_data": "change:queue:next"},
             {"text": "Start", "callback_data": "change:queue:start"},
         ]], keyboards)
+        self.assertFalse(any("Next Process" in str(markup) for markup in keyboards))
         self.assertFalse(any("Cancel" in str(markup) for markup in keyboards))
+        self.assertFalse(any(
+            method == "sendMessage" and not str(payload.get("text") or "").strip()
+            for method, payload in calls
+        ))
 
 
 
