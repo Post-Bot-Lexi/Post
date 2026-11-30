@@ -3901,7 +3901,9 @@ def handle_message(msg, tg, is_admin, admin_ids):
             state.pop("bulk_range_last_id", None)
             _persist_state(uid, state)
             _cleanup_prompt(tg, uid, state, mid)
-            tg("sendMessage", {"chat_id": uid, "text": "\u2063", "reply_markup": {"remove_keyboard": True}})
+            keyboard_clear = tg("sendMessage", {"chat_id": uid, "text": "\u2063", "reply_markup": {"remove_keyboard": True}})
+            if keyboard_clear.get("ok"):
+                _delete(tg, uid, int((keyboard_clear.get("result") or {}).get("message_id") or 0))
             _send_prompt(
                 tg, uid, state,
                 "Bulk mode has been updated. Send the FIRST link message from the source channel/group here (or paste its Telegram link), then send the LAST link message. The links identify the source chat; no separate chat selection is needed."
