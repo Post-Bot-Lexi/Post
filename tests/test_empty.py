@@ -119,6 +119,29 @@ class EmptyRangeTests(unittest.TestCase):
         self.assertTrue(empty._is_already_absent({"ok": False, "description": "Bad Request: message to delete not found"}))
         self.assertFalse(empty._is_already_absent({"ok": False, "description": "Forbidden: not enough rights"}))
 
+    def test_delete_report_separates_missing_from_deleted(self):
+        uid = 445567
+        state = {}
+        calls = []
+        def fake_tg(method, payload):
+            calls.append((method, payload))
+            if method == "getChat":
+                return {"ok": True, "result": {"title": "My Target Channel"}}
+            if method == "deleteMessage" and payload["message_id"] == 2:
+                return {"ok": False, "description": "Bad Request: message to delete not found"}
+            if method == "deleteMessage":
+                return {"ok": True}
+            return {"ok": True, "result": {"message_id": 999}}
+        empty._STATES[uid] = state
+        try:
+            empty._run_delete(fake_tg, uid, state, -100123, 1, 3)
+            report = next(p["text"] for m, p in calls if m == "sendMessage")
+            self.assertIn("Deleted: 2", report)
+            self.assertIn("Already missing: 1", report)
+            self.assertIn("Failed: 0", report)
+        finally:
+            empty._STATES.pop(uid, None)
+
     def test_delete_report_is_compact_and_uses_target_name(self):
         uid = 445566
         state = {}
@@ -137,7 +160,8 @@ class EmptyRangeTests(unittest.TestCase):
             empty._run_delete(fake_tg, uid, state, -100123, 1, 3)
             report = next(p["text"] for m, p in calls if m == "sendMessage")
             self.assertIn("Target: My Target Channel", report)
-            self.assertIn("Deleted or already missing: 3", report)
+            self.assertIn("Deleted: 2", report)
+            self.assertIn("Already missing: 1", report)
             self.assertIn("Failed: 0", report)
             self.assertNotIn("Source:", report)
             self.assertNotIn("Range:", report)
