@@ -1610,12 +1610,11 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     }
                     _STATES[uid] = state
                     markup = {"inline_keyboard": [[
-                        {"text": "Next Process", "callback_data": "change:queue:next"},
                         {"text": "Start", "callback_data": "change:queue:start"},
                     ]]}
                     _progress_prompt(
                         tg, uid, state,
-                        "Recovered {} saved /changeT tasks in their original order. Tap Start to resume.{}".format(
+                        "Recovered {} saved /changeT tasks in their original order. Send the next caption to add a task, or tap Start to resume.{}".format(
                             queue_count, recovery_notice,
                         ),
                         markup,
@@ -1719,30 +1718,6 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return True
         if state.get("step") == "queue_confirm":
             choice = text.strip().lower()
-            if choice in {"next process", "next"}:
-                queue_count = _queue_count(uid)
-                if queue_count is None:
-                    _progress_prompt(tg, uid, state, "Queue storage is unavailable. Saved tasks were not changed; check MongoDB and retry.")
-                    _delete(tg, cid, mid)
-                    return True
-                if queue_count >= 100:
-                    _progress_prompt(tg, uid, state, "Maximum 100 tasks reached. Tap Start to process the saved queue.")
-                    _delete(tg, cid, mid)
-                    return True
-                progress_mid = int(state.get("progress_message_id") or 0)
-                _cleanup(tg, uid, state, mid if mid != progress_mid else None)
-                fresh = {
-                    "step": "caption", "count": 0,
-                    "caption": None, "entities": [],
-                    "destination_ids": list(_FIXED_DESTINATIONS),
-                    "destination_id": _FIXED_DESTINATIONS[0],
-                    "queue_mode": True,
-                    "progress_message_id": progress_mid,
-                    "bot_messages": [],
-                }
-                _STATES[uid] = fresh
-                _prompt(tg, uid, fresh, "Task {} of 100: Send the new caption. Configure this task as usual, then forward its FIRST and LAST source messages.".format(queue_count + 1))
-                return True
             if choice in {"start", "done"}:
                 progress_mid = int(state.get("progress_message_id") or 0)
                 _cleanup(tg, uid, state, mid if mid != progress_mid else None)
@@ -1751,9 +1726,32 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _STATES.pop(uid, None)
                 _run_change_task_queue(uid, tg, is_admin, admin_ids)
                 return True
-            _progress_prompt(tg, uid, state, "Tap Next Process to save another task, or Start to run the saved tasks in order.")
-            _delete(tg, cid, mid)
-            return True
+            queue_count = _queue_count(uid)
+            if queue_count is None:
+                _progress_prompt(tg, uid, state, "Queue storage is unavailable. Saved tasks were not changed; check MongoDB and retry.")
+                _delete(tg, cid, mid)
+                return True
+            if queue_count >= 100:
+                _progress_prompt(tg, uid, state, "Maximum 100 tasks reached. Tap Start to process the saved queue.")
+                _delete(tg, cid, mid)
+                return True
+            if command or not (msg.get("text") or msg.get("caption")):
+                _progress_prompt(tg, uid, state, "Send the next caption to configure another task, or tap Start to run the saved tasks in order.")
+                _delete(tg, cid, mid)
+                return True
+            progress_mid = int(state.get("progress_message_id") or 0)
+            fresh = {
+                "step": "caption", "count": 0,
+                "caption": None, "entities": [],
+                "destination_ids": list(_FIXED_DESTINATIONS),
+                "destination_id": _FIXED_DESTINATIONS[0],
+                "queue_mode": True,
+                "progress_message_id": progress_mid,
+                "bot_messages": [],
+            }
+            _STATES[uid] = fresh
+            _progress_prompt(tg, uid, fresh, "Task {} of 100: Configure the caption, then forward its FIRST and LAST source messages.".format(queue_count + 1))
+            return handle_message(msg, tg, is_admin, admin_ids)
 
         if state["step"] == "quality_mode":
             choice = text.strip().lower()
@@ -2252,7 +2250,10 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     {"text": "Next Process", "callback_data": "change:queue:next"},
                     {"text": "Start", "callback_data": "change:queue:start"},
                 ]]}
-                _prompt(tg, uid, control_state, "Task {} saved in sequence. Next Process adds another task; Start runs the saved queue in order.".format(queue_count + 1), markup)
+                markup = {"inline_keyboard": [[
+                    {"text": "Start", "callback_data": "change:queue:start"},
+                ]]}
+                _prompt(tg, uid, control_state, "Task {} saved in sequence. Send another caption to add the next task, or tap Start to run the saved queue in order.".format(queue_count + 1), markup)
                 return True
             token = os.getenv("BOT_TOKEN", "").strip()
             if not token:
