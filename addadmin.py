@@ -59,12 +59,12 @@ def _prompt_send(tg, uid, text, markup=None):
 def _send_reports(tg, uid, results):
     reports = list(results or ["No promotion results returned."])
     for index, report in enumerate(reports, 1):
-        heading = "ADMIN PROMOTION REPORT ({}/{})\\n".format(index, len(reports))
+        heading = "ADMIN PROMOTION REPORT ({}/{})\n".format(index, len(reports))
         chunks, current = [], heading
         for line in str(report or "").splitlines() or ["(empty report)"]:
-            candidate = current + line + "\\n"
+            candidate = current + line + "\n"
             if len(candidate) > 3500 and current != heading:
-                chunks.append(current.rstrip()); current = heading + line + "\\n"
+                chunks.append(current.rstrip()); current = heading + line + "\n"
             elif len(candidate) > 3500:
                 chunks.append(line[:3400]); current = heading
             else: current = candidate
@@ -262,7 +262,7 @@ def _confirm_destinations(tg, uid, state):
         )
         for index, item in enumerate(destinations, 1)
     ]
-    _send(
+    _prompt_send(
         tg, uid,
         "Review before promoting:\nDestinations:\n{}\nUsernames: {}\n\n"
         "MTProto will grant the permissions your logged-in account is authorized to delegate. "
@@ -337,7 +337,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             state["step"] = "chat_picker"
             _state_save(uid, state)
             selected_count = len(state.get("user_ids") or []) + len(state.get("bot_ids") or [])
-            _send(
+            _prompt_send(
                 tg, uid,
                 "{} account(s) selected. Select the channel or group where they should become administrators.".format(selected_count),
                 _chat_picker(),
