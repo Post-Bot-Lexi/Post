@@ -357,7 +357,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _remove(tg, cid, mid)
                 return True
             processing = _send(tg, uid, "Processing administrator promotions...")
-            print(f"ADDADMIN PROCESSING PROMPT uid={uid} sent={bool((processing or {}).get('ok')} error={str((processing or {}).get('description') or '')[:220]}", flush=True)
+            print(f"ADDADMIN PROCESSING PROMPT uid={uid} sent={bool((processing or {}).get('ok'))} error={str((processing or {}).get('description') or '')[:220]}", flush=True)
             try:
                 print(f"ADDADMIN PROMOTION START uid={uid} users={len(state.get('user_ids') or [])} bots={len(state.get('bot_ids') or [])} destinations={len(state.get('chat_targets') or [])}", flush=True)
                 results = _promote_all(uid, tg, state)
@@ -366,7 +366,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 print(f"ADDADMIN PROMOTION ERROR uid={uid}: {exc}", flush=True)
             _STATES.pop(uid, None)
             report = _send(tg, uid, "ADMIN PROMOTION REPORT\n" + "\n".join(results), {"remove_keyboard": True})
-            print(f"ADDADMIN PROMOTION REPORT uid={uid} sent={bool((report or {}).get('ok')} error={str((report or {}).get('description') or '')[:220]}", flush=True)
+            print(f"ADDADMIN PROMOTION REPORT uid={uid} sent={bool((report or {}).get('ok'))} error={str((report or {}).get('description') or '')[:220]}", flush=True)
             _remove(tg, cid, mid)
             return True
     return False
