@@ -6674,6 +6674,15 @@ def callback(cq):
     cid = int((message.get("chat") or {}).get("id") or 0)
     mid = int(message.get("message_id") or 0)
     data = str(cq.get("data") or "")
+    if _addadmin_feature and data.startswith("addadmin_"):
+        try:
+            if _addadmin_feature.handle_callback(cq, tg, is_admin, ADMIN_IDS, answer):
+                return
+        except Exception as addadmin_callback_exc:
+            print(f"ADDADMIN CALLBACK ERROR uid={uid}: {addadmin_callback_exc}", flush=True)
+            traceback.print_exc()
+            answer(cq.get("id"), "Could not process this confirmation.", True)
+            return
     if _session(uid).get("flow") == "details":
         _finish_details_workflow(uid, cid)
     if _fake_feature:
