@@ -18,6 +18,24 @@ def _public_markup(markup):
 
 
 class ForwardPersistentPromptTests(unittest.TestCase):
+    def test_destination_picker_exit_cleans_panel_and_keyboard_anchor_and_hides_markup(self):
+        uid = 654321
+        calls = []
+        state = {"step": "destination", "bot_messages": [101, 102], "destination_prompt_id": 101,
+                 "destination_keyboard_message_id": 102, "progress_message_id": 101}
+        def fake_tg(method, payload):
+            calls.append((method, dict(payload)))
+            if method == "sendMessage" and payload.get("reply_markup") == {"remove_keyboard": True}:
+                return {"ok": True, "result": {"message_id": 103}}
+            return {"ok": True}
+        forward._exit_destination_picker(fake_tg, uid, state)
+        deleted = [payload["message_id"] for method, payload in calls if method == "deleteMessage"]
+        self.assertEqual(set(deleted), {101, 102, 103})
+        self.assertEqual(state["bot_messages"], [])
+        self.assertNotIn("destination_keyboard_message_id", state)
+        self.assertTrue(any(method == "sendMessage" and payload.get("reply_markup") == {"remove_keyboard": True}
+                            for method, payload in calls))
+
     def test_failed_prompt_edit_deletes_old_prompt_before_replacement(self):
         calls = []
         def fake_tg(method, payload):
