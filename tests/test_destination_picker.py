@@ -47,6 +47,28 @@ class DestinationPickerTests(unittest.TestCase):
         self.assertIn(("deleteMessage", {"chat_id": 123, "message_id": 77}), calls)
         self.assertEqual(sum(method == "sendMessage" for method, _ in calls), 1)
 
+    def test_picker_panel_is_separate_from_keyboard_anchor_and_editable(self):
+        calls = []
+        state = {}
+        def fake_tg(method, payload):
+            calls.append((method, dict(payload)))
+            if method == "sendMessage":
+                return {"ok": True, "result": {"message_id": 100 + len(calls)}}
+            if method == "editMessageText":
+                return {"ok": True, "result": {"message_id": payload["message_id"]}}
+            return {"ok": True}
+        destination_picker.show(fake_tg, 123, state, "Initial", [], "destination_prompt_id", "bot_messages")
+        panel_send = next(p for m, p in calls if m == "sendMessage" and p.get("parse_mode") == "HTML")
+        keyboard_send = next(p for m, p in calls if m == "sendMessage" and "reply_markup" in p)
+        self.assertNotIn("reply_markup", panel_send)
+        self.assertEqual(keyboard_send["reply_markup"]["keyboard"][0][0]["text"], "CHANNEL")
+        self.assertEqual(len(state["bot_messages"]), 2)
+        calls.clear()
+        destination_picker.show(fake_tg, 123, state, "Added destination", [{"title": "Target"}], "destination_prompt_id", "bot_messages")
+        self.assertEqual([m for m, _ in calls], ["editMessageText"])
+        self.assertEqual(calls[0][1]["message_id"], state["destination_prompt_id"])
+        self.assertIn("Target", calls[0][1]["text"])
+
     def test_prompt_lists_destinations_without_exposing_chat_ids(self):
         rendered = destination_picker.prompt_text(
             "Select a destination",
