@@ -695,6 +695,11 @@ def handle_message(msg, tg, is_admin, admin_ids):
             if cancel_event is not None:
                 cancel_event.set()
             _cleanup(tg, uid, state, mid)
+            # _cleanup intentionally preserves the active progress panel; cancel
+            # the destination picker completely instead of leaving that panel behind.
+            leftover_panel = int(state.get("progress_message_id") or 0)
+            if leftover_panel:
+                _delete(tg, uid, leftover_panel)
             for local_mid in list(state.get("local_source_message_ids") or []):
                 _delete(tg, uid, local_mid)
             _STATES.pop(uid, None)
@@ -752,6 +757,9 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 )
                 if text.lower() in {"back", "cancel"}:
                     _cleanup(tg, uid, state, mid)
+                    leftover_panel = int(state.get("progress_message_id") or 0)
+                    if leftover_panel:
+                        _delete(tg, uid, leftover_panel)
                     _STATES.pop(uid, None)
                     tg("sendMessage", {"chat_id": cid, "text": "Copy cancelled.", "reply_markup": {"remove_keyboard": True}})
                 return True
