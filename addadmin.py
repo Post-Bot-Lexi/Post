@@ -228,12 +228,13 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return True
         with _LOCK:
             _STATES[uid] = {"step": "recipients"}
-        _send(
+        prompt = _send(
             tg, uid,
             "Send up to 25 Telegram usernames (@username), one per line or separated by commas. "
             "Numeric IDs are not accepted; use public usernames only.",
             {"remove_keyboard": True},
         )
+        print(f"ADDADMIN START uid={uid} prompt_ok={bool((prompt or {}).get('ok'))} prompt_error={str((prompt or {}).get('description') or '')[:220]}", flush=True)
         _remove(tg, cid, mid)
         return True
 
@@ -303,7 +304,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
             state["unresolved"] = []
             state["step"] = "chat_picker"
             state.setdefault("chat_targets", [])
-            _send(tg, uid, "Select one or more channels or groups where these usernames should become administrators, then tap Confirm.", _chat_picker())
+            prompt = _send(tg, uid, "Select one or more channels or groups where these usernames should become administrators, then tap Confirm.", _chat_picker())
+            print(f"ADDADMIN CHAT PICKER uid={uid} prompt_ok={bool((prompt or {}).get('ok'))} prompt_error={str((prompt or {}).get('description') or '')[:220]}", flush=True)
             _remove(tg, cid, mid)
             return True
 
@@ -354,13 +356,17 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _send(tg, uid, "Tap Confirm or Cancel.")
                 _remove(tg, cid, mid)
                 return True
-            _send(tg, uid, "Processing administrator promotions...")
+            processing = _send(tg, uid, "Processing administrator promotions...")
+            print(f"ADDADMIN PROCESSING PROMPT uid={uid} sent={bool((processing or {}).get('ok')} error={str((processing or {}).get('description') or '')[:220]}", flush=True)
             try:
+                print(f"ADDADMIN PROMOTION START uid={uid} users={len(state.get('user_ids') or [])} bots={len(state.get('bot_ids') or [])} destinations={len(state.get('chat_targets') or [])}", flush=True)
                 results = _promote_all(uid, tg, state)
             except Exception as exc:
                 results = ["Promotion process stopped: {}".format(str(exc)[:220])]
+                print(f"ADDADMIN PROMOTION ERROR uid={uid}: {exc}", flush=True)
             _STATES.pop(uid, None)
-            _send(tg, uid, "ADMIN PROMOTION REPORT\n" + "\n".join(results), {"remove_keyboard": True})
+            report = _send(tg, uid, "ADMIN PROMOTION REPORT\n" + "\n".join(results), {"remove_keyboard": True})
+            print(f"ADDADMIN PROMOTION REPORT uid={uid} sent={bool((report or {}).get('ok')} error={str((report or {}).get('description') or '')[:220]}", flush=True)
             _remove(tg, cid, mid)
             return True
     return False
