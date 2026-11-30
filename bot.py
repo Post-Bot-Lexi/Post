@@ -401,8 +401,10 @@ def tg(method, payload=None):
                 elif isinstance(button, dict) and button.get("text") is not None:
                     button["text"] = _fontpost_small_caps_label(str(button.get("text") or ""))
         payload["reply_markup"] = markup
+    # Feature workflows can opt out when they own a dedicated panel/message ID.
+    bypass_active_panel_router = bool(payload.pop("_bypass_active_panel_router", False))
     # Route feature prompts/progress into the active private admin panel.
-    if getattr(TG_LOCAL, "panel_prompt_mode", False):
+    if getattr(TG_LOCAL, "panel_prompt_mode", False) and not bypass_active_panel_router:
         try:
             target_chat = int(payload.get("chat_id") or 0)
         except (TypeError, ValueError):
