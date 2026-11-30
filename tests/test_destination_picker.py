@@ -62,6 +62,8 @@ class DestinationPickerTests(unittest.TestCase):
         keyboard_send = next(p for m, p in calls if m == "sendMessage" and "reply_markup" in p)
         self.assertNotIn("reply_markup", panel_send)
         self.assertEqual(keyboard_send["reply_markup"]["keyboard"][0][0]["text"], "CHANNEL")
+        self.assertEqual(keyboard_send["text"], "<i>Select Option Below. 👇</i>")
+        self.assertEqual(keyboard_send["parse_mode"], "HTML")
         self.assertEqual(len(state["bot_messages"]), 2)
         calls.clear()
         destination_picker.show(fake_tg, 123, state, "Added destination", [{"title": "Target"}], "destination_prompt_id", "bot_messages")
