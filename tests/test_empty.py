@@ -106,18 +106,102 @@ class EmptyRangeTests(unittest.TestCase):
             empty._STATES.pop(uid, None)
 
     def test_delete_permission_requires_admin_and_delete_right(self):
-        def fake_tg(method, payload):
-            if method == "getMe":
-                return {"ok": True, "result": {"id": 777}}
-            return {"ok": True, "result": {"status": "administrator", "can_delete_messages": False}}
+        for member in (
+            {"status": "administrator", "can_delete_messages": False},
+            {"status": "administrator"},
+            {"status": "member"},
+        ):
+            def fake_tg(method, payload):
+                if method == "getMe":
+                    return {"ok": True, "result": {"id": 777}}
+                return {"ok": True, "result": member}
 
-        ok, reason = empty._check_delete_permission(fake_tg, -100123)
-        self.assertFalse(ok)
-        self.assertIn("Delete Messages", reason)
+            ok, reason = empty._check_delete_permission(fake_tg, -100123)
+            self.assertFalse(ok)
+            self.assertTrue("Delete Messages" in reason or "administrator" in reason)
 
     def test_missing_message_is_counted_as_resolved_not_failed(self):
         self.assertTrue(empty._is_already_absent({"ok": False, "description": "Bad Request: message to delete not found"}))
         self.assertFalse(empty._is_already_absent({"ok": False, "description": "Forbidden: not enough rights"}))
+
+    def test_delete_waits_for_rate_limit_and_deletes_only_selected_ids(self):
+        calls = []
+        retry_once = {11: True}
+
+        def fake_tg(method, payload):
+            calls.append((method, dict(payload)))
+            if method == "getChat":
+                return {"ok": True, "result": {"title": "Target"}}
+            if method == "deleteMessage" and payload["message_id"] == 11 and retry_once[11]:
+                retry_once[11] = False
+                return {
+                    "ok": False,
+                    "error_code": 429,
+                    "description": "Too Many Requests",
+                    "parameters": {"retry_after": 2},
+                }
+            if method == "sendMessage":
+                return {"ok": True, "result": {"message_id": 900}}
+            return {"ok": True}
+
+        with patch.object(empty.time, "sleep") as sleep:
+            empty._run_delete(fake_tg, 445567, {}, -100123, 10, 12)
+
+        attempted_ids = [
+            payload["message_id"]
+            for method, payload in calls
+            if method == "deleteMessage"
+        ]
+        self.assertEqual(attempted_ids, [10, 11, 11, 12])
+        sleep.assert_called_once_with(2)
+
+    def test_invalid_range_never_calls_telegram(self):
+        calls = []
+
+        def fake_tg(method, payload):
+            calls.append((method, payload))
+            return {"ok": True}
+
+        with self.assertRaises(ValueError):
+            empty._run_delete(
+                fake_tg, 445567, {}, -100123, 10,
+                10 + empty._MAX_RANGE_MESSAGES,
+            )
+        self.assertEqual(calls, [])
+
+    def test_failure_report_includes_telegram_reason_and_survives_panel_edit_error(self):
+        calls = []
+
+        def fake_tg(method, payload):
+            calls.append((method, dict(payload)))
+            if method == "getChat":
+                return {"ok": True, "result": {"title": "Target"}}
+            if method == "deleteMessage" and payload["message_id"] == 2:
+                return {"ok": False, "error_code": 400, "description": "Bad Request: message can't be deleted"}
+            if method == "editMessageText":
+                return {"ok": False, "description": "Bad Request: message can't be edited"}
+            if method == "sendMessage":
+                return {"ok": True, "result": {"message_id": 901}}
+            return {"ok": True}
+
+        empty._run_delete(
+            fake_tg, 445567, {"processing_message_id": 88}, -100123, 1, 3,
+        )
+
+        delete_ids = [
+            payload["message_id"]
+            for method, payload in calls
+            if method == "deleteMessage"
+        ]
+        self.assertEqual(delete_ids, [1, 2, 3])
+        report = next(
+            payload["text"]
+            for method, payload in calls
+            if method == "sendMessage" and payload.get("text", "").startswith("📊 Reports")
+        )
+        self.assertIn("Failed: 1", report)
+        self.assertIn("Message 2: Bad Request: message can't be deleted", report)
+        self.assertIn("older than 48 hours", report)
 
     def test_delete_report_separates_missing_from_deleted(self):
         uid = 445567
@@ -222,7 +306,12 @@ class EmptyRangeTests(unittest.TestCase):
         calls = []
         def fake_tg(method, payload):
             calls.append((method, payload))
+            if method == "getMe":
+                return {"ok": True, "result": {"id": 777}}
+            if method == "getChatMember":
+                return {"ok": True, "result": {"status": "administrator", "can_delete_messages": True}}
             if method == "sendMessage":
+                self.assertTrue(payload.get("_bypass_active_panel_router"))
                 return {"ok": True, "result": {"message_id": 99}}
             return {"ok": True}
         cq = {
@@ -237,6 +326,73 @@ class EmptyRangeTests(unittest.TestCase):
             self.assertEqual(state["processing_message_id"], 99)
             thread.assert_called_once()
             thread.return_value.start.assert_called_once()
+        finally:
+            empty._STATES.pop(uid, None)
+
+    def test_other_command_cancels_selection_without_deleting_its_message(self):
+        uid = 12345
+        state = {"step": "first", "bot_messages": [77]}
+        empty._STATES[uid] = state
+        calls = []
+
+        def fake_tg(method, payload):
+            calls.append((method, dict(payload)))
+            return {"ok": True}
+
+        try:
+            handled = empty.handle_message(
+                {
+                    "chat": {"id": uid, "type": "private"},
+                    "from": {"id": uid},
+                    "message_id": 88,
+                    "text": "/post",
+                },
+                fake_tg, lambda user_id: True, {uid},
+            )
+            self.assertFalse(handled)
+            self.assertNotIn(uid, empty._STATES)
+            self.assertFalse(any(
+                method == "deleteMessage" and payload.get("message_id") == 88
+                for method, payload in calls
+            ))
+        finally:
+            empty._STATES.pop(uid, None)
+
+    def test_confirmation_rechecks_permission_before_deleting_source_messages(self):
+        uid = 12345
+        state = {
+            "step": "confirm", "source_chat_id": -100123,
+            "first_message_id": 40, "last_message_id": 45,
+            "bot_messages": [88],
+        }
+        empty._STATES[uid] = state
+        calls = []
+
+        def fake_tg(method, payload):
+            calls.append((method, dict(payload)))
+            if method == "getMe":
+                return {"ok": True, "result": {"id": 777}}
+            if method == "getChatMember":
+                return {"ok": True, "result": {"status": "administrator", "can_delete_messages": False}}
+            if method == "sendMessage":
+                return {"ok": True, "result": {"message_id": 99}}
+            return {"ok": True}
+
+        cq = {
+            "from": {"id": uid},
+            "data": "empty:confirm",
+            "message": {"chat": {"id": uid, "type": "private"}, "message_id": 88},
+        }
+        try:
+            with patch.object(empty.threading, "Thread") as thread:
+                self.assertTrue(empty.handle_callback(cq, fake_tg, lambda user_id: True, {uid}))
+            thread.assert_not_called()
+            self.assertEqual(state["step"], "confirm")
+            self.assertFalse(any(
+                method == "deleteMessage" and payload.get("chat_id") == -100123
+                for method, payload in calls
+            ))
+            self.assertTrue(any("No source messages were deleted" in payload.get("text", "") for _, payload in calls))
         finally:
             empty._STATES.pop(uid, None)
 

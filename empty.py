@@ -1,10 +1,10 @@
 """Delete an inclusive message-ID range from a channel, one message at a time."""
 import html
+import math
 import re
 from urllib.parse import urlparse
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
 _LOCK = threading.RLock()
 _STATES = {}
@@ -126,7 +126,7 @@ def _check_delete_permission(tg, chat_id):
         return True, ""
     if status != "administrator":
         return False, "Bot must be an administrator in the source channel/group."
-    if info.get("can_delete_messages") is False:
+    if info.get("can_delete_messages") is not True:
         return False, "Bot needs the Delete Messages permission in the source channel/group."
     return True, ""
 
@@ -141,30 +141,38 @@ def _is_already_absent(result):
 
 
 def _delete_one(tg, chat_id, mid):
-    """Retry rate-limited deletes; an already absent message is resolved."""
-    result = _delete(tg, chat_id, mid)
+    """Retry Telegram flood waits before moving to the next selected message."""
     attempts = 0
-    while not (result or {}).get("ok"):
+    while True:
+        result = _delete(tg, chat_id, mid)
+        if (result or {}).get("ok"):
+            return mid, "deleted", ""
+        if _is_already_absent(result):
+            return mid, "missing", ""
+
         params = (result or {}).get("parameters") or {}
-        retry_after = params.get("retry_after")
-        if retry_after is None or attempts >= 3:
-            break
+        description = str((result or {}).get("description") or "Telegram rejected deletion")
+        if int((result or {}).get("error_code") or 0) != 429 and params.get("retry_after") is None:
+            return mid, "failed", description
+        if attempts >= 5:
+            return mid, "failed", description
         try:
-            delay = min(30, max(1, int(retry_after)))
+            delay = max(1, math.ceil(float(params.get("retry_after") or 1)))
         except (TypeError, ValueError):
             delay = 1
         time.sleep(delay)
         attempts += 1
-        result = _delete(tg, chat_id, mid)
-    if (result or {}).get("ok"):
-        return mid, "deleted", ""
-    if _is_already_absent(result):
-        return mid, "missing", ""
-    return mid, "failed", str((result or {}).get("description") or "Telegram rejected deletion")
 
 
 def _run_delete(tg, uid, state, chat_id, first_id, last_id):
     first_id, last_id = int(first_id), int(last_id)
+    if (
+        not int(chat_id or 0)
+        or first_id <= 0
+        or last_id < first_id
+        or last_id - first_id + 1 > _MAX_RANGE_MESSAGES
+    ):
+        raise ValueError("Refusing to delete an invalid or oversized message range.")
     try:
         chat_result = tg("getChat", {"chat_id": int(chat_id)})
         chat_data = (chat_result.get("result") or {}) if chat_result.get("ok") else {}
@@ -172,21 +180,19 @@ def _run_delete(tg, uid, state, chat_id, first_id, last_id):
     except Exception:
         target_name = str(chat_id)
 
-    # Parallelize independent deleteMessage calls to reduce wall-clock time.
-    ids = range(first_id, last_id + 1)
-    records = []
-    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="empty-delete") as pool:
-        future_to_mid = {pool.submit(_delete_one, tg, chat_id, mid): mid for mid in ids}
-        for future in as_completed(future_to_mid):
-            mid = future_to_mid[future]
-            try:
-                records.append(future.result())
-            except Exception as exc:
-                records.append((mid, "failed", str(exc)))
-    records.sort(key=lambda item: item[0])
-    deleted = sum(1 for _, status, _ in records if status == "deleted")
-    missing = sum(1 for _, status, _ in records if status == "missing")
-    failed = [(mid, error) for mid, status, error in records if status == "failed"]
+    deleted = missing = 0
+    failed = []
+    for mid in range(first_id, last_id + 1):
+        try:
+            _, status, error = _delete_one(tg, chat_id, mid)
+        except Exception as exc:
+            status, error = "failed", str(exc)
+        if status == "deleted":
+            deleted += 1
+        elif status == "missing":
+            missing += 1
+        else:
+            failed.append((mid, error))
     lines = [
         "📊 Reports",
         "Delete task complete.",
@@ -197,9 +203,32 @@ def _run_delete(tg, uid, state, chat_id, first_id, last_id):
     ]
     if failed:
         lines.append("Failed message IDs: " + ", ".join(str(mid) for mid, _ in failed[:30]))
+        for mid, error in failed[:5]:
+            lines.append("Message {}: {}".format(mid, error[:180]))
+        if len(failed) > 5:
+            lines.append("Additional failure details omitted: {}".format(len(failed) - 5))
+        lines.append(
+            "Telegram does not allow deleting messages older than 48 hours or certain service messages."
+        )
     report_text = "\n".join(lines)
     processing_mid = int(state.get("processing_message_id") or 0)
-    sent = tg("editMessageText", {"chat_id": int(uid), "message_id": processing_mid, "text": report_text}) if processing_mid else tg("sendMessage", {"chat_id": int(uid), "text": report_text})
+    sent = tg("editMessageText", {
+        "chat_id": int(uid),
+        "message_id": processing_mid,
+        "text": report_text,
+        "_bypass_active_panel_router": True,
+    }) if processing_mid else tg("sendMessage", {
+        "chat_id": int(uid),
+        "text": report_text,
+        "_bypass_active_panel_router": True,
+    })
+    if not sent.get("ok"):
+        print(f"EMPTY REPORT PANEL EDIT FAILED uid={uid} message_id={processing_mid}: {sent}", flush=True)
+        sent = tg("sendMessage", {
+            "chat_id": int(uid),
+            "text": report_text,
+            "_bypass_active_panel_router": True,
+        })
     result_ids = []
     if sent.get("ok"):
         result_mid = int((sent.get("result") or {}).get("message_id") or 0)
@@ -243,9 +272,27 @@ def handle_callback(cq, tg, is_admin, admin_ids):
             _STATES.pop(uid, None)
             tg("sendMessage", {"chat_id": uid, "text": "Delete confirmation expired. Start /empty again."})
             return True
+        try:
+            permitted, reason = _check_delete_permission(tg, source_id)
+        except Exception as exc:
+            print(f"EMPTY CONFIRM PERMISSION CHECK ERROR uid={uid} source={source_id}: {exc}", flush=True)
+            permitted, reason = False, "Could not verify Delete Messages permission with Telegram."
+        if not permitted:
+            _prompt(
+                tg,
+                uid,
+                state,
+                "Permission check failed: " + reason + " No source messages were deleted. Restore the permission and confirm again, or cancel.",
+                {"keyboard": [["CONFIRM DELETE", "CANCEL"]], "resize_keyboard": True},
+            )
+            return True
         _cleanup(tg, uid, state)
         state["step"] = "deleting"
-        processing = tg("sendMessage", {"chat_id": uid, "text": "DELETE IN PROGRESS\n\nYour confirmed range is being processed."})
+        processing = tg("sendMessage", {
+            "chat_id": uid,
+            "text": "DELETE IN PROGRESS\n\nYour confirmed range is being processed.",
+            "_bypass_active_panel_router": True,
+        })
         state["processing_message_id"] = int((processing.get("result") or {}).get("message_id") or 0) if processing.get("ok") else 0
         threading.Thread(
             target=_run_delete,
@@ -291,7 +338,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if command.startswith("/") and state:
             # Let other bot commands/navigation run, but never leave /empty's
             # in-memory range selection armed in the background.
-            _cleanup(tg, uid, state, mid)
+            _cleanup(tg, uid, state)
             _STATES.pop(uid, None)
             return False
         if not state:
