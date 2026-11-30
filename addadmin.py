@@ -6,6 +6,7 @@ native user picker before the chat picker is shown.
 """
 import re
 import threading
+import time
 
 _LOCK = threading.RLock()
 _STATES = {}
@@ -13,6 +14,64 @@ _USERS_REQUEST_ID = 93103
 _BOTS_REQUEST_ID = 93104
 _CHANNEL_REQUEST_ID = 93101
 _GROUP_REQUEST_ID = 93102
+
+_STATE_TTL = 3600
+_COLLECTION = None
+def _collection():
+    global _COLLECTION
+    if _COLLECTION is not None: return _COLLECTION
+    import sys
+    main = sys.modules.get("bot")
+    store = getattr(main, "supabase", None) if main else None
+    raw_db = getattr(store, "raw_db", None) if store else None
+    if raw_db is None: raise RuntimeError("MongoDB unavailable for temporary /addadmin state.")
+    _COLLECTION = raw_db["addadmin_temporary_states"]
+    try: _COLLECTION.create_index("expires_at", expireAfterSeconds=0, name="addadmin_state_ttl")
+    except Exception as exc: print(f"ADDADMIN TTL INDEX WARNING: {exc}", flush=True)
+    return _COLLECTION
+def _state_get(uid):
+    try:
+        doc = _collection().find_one({"_id": int(uid), "expires_at": {"$gt": time.time()}})
+        if doc and isinstance(doc.get("state"), dict):
+            _STATES[int(uid)] = doc["state"]; return doc["state"]
+    except Exception as exc: print(f"ADDADMIN STATE LOAD ERROR uid={uid}: {exc}", flush=True)
+    return _STATES.get(int(uid))
+def _state_save(uid, state):
+    _STATES[int(uid)] = state
+    try: _collection().update_one({"_id": int(uid)}, {"$set": {"state": state, "expires_at": time.time()+_STATE_TTL}}, upsert=True)
+    except Exception as exc: print(f"ADDADMIN STATE SAVE ERROR uid={uid}: {exc}", flush=True)
+def _state_pop(uid):
+    _STATES.pop(int(uid), None)
+    try: _collection().delete_one({"_id": int(uid)})
+    except Exception as exc: print(f"ADDADMIN STATE DELETE ERROR uid={uid}: {exc}", flush=True)
+def _prompt_send(tg, uid, text, markup=None):
+    try:
+        old_id = int((_collection().find_one({"_id": int(uid)}) or {}).get("prompt_id") or 0)
+        if old_id: tg("deleteMessage", {"chat_id": int(uid), "message_id": old_id})
+    except Exception: pass
+    response = _send(tg, uid, text, markup)
+    if (response or {}).get("ok"):
+        try:
+            mid = int((response.get("result") or {}).get("message_id") or 0)
+            _collection().update_one({"_id": int(uid)}, {"$set": {"prompt_id": mid, "expires_at": time.time()+_STATE_TTL}}, upsert=True)
+        except Exception as exc: print(f"ADDADMIN PROMPT TRACK ERROR uid={uid}: {exc}", flush=True)
+    return response
+def _send_reports(tg, uid, results):
+    reports = list(results or ["No promotion results returned."])
+    for index, report in enumerate(reports, 1):
+        heading = "ADMIN PROMOTION REPORT ({}/{})\\n".format(index, len(reports))
+        chunks, current = [], heading
+        for line in str(report or "").splitlines() or ["(empty report)"]:
+            candidate = current + line + "\\n"
+            if len(candidate) > 3500 and current != heading:
+                chunks.append(current.rstrip()); current = heading + line + "\\n"
+            elif len(candidate) > 3500:
+                chunks.append(line[:3400]); current = heading
+            else: current = candidate
+        if current.strip(): chunks.append(current.rstrip())
+        for chunk in chunks:
+            response = tg("sendMessage", {"chat_id": int(uid), "text": chunk, "reply_markup": {"remove_keyboard": True}})
+            if not (response or {}).get("ok"): print(f"ADDADMIN REPORT SEND ERROR uid={uid} error={str((response or {}).get('description') or '')[:180]}", flush=True)
 
 
 def _normalize_action_text(value):
@@ -192,6 +251,7 @@ def _confirm_destinations(tg, uid, state):
     state["chat_type"] = str(destinations[0].get("chat_type") or "chat")
     state["chat_title"] = str(destinations[0].get("chat_title") or "Selected chat")
     state["step"] = "confirm"
+    _state_save(uid, state)
     all_ids = (state.get("user_ids") or []) + (state.get("bot_ids") or [])
     names = ", ".join("@" + str(value).lstrip("@") for value in all_ids)
     destination_lines = [
@@ -227,8 +287,9 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _send(tg, cid, "Only configured admins can use /addadmin in the bot's private chat.")
             return True
         with _LOCK:
-            _STATES[uid] = {"step": "recipients"}
-        prompt = _send(
+            state = {"step": "recipients"}
+            _state_save(uid, state)
+        prompt = _prompt_send(
             tg, uid,
             "Send up to 25 Telegram usernames (@username), one per line or separated by commas. "
             "Numeric IDs are not accepted; use public usernames only.",
@@ -241,11 +302,11 @@ def handle_message(msg, tg, is_admin, admin_ids):
     if chat.get("type") != "private" or uid not in admin_ids or not is_admin(uid):
         return False
     with _LOCK:
-        state = _STATES.get(uid)
+        state = _state_get(uid)
         if not state:
             return False
         if command in {"/cancel", "/stop"} or text.lower() == "cancel":
-            _STATES.pop(uid, None)
+            _state_pop(uid)
             _send(tg, uid, "Admin promotion cancelled.", {"remove_keyboard": True})
             _remove(tg, cid, mid)
             return True
@@ -274,6 +335,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _send(tg, uid, "No accounts were selected. Choose Select Users or Select Bots, or send numeric IDs.", _users_picker())
                 return True
             state["step"] = "chat_picker"
+            _state_save(uid, state)
             selected_count = len(state.get("user_ids") or []) + len(state.get("bot_ids") or [])
             _send(
                 tg, uid,
@@ -304,7 +366,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
             state["unresolved"] = []
             state["step"] = "chat_picker"
             state.setdefault("chat_targets", [])
-            prompt = _send(tg, uid, "Select one or more channels or groups where these usernames should become administrators, then tap Confirm.", _chat_picker())
+            _state_save(uid, state)
+            prompt = _prompt_send(tg, uid, "Select one or more channels or groups where these usernames should become administrators, then tap Confirm.", _chat_picker())
             print(f"ADDADMIN CHAT PICKER uid={uid} prompt_ok={bool((prompt or {}).get('ok'))} prompt_error={str((prompt or {}).get('description') or '')[:220]}", flush=True)
             _remove(tg, cid, mid)
             return True
@@ -337,7 +400,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
             destinations = state.setdefault("chat_targets", [])
             if not any(int(item.get("chat_id") or 0) == selected_id for item in destinations):
                 destinations.append(selected)
-            _send(
+            _state_save(uid, state)
+            _prompt_send(
                 tg, uid,
                 "{} destination(s) selected. Add another channel/group or tap Confirm.".format(len(destinations)),
                 _chat_picker(),
@@ -348,7 +412,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if state.get("step") == "confirm":
             action = _normalize_action_text(text)
             if action in {"cancel", "stop"}:
-                _STATES.pop(uid, None)
+                _state_pop(uid)
                 _send(tg, uid, "Admin promotion cancelled.", {"remove_keyboard": True})
                 _remove(tg, cid, mid)
                 return True
@@ -364,9 +428,9 @@ def handle_message(msg, tg, is_admin, admin_ids):
             except Exception as exc:
                 results = ["Promotion process stopped: {}".format(str(exc)[:220])]
                 print(f"ADDADMIN PROMOTION ERROR uid={uid}: {exc}", flush=True)
-            _STATES.pop(uid, None)
-            report = _send(tg, uid, "ADMIN PROMOTION REPORT\n" + "\n".join(results), {"remove_keyboard": True})
-            print(f"ADDADMIN PROMOTION REPORT uid={uid} sent={bool((report or {}).get('ok'))} error={str((report or {}).get('description') or '')[:220]}", flush=True)
+            _state_pop(uid)
+            _send_reports(tg, uid, results)
+            print(f"ADDADMIN PROMOTION REPORT uid={uid} destinations={len(results)} delivered separately", flush=True)
             _remove(tg, cid, mid)
             return True
     return False
