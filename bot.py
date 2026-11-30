@@ -499,7 +499,18 @@ def tg(method, payload=None):
             # Publishing content to the draft's selected destination is expected.
             # Keep destructive/configuration actions blocked, but do not block the
             # actual outbound message/media delivery methods.
-            allowed = method == "deleteMessage" or method in _DESTINATION_DELIVERY_METHODS or method in {"editMessageText", "editMessageCaption", "editMessageMedia", "editMessageReplyMarkup"}
+            allowed = (
+                method == "deleteMessage"
+                or method in _DESTINATION_DELIVERY_METHODS
+                or method in {"editMessageText", "editMessageCaption", "editMessageMedia", "editMessageReplyMarkup"}
+                # Caption builder may pin its first delivered format, silently,
+                # and only in the configured caption destination.
+                or (
+                    method == "pinChatMessage"
+                    and target_id == _CAPTION_DESTINATION
+                    and payload.get("disable_notification") is True
+                )
+            )
             if not allowed:
                 print(f"CHAT LOCK: blocked {method} for chat_id={target_id}", flush=True)
                 return {"ok": False, "description": "Group/channel mutation is not allowed for this operation"}
