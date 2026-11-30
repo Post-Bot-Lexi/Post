@@ -93,6 +93,17 @@ class FakeQueueCollection:
 
 
 class ChangePersistentPromptTests(unittest.TestCase):
+    def test_prompt_explicitly_bypasses_shared_panel_router(self):
+        calls = []
+        def fake_tg(method, payload):
+            calls.append((method, dict(payload)))
+            return {"ok": True, "result": {"message_id": 88}}
+        state = {"progress_message_id": 77, "bot_messages": [77]}
+        change._prompt(fake_tg, 123, state, "Next step")
+        self.assertTrue(calls)
+        self.assertTrue(all(payload.get("_bypass_active_panel_router") for _, payload in calls))
+        self.assertEqual(state["progress_message_id"], 77)
+
     def test_failed_prompt_edit_surfaces_error_without_replacing_panel(self):
         calls = []
         def fake_tg(method, payload):
