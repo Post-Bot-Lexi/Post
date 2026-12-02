@@ -74,7 +74,21 @@ async def _get_client():
 
 async def _promote(chat_id, target_names, bot_names, user_refs):
     from telethon import functions, types
-    from telethon.errors import UserNotParticipantError
+    from telethon.errors import UserNotParticipantError, FloodWaitError
+
+    async def _telegram_call(operation, label):
+        # Never skip a target on Telegram FloodWait: wait the exact server-
+        # supplied duration, then retry the same operation until it succeeds
+        # or a non-flood error is returned.
+        while True:
+            try:
+                return await operation()
+            except FloodWaitError as exc:
+                delay = max(1, int(getattr(exc, "seconds", 1) or 1))
+                print("ADDADMIN FLOOD_WAIT chat_id={} target={} wait_seconds={}".format(
+                    chat_id, label, delay), flush=True)
+                await asyncio.sleep(delay)
+
 
     client = await _get_client()
     chat = await client.get_entity(int(chat_id))
@@ -83,7 +97,7 @@ async def _promote(chat_id, target_names, bot_names, user_refs):
 
     me = await client.get_me()
     try:
-        actor_result = await client(functions.channels.GetParticipantRequest(channel=chat, participant=me))
+        actor_result = await _telegram_call(lambda: client(functions.channels.GetParticipantRequest(channel=chat, participant=me)), "admin-check")
         actor = actor_result.participant
     except Exception as exc:
         return ["MTProto account could not be verified as an administrator: {}".format(str(exc)[:180])]
@@ -112,7 +126,7 @@ async def _promote(chat_id, target_names, bot_names, user_refs):
             target = await client.get_entity("@" + target_name)
             target_label = "@" + str(getattr(target, "username", None) or target_name)
             try:
-                participant_result = await client(functions.channels.GetParticipantRequest(channel=chat, participant=target))
+                participant_result = await _telegram_call(lambda: client(functions.channels.GetParticipantRequest(channel=chat, participant=target)), target_label)
                 participant = participant_result.participant
                 if isinstance(participant, types.ChannelParticipantCreator):
                     results.append("{}: owner cannot be promoted.".format(target_label))
@@ -129,7 +143,7 @@ async def _promote(chat_id, target_names, bot_names, user_refs):
                         results.append("{}: not a member; MTProto account lacks Invite Users.".format(target_label))
                         continue
                     try:
-                        await client(functions.channels.InviteToChannelRequest(channel=chat, users=[target]))
+                        await _telegram_call(lambda: client(functions.channels.InviteToChannelRequest(channel=chat, users=[target])), target_label + " invite")
                     except Exception as invite_exc:
                         results.append("{}: invite failed — {}.".format(target_label, str(invite_exc)[:180]))
                         continue
@@ -138,7 +152,7 @@ async def _promote(chat_id, target_names, bot_names, user_refs):
                 # Grant delegated rights directly; no subscriber invite step.
                 target_rights = dict(granted)
             rights = types.ChatAdminRights(**target_rights)
-            await client(functions.channels.EditAdminRequest(channel=chat, user_id=target, admin_rights=rights, rank=""))
+            await _telegram_call(lambda: client(functions.channels.EditAdminRequest(channel=chat, user_id=target, admin_rights=rights, rank="")), target_label + " promote")
             permission_names = ", ".join(sorted(target_rights.keys()))
             results.append("{}: promoted via MTProto with {}.".format(target_label, permission_names))
         except Exception as exc:
