@@ -194,7 +194,7 @@ def _chat_picker():
     }
 
 
-def _promote_all(uid, tg, state):
+def _promote_all(uid, tg, state, report_callback=None):
     # Promotion is exclusively performed through the logged-in MTProto account.
     # No Bot API promotion fallback is attempted.
     try:
@@ -219,9 +219,12 @@ def _promote_all(uid, tg, state):
                 bot_names=bot_ids,
                 user_refs=state.get("user_refs") or {},
             )
-            results.append("{}:\n{}".format(
+            destination_report = "{}:\n{}".format(
                 title, "\n".join(report or ["No promotion results returned."]),
-            ))
+            )
+            results.append(destination_report)
+            if report_callback:
+                report_callback(destination_report)
         except Exception as exc:
             results.append("{}:\nMTProto promotion process stopped: {}".format(
                 title, str(exc)[:220],
@@ -423,12 +426,11 @@ def handle_message(msg, tg, is_admin, admin_ids):
             print(f"ADDADMIN PROCESSING PROMPT uid={uid} sent={bool((processing or {}).get('ok'))} error={str((processing or {}).get('description') or '')[:220]}", flush=True)
             try:
                 print(f"ADDADMIN PROMOTION START uid={uid} users={len(state.get('user_ids') or [])} bots={len(state.get('bot_ids') or [])} destinations={len(state.get('chat_targets') or [])}", flush=True)
-                results = _promote_all(uid, tg, state)
+                results = _promote_all(uid, tg, state, lambda report: _send_reports(tg, uid, [report]))
             except Exception as exc:
                 results = ["Promotion process stopped: {}".format(str(exc)[:220])]
                 print(f"ADDADMIN PROMOTION ERROR uid={uid}: {exc}", flush=True)
             _state_pop(uid)
-            _send_reports(tg, uid, results)
             print(f"ADDADMIN PROMOTION REPORT uid={uid} destinations={len(results)} delivered separately", flush=True)
             _remove(tg, cid, mid)
             return True
@@ -456,10 +458,9 @@ def handle_callback(cq, tg, is_admin, admin_ids, answer_callback):
             return True
         answer_callback(cq.get("id"), "Promotion started.")
         _send(tg, uid, "Processing administrator promotions...")
-        try: results = _promote_all(uid, tg, state)
+        try: results = _promote_all(uid, tg, state, lambda report: _send_reports(tg, uid, [report]))
         except Exception as exc: results = ["Promotion process stopped: {}".format(str(exc)[:220])]
         _state_pop(uid)
         try: tg("editMessageReplyMarkup", {"chat_id": message_chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []}})
         except Exception: pass
-        _send_reports(tg, uid, results)
-        return True
+                return True
