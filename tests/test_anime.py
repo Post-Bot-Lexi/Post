@@ -2250,6 +2250,7 @@ class AnimeManualRecoveryTests(unittest.TestCase):
 
         self.assertTrue(handled)
         setup.assert_called_once()
+        self.assertEqual(len(state["posts"]), 1, "Small Caps Done must not be saved as a post")
 
     def test_text_content_is_saved_without_command_normalization(self):
         uid = 776606
