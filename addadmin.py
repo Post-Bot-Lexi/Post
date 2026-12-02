@@ -68,7 +68,7 @@ def _send_reports(tg, uid, results):
             else: current = candidate
         if current.strip(): chunks.append(current.rstrip())
         for chunk in chunks:
-            response = tg("sendMessage", {"chat_id": int(uid), "text": chunk, "reply_markup": {"remove_keyboard": True}})
+            response = tg("sendMessage", {"chat_id": int(uid), "text": chunk, "reply_markup": {"remove_keyboard": True}, "_bypass_active_panel_router": True})
             if not (response or {}).get("ok"): print(f"ADDADMIN REPORT SEND ERROR uid={uid} error={str((response or {}).get('description') or '')[:180]}", flush=True)
 
 
@@ -88,7 +88,7 @@ def _normalize_action_text(value):
 
 
 def _send(tg, uid, text, markup=None):
-    payload = {"chat_id": int(uid), "text": str(text)}
+    payload = {"chat_id": int(uid), "text": str(text), "_bypass_active_panel_router": True}
     # Keep addadmin prompts/reports as their own messages. In panel mode this
     # prevents sendMessage from being rewritten into editMessageText.
     payload["reply_markup"] = markup if markup is not None else {"remove_keyboard": True}
@@ -106,6 +106,7 @@ def _send(tg, uid, text, markup=None):
                 "select the target chat again from Telegram's chat picker."
             ),
             "reply_markup": {"remove_keyboard": True},
+            "_bypass_active_panel_router": True,
         }
         return tg("sendMessage", fallback)
     return response
@@ -403,7 +404,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             # Keep the existing chat-picker reply keyboard in place. Sending
             # another keyboard-bearing prompt (and deleting the previous one)
             # causes Telegram clients to flicker/hide the picker repeatedly.
-            tg("sendMessage", {"chat_id": int(uid), "text": "{} destination(s) selected. Add another channel/group or tap Confirm.".format(len(destinations))})
+            tg("sendMessage", {"chat_id": int(uid), "text": "{} destination(s) selected. Add another channel/group or tap Confirm.".format(len(destinations)), "_bypass_active_panel_router": True})
             _remove(tg, cid, mid)
             return True
 
