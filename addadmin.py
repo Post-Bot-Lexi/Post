@@ -463,4 +463,4 @@ def handle_callback(cq, tg, is_admin, admin_ids, answer_callback):
         _state_pop(uid)
         try: tg("editMessageReplyMarkup", {"chat_id": message_chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []}})
         except Exception: pass
-                return True
+        return True
