@@ -5355,7 +5355,7 @@ def build_published_keyboard(rows,button_format=None):
                 x["callback_data"]=data
             else:
                 url=str(b.get("url") or "")
-                if not re.match(r"^(https?://|tg://)",url,re.I):continue
+                if not _normalise_post_url(url):continue
                 x["url"]=url[:2048]
             ids=_button_custom_emoji_ids(b)
             eid=str(ids[0]) if ids else str(b.get("icon_custom_emoji_id") or "")
@@ -6338,7 +6338,7 @@ def parse_button(text, entities=None):
     if emoji_id:
         # Telegram supports one custom emoji icon on an inline button.
         out["custom_emoji_id"] = emoji_id
-    if re.match(r"^(https?://|tg://)", dest, re.I):
+    if _normalise_post_url(dest):
         out.update({"kind":"url", "url":_normalise_post_url(dest)})
     elif dest.startswith("callback:"):
         data = dest[9:].strip()
