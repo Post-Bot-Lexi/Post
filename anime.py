@@ -2790,7 +2790,15 @@ def _bulk_extract_links(msg):
         normalized = _bulk_normalize_url(url)
         if not normalized or not _valid_url(normalized):
             return
-        metadata = "\n".join(part for part in (shared_metadata, str(label or "")) if part)
+        label_text = str(label or "")
+        # A button's own quality label is authoritative over unrelated quality
+        # text in the caption (for example a caption listing every resolution).
+        label_quality = _bulk_detect_quality(label_text) if label_text else None
+        if label_quality:
+            label_text = "Quality: " + {
+                "480": "480p", "720": "720p", "1080": "1080p", "4k": "4K",
+            }[label_quality]
+        metadata = "\n".join(part for part in (shared_metadata, label_text) if part)
         metadata = re.sub(r"\s+", " ", metadata).strip()
         item = (normalized, metadata)
         if item not in found:
