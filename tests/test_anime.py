@@ -560,6 +560,43 @@ class AnimeCountTests(unittest.TestCase):
         self.assertEqual(anime._bulk_detect_episode(metadata), 5)
         self.assertEqual(anime._bulk_detect_quality(metadata), "720")
 
+    def test_bulk_extracts_each_inline_button_url_with_its_own_quality(self):
+        message = {
+            "caption": "Episode 12",
+            "reply_markup": {"inline_keyboard": [[
+                {"text": "480p", "url": "https://t.me/FileBot?start=ep12_480"},
+                {"text": "720p", "url": "https://telegram.me/FileBot?start=ep12_720"},
+                {"text": "1080p", "url": "https://example.com/get?id=ep12_1080"},
+                {"text": "4K", "url": "tg://resolve?domain=FileBot&start=ep12_4k"},
+            ]]},
+        }
+        links = anime._bulk_extract_links(message)
+        self.assertEqual(len(links), 4)
+        self.assertEqual(
+            [(anime._bulk_detect_episode(meta), anime._bulk_detect_quality(meta)) for _, meta in links],
+            [(12, "480"), (12, "720"), (12, "1080"), (12, "4k")],
+        )
+
+    def test_bulk_extracts_multiple_urls_from_text_and_bare_domains(self):
+        message = {
+            "text": "Episode 7 720p\nhttps://t.me/FileBot?start=one\nexample.org/file?id=two",
+        }
+        links = anime._bulk_extract_links(message)
+        self.assertEqual([url for url, _ in links], [
+            "https://t.me/FileBot?start=one", "https://example.org/file?id=two",
+        ])
+
+    def test_bulk_extracts_hidden_text_link_label_as_quality(self):
+        message = {
+            "text": "Episode 8 1080p",
+            "entities": [{"type": "text_link", "offset": 10, "length": 5,
+                          "url": "https://drive.google.com/file/d/abc"}],
+        }
+        links = anime._bulk_extract_links(message)
+        self.assertEqual(len(links), 1)
+        self.assertEqual(links[0][0], "https://drive.google.com/file/d/abc")
+        self.assertEqual(anime._bulk_detect_quality(links[0][1]), "1080")
+
     def test_bulk_count_start_skips_earlier_episodes_and_maps_x2_sequence(self):
         state = {
             "posts": [{"text": "Episode {101count}"}],
