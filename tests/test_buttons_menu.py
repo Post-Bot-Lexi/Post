@@ -50,3 +50,39 @@ def test_main_post_builder_keeps_countx2_ordinal_math():
         for ordinal in (1, 2, 3, 4)
     ]
     assert rendered == ["2", "4", "6", "8"]
+
+
+
+def test_post_button_url_formats_are_normalized_and_published():
+    cases = [
+        ("https://files.example.com/path?q=1", "https://files.example.com/path?q=1"),
+        ("http://files.example.com/path", "http://files.example.com/path"),
+        ("www.files.example.com/path", "https://www.files.example.com/path"),
+        ("files.example.com/path?q=1", "https://files.example.com/path?q=1"),
+        ("t.me/LexiAnimeFinderBot/hindiofficialanimes", "https://t.me/LexiAnimeFinderBot/hindiofficialanimes"),
+        ("telegram.me/ExampleBot?start=abc", "https://telegram.me/ExampleBot?start=abc"),
+        ("telegram.dog/ExampleBot?start=abc", "https://telegram.dog/ExampleBot?start=abc"),
+        ("//files.example.com/file", "https://files.example.com/file"),
+        ("tg://resolve?domain=ExampleBot", "tg://resolve?domain=ExampleBot"),
+    ]
+    for raw, expected in cases:
+        assert bot._normalise_post_url(raw) == expected
+        assert bot._extract_post_url("Link: " + raw) == expected
+        parsed = bot.parse_button("Open | " + raw)
+        assert parsed["kind"] == "url"
+        assert parsed["url"] == expected
+        published = bot.build_published_keyboard([[parsed]])
+        assert published[0][0]["url"] == expected
+        rich = bot._rich_button(parsed)
+        assert rich["url"] == expected
+
+
+def test_post_button_url_rejects_non_web_schemes_and_non_urls():
+    for raw in ("javascript:alert(1)", "data:text/plain,hello", "just-a-word", "@ExampleBot"):
+        assert bot._normalise_post_url(raw) == ""
+        assert bot.parse_button("Open | " + raw) is None
+
+
+def test_post_button_link_input_accepts_bare_domains_and_normalizes():
+    assert bot._extract_post_url("please use www.example.com/a?b=1 thanks") == "https://www.example.com/a?b=1"
+    assert bot._extract_post_url("t.me/LexiAnimeFinderBot/hindiofficialanimes") == "https://t.me/LexiAnimeFinderBot/hindiofficialanimes"
