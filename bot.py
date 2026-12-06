@@ -6078,7 +6078,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             b.pop("data",None)
         else:
             ri=s.get("row",""); bi=s.get("button","")
-            return panel_send(uid,chat_id,"Sᴇɴᴅ a valid http(s):// or tg:// URL, or send Nᴏɴᴇ to remove the link.",[[btn("Back",f"p_btn_edit:{pid}:{ri}:{bi}",style="primary")]])
+            return panel_send(uid,chat_id,"Sᴇɴᴅ a valid link (https://, http://, tg://, t.me/, www. or a bare domain), or send Nᴏɴᴇ to remove the link.",[[btn("Back",f"p_btn_edit:{pid}:{ri}:{bi}",style="primary")]])
     elif step == "button_copy":
         value=text.strip()
         i=_button_index_from_ref(d,str(s.get("row","")),str(s.get("button","")))
