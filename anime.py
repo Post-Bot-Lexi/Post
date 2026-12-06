@@ -2798,7 +2798,16 @@ def _bulk_extract_links(msg):
             label_text = "Quality: " + {
                 "480": "480p", "720": "720p", "1080": "1080p", "4k": "4K",
             }[label_quality]
-        metadata = "\n".join(part for part in (shared_metadata, label_text) if part)
+        metadata_source = shared_metadata
+        if label_quality:
+            metadata_source = re.sub(
+                r"\bquality\s*[:：=\\-]\s*[^\\n|]+", " ", metadata_source, flags=re.I,
+            )
+            metadata_source = re.sub(
+                r"(?<![a-z0-9])(?:2160p|1080p|720p|480p|4k|uhd|fhd)(?![a-z0-9])",
+                " ", metadata_source, flags=re.I,
+            )
+        metadata = "\n".join(part for part in (metadata_source, label_text) if part)
         metadata = re.sub(r"\s+", " ", metadata).strip()
         item = (normalized, metadata)
         if item not in found:
