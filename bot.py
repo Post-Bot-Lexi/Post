@@ -47,7 +47,7 @@ class BoundedThreadPoolExecutor(ThreadPoolExecutor):
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from pathlib import Path
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -4621,12 +4621,50 @@ def _parse_channel_post_link(value):
     return {"chat_id": chat_id, "message_id": message_id}
 
 
-def _extract_post_url(value):
-    """Extract a URL from link input and ignore any surrounding extra text."""
-    match = re.search(r"(?:https?://|tg://)[^\s<>\"']+", str(value or ""), re.I)
-    if not match:
+def _normalise_post_url(value):
+    """Return a Telegram-supported absolute URL from common pasted URL forms."""
+    raw = str(value or "").strip().strip("<>")
+    raw = raw.rstrip(".,!?;:)]}。，；：！？")
+    if not raw or len(raw) > 2048 or re.search(r"[\s<>]", raw):
         return ""
-    return match.group(0).rstrip(".,!?;:)]}。，；：！？")
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    elif re.match(r"^(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/", raw, re.I) or raw.lower().startswith("www."):
+        raw = "https://" + raw
+    elif not re.match(r"^(?:https?://|tg://)", raw, re.I):
+        if not re.match(r"^(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?::\d{1,5})?(?:[/?#][^\s<>]*)?$", raw):
+            return ""
+        raw = "https://" + raw
+    try:
+        parsed = urlsplit(raw)
+        scheme = parsed.scheme.lower()
+        if scheme == "tg":
+            return raw if parsed.netloc.lower() in {"resolve", "join", "addstickers", "addemoji", "user"} and (parsed.path or parsed.query) else ""
+        if scheme not in {"http", "https"}:
+            return ""
+        host = parsed.hostname or ""
+        if not host or "." not in host or host.startswith(".") or host.endswith("."):
+            return ""
+        if parsed.port is not None and not (1 <= parsed.port <= 65535):
+            return ""
+        return raw
+    except (TypeError, ValueError):
+        return ""
+
+
+def _extract_post_url(value):
+    """Extract and normalize a URL from input, ignoring surrounding text."""
+    text = str(value or "")
+    pattern = re.compile(
+        r"""(?:https?://|tg://|//|www\.)[^\s<>\"']+"""
+        r"""|(?<![@A-Za-z0-9_-])(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?::\d{1,5})?(?:[/?#][^\s<>\"']*)?""",
+        re.I,
+    )
+    for match in pattern.finditer(text):
+        normalized = _normalise_post_url(match.group(0))
+        if normalized:
+            return normalized
+    return ""
 
 
 def _edit_source_permission(chat_id):
@@ -4907,9 +4945,9 @@ def _rich_button(button, lookup=None):
         out["callback_data"] = data
     else:
         url = str(button.get("url") or "")
-        if not re.match(r"^(https?://|tg://)", url, re.I):
+        if not _normalise_post_url(url):
             return None
-        out["url"] = url[:2048]
+        out["url"] = _normalise_post_url(url)
 
     if button.get("style") in {"success", "primary", "danger"}:
         out["style"] = button["style"]
@@ -4949,7 +4987,7 @@ def _rich_buttons_html(d):
             attrs=[]
             if kind=="url":
                 value=str(item.get("url") or "").strip()
-                if not re.match(r"^(https?://|tg://)",value,re.I):continue
+                if not _normalise_post_url(value):continue
                 attrs.extend(['type="url"','url="'+_rich_attr_escape(value)+'"'])
             elif kind=="copy":
                 value=str(item.get("copy_text") or "").strip()
@@ -5261,7 +5299,7 @@ def _handle_ephemeral_button_callback(cq):
     markup=[]
     if kind=="url":
         url=str(button.get("url") or "").strip()
-        if re.match(r"^(https?://|tg://)",url,re.I):
+        if _normalise_post_url(url):
             response=response or "Open the link below."
             markup=[[{"text":label,"url":url[:2048]}]]
     elif kind=="copy":
@@ -6033,9 +6071,9 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             b["kind"]="callback"
             b["data"]=b.get("data") or ("noop:"+uuid.uuid4().hex[:8])
             b.pop("copy_text",None)
-        elif re.match(r"^(https?://|tg://)\S+$",value,re.I):
+        elif _normalise_post_url(value):
             b["kind"]="url"
-            b["url"]=value[:2048]
+            b["url"]=_normalise_post_url(value)
             b.pop("copy_text",None)
             b.pop("data",None)
         else:
@@ -6301,7 +6339,7 @@ def parse_button(text, entities=None):
         # Telegram supports one custom emoji icon on an inline button.
         out["custom_emoji_id"] = emoji_id
     if re.match(r"^(https?://|tg://)", dest, re.I):
-        out.update({"kind":"url", "url":dest[:2048]})
+        out.update({"kind":"url", "url":_normalise_post_url(dest)})
     elif dest.startswith("callback:"):
         data = dest[9:].strip()
         if not data or len(data.encode("utf-8")) > 64:
