@@ -2410,6 +2410,53 @@ class AnimeTPanelAndIdentityTests(unittest.TestCase):
 
 
 class AnimeTSharedSetupPanelTests(unittest.TestCase):
+    def test_done_with_inline_buttons_advances_using_the_same_process_panel(self):
+        uid = 776609
+        panel_id = 321
+        state = {
+            "step": "posts",
+            "animeT_process": True,
+            "queue_mode": True,
+            "animeT_panel_id": panel_id,
+            "anime_posts_panel_id": panel_id,
+            "posts": [{
+                "text": "Episode {count}",
+                "reply_markup": {
+                    "inline_keyboard": [[{"text": "720p", "callback_data": "source-button"}]],
+                },
+            }],
+            "prompt_ids": [panel_id],
+        }
+        anime._STATES[uid] = state
+        calls = []
+
+        def fake_tg(method, payload):
+            calls.append((method, dict(payload)))
+            return {"ok": True, "result": {"message_id": panel_id}}
+
+        try:
+            with patch.object(anime, "_persist_state", return_value=True):
+                handled = anime.handle_callback(
+                    {
+                        "data": "anime:done",
+                        "from": {"id": uid},
+                        "message": {
+                            "message_id": panel_id,
+                            "chat": {"id": uid, "type": "private"},
+                        },
+                    },
+                    fake_tg, lambda user_id: True, {uid},
+                )
+
+            self.assertTrue(handled)
+            self.assertEqual(state["step"], "auto_source_first")
+            self.assertEqual(len(state["button_refs"]), 1)
+            self.assertEqual([method for method, _ in calls], ["editMessageText"])
+            self.assertEqual(calls[0][1]["message_id"], panel_id)
+            self.assertIn("Forward the FIRST message", calls[0][1]["text"])
+        finally:
+            anime._STATES.pop(uid, None)
+
     def test_posts_panel_edits_starter_panel_instead_of_creating_new_message(self):
         state = {
             "step": "posts",

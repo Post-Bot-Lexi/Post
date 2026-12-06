@@ -647,6 +647,8 @@ def _anime_process_panel_edit(tg, uid, state, text, reply_markup=None):
         state.get("animeT_status_message_id")
         or state.get("animeT_details_message_id")
         or state.get("range_panel_id")
+        or state.get("animeT_panel_id")
+        or state.get("anime_posts_panel_id")
         or 0
     )
     if not message_id:
@@ -2087,6 +2089,8 @@ def _anime_auto_prompt_range(tg, uid, state, notice=None):
                 state.get("animeT_status_message_id")
                 or state.get("animeT_details_message_id")
                 or state.get("range_panel_id")
+                or state.get("animeT_panel_id")
+                or state.get("anime_posts_panel_id")
                 or 0
             )
         else:
