@@ -1710,6 +1710,40 @@ class AnimeTStarterAndDirectLinkTrackingTests(unittest.TestCase):
         self.assertEqual(anime._bulk_detect_episode(metadata), 12)
         self.assertEqual(anime._bulk_detect_quality(metadata), "720")
 
+    def test_inline_button_url_formats_normalize_and_extract(self):
+        cases = [
+            ("https://files.example.com/path?id=1", "https://files.example.com/path?id=1"),
+            ("http://files.example.com/path", "http://files.example.com/path"),
+            ("www.files.example.com/path", "https://www.files.example.com/path"),
+            ("files.example.com/path?token=a", "https://files.example.com/path?token=a"),
+            ("t.me/FileBot?start=one", "https://t.me/FileBot?start=one"),
+            ("telegram.me/FileBot?start=one", "https://telegram.me/FileBot?start=one"),
+            ("telegram.dog/FileBot?start=one", "https://telegram.dog/FileBot?start=one"),
+            ("tg://resolve?domain=FileBot", "tg://resolve?domain=FileBot"),
+        ]
+        for raw_url, expected in cases:
+            with self.subTest(raw_url=raw_url):
+                message = {
+                    "caption": "Episode 1 720p",
+                    "reply_markup": {"inline_keyboard": [[
+                        {"text": "720p", "url": raw_url},
+                    ]]},
+                }
+                links = anime._bulk_extract_links(message)
+                self.assertEqual(links[0][0], expected)
+                self.assertTrue(anime._valid_url(raw_url))
+
+    def test_inline_button_extractor_skips_unsupported_scheme_and_keeps_next_valid_url(self):
+        message = {
+            "reply_markup": {"inline_keyboard": [[
+                {"text": "Invalid", "url": "javascript:alert(1)"},
+                {"text": "Valid", "url": "https://files.example.com/file"},
+            ]]},
+        }
+        links = anime._bulk_extract_links(message)
+        self.assertEqual(links[0][0], "https://files.example.com/file")
+        self.assertFalse(anime._valid_url("javascript:alert(1)"))
+
     def test_starter_prompt_has_continue_not_done_and_accepts_media_saving(self):
         captured = {}
         state = {"animeT_starter_messages": [], "prompt_ids": []}
