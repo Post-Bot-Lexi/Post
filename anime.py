@@ -2827,7 +2827,7 @@ def _bulk_extract_links(msg):
         metadata_source = shared_metadata
         if label_quality:
             metadata_source = re.sub(
-                r"\bquality\s*[:：=\\-]\s*[^\\n|]+", " ", metadata_source, flags=re.I,
+                r"\bquality\s*[:：=-]\s*[^\n|]+", " ", metadata_source, flags=re.I,
             )
             metadata_source = re.sub(
                 r"(?<![a-z0-9])(?:2160p|1080p|720p|480p|4k|uhd|fhd)(?![a-z0-9])",
