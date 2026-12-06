@@ -8,6 +8,7 @@ import threading
 import time
 import os
 import unicodedata
+from urllib.parse import urlsplit
 import destination_picker as _destination_picker
 from datetime import datetime, timezone
 
@@ -1455,9 +1456,34 @@ def _set_button_url(post, button_ref, url):
     return True
 
 
+def _normalise_link_url(value):
+    """Normalize common pasted URL forms while keeping Telegram-safe schemes."""
+    value = str(value or "").strip().strip("<>").rstrip(".,;:!?)]}")
+    if not value:
+        return ""
+    if re.match(r"^(?:www\\.)?(?:t\\.me|telegram\\.me)/", value, re.I) or re.match(r"^www\\.", value, re.I):
+        return "https://" + value
+    if not re.match(r"^(?:https?://|tg://)", value, re.I):
+        if re.match(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?:\\:\\d{1,5})?(?:[/?#][^\\s<>]*)?$", value, re.I):
+            return "https://" + value
+        return ""
+    return value
+
+
 def _valid_url(value):
-    value = str(value or "").strip()
-    return len(value) <= 2048 and bool(re.match(r"^(https?://|tg://)[^\s]+$", value, re.I))
+    value = _normalise_link_url(value)
+    if not value or len(value) > 2048 or re.search(r"[\\s<>]", value):
+        return False
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme.lower() == "tg":
+            return parsed.netloc.lower() in {"resolve", "join", "addstickers", "addemoji", "user"} and bool(parsed.path or parsed.query)
+        if parsed.scheme.lower() not in {"http", "https"}:
+            return False
+        host = parsed.hostname or ""
+        return bool(host and "." in host and not host.startswith(".") and not host.endswith("."))
+    except (TypeError, ValueError):
+        return False
 
 
 _COUNT_TOKEN_PATTERN = re.compile(r"\{\s*(full\s*)?(\d+)?\s*count(?:\s*[xX]\s*(\d+))?\s*\}", re.I)
@@ -2853,14 +2879,42 @@ def _bulk_extract_links(msg):
 
 
 def _bulk_extract_link(msg):
-    """Backward-compatible single-link view of the multi-link extractor."""
-    links = _bulk_extract_links(msg)
-    if links:
-        return links[0]
-    parts = [str(msg.get(key) or "") for key in ("text", "caption") if msg.get(key)]
+    """Extract the first supported URL from text, entities, replies, or inline buttons."""
+    own_parts = [str(msg.get(key) or "") for key in ("text", "caption") if msg.get(key)]
     reply = msg.get("reply_to_message") or {}
-    parts.extend(str(reply.get(key) or "") for key in ("text", "caption") if reply.get(key))
-    return None, re.sub(r"\s+", " ", " ".join(parts)).strip()
+    reply_parts = [str(reply.get(key) or "") for key in ("text", "caption") if reply.get(key)]
+    quote = msg.get("quote") or {}
+    if quote.get("text"):
+        reply_parts.append(str(quote["text"]))
+    entity_urls = []
+    for entity_key in ("entities", "caption_entities"):
+        for entity in msg.get(entity_key) or []:
+            if str(entity.get("type") or "") == "text_link" and entity.get("url"):
+                entity_urls.append(str(entity["url"]))
+    button_parts, button_urls = [], []
+    markup = msg.get("reply_markup") or {}
+    for row in markup.get("inline_keyboard") or []:
+        for button in row or []:
+            if button.get("text"):
+                button_parts.append(str(button["text"]))
+            if button.get("url"):
+                button_urls.append(str(button["url"]))
+    url_pattern = re.compile(
+        r"(?<![A-Za-z0-9_])(?:https?://|tg://|www\\.)[^\\s<>]+"
+        r"|(?<![@A-Za-z0-9_-])(?:[A-Za-z0-9-]+\\.)+[A-Za-z]{2,}(?::\\d{1,5})?(?:[/?#][^\\s<>]*)?",
+        re.I,
+    )
+    urls = list(entity_urls) + button_urls
+    for source in own_parts + reply_parts:
+        urls.extend(url_pattern.findall(source))
+    url = next((candidate for candidate in (_normalise_link_url(item) for item in urls) if _valid_url(candidate)), "")
+    metadata = "\\n".join(own_parts + reply_parts + button_parts)
+    metadata = url_pattern.sub(" ", metadata)
+    metadata = re.sub(r"\\s+", " ", metadata).strip()
+    if not url:
+        return None, metadata
+    return url, metadata
+
 
 def _bulk_quality_buttons(post):
     mapping = {}
