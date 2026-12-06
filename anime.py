@@ -2532,15 +2532,21 @@ def _anime_links_range_worker(tg, uid, state, first_id, last_id, source_chat_id,
                     issues.append(f"Source message {source_id}: forward failed ({str((result or {}).get('description') or 'unknown error')[:120]})")
                     continue
                 parsed_message = result.get("result") or {}
-            url, metadata = _bulk_extract_link(parsed_message)
-            episode, quality = _bulk_detect_episode(metadata), _bulk_detect_quality(metadata)
-            if url and episode is not None and quality in expected_qualities:
-                entry = links_by_episode.setdefault(int(episode), {})
-                if quality not in entry:
-                    entry[quality] = url
-                elif entry[quality] != url:
-                    issues.append(f"Episode {episode} {quality}: conflicting duplicate (source message {source_id})")
-            else:
+            extracted_links = _bulk_extract_links(parsed_message)
+            mapped_any = False
+            for url, metadata in extracted_links:
+                episode = _bulk_detect_episode(metadata)
+                quality = _bulk_detect_quality(metadata)
+                if url and episode is not None and quality in expected_qualities:
+                    entry = links_by_episode.setdefault(int(episode), {})
+                    if quality not in entry:
+                        entry[quality] = url
+                        mapped_any = True
+                    elif entry[quality] != url:
+                        issues.append(f"Episode {episode} {quality}: conflicting duplicate (source message {source_id})")
+                    else:
+                        mapped_any = True
+            if not mapped_any:
                 issues.append(f"Source message {source_id}: link, episode, or quality not detected")
             if not use_direct:
                 forwarded_mid = int((result.get("result") or {}).get("message_id") or 0)
@@ -2755,39 +2761,89 @@ def _bulk_detect_episode(value):
             return next(iter(values)) if len(values) == 1 else None
     return None
 
-def _bulk_extract_link(msg):
-    """Extract a URL separately from the caption/reply metadata used for mapping."""
+def _bulk_normalize_url(value):
+    """Normalize Telegram and ordinary web URLs without changing their payload."""
+    url = str(value or "").strip().rstrip(".,;:!?)]}\"'")
+    if not url:
+        return ""
+    if url.lower().startswith(("tg://", "http://", "https://")):
+        return url
+    if re.match(r"^(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/", url, re.I):
+        return "https://" + url
+    if re.match(r"^(?:www\.)?[a-z0-9][a-z0-9.-]*\.[a-z]{2,}(?::\d+)?(?:/|$)", url, re.I):
+        return "https://" + url
+    return ""
+
+
+def _bulk_extract_links(msg):
+    """Return every URL paired with the closest available label/caption metadata."""
     own_parts = [str(msg.get(key) or "") for key in ("text", "caption") if msg.get(key)]
     reply = msg.get("reply_to_message") or {}
     reply_parts = [str(reply.get(key) or "") for key in ("text", "caption") if reply.get(key)]
     quote = msg.get("quote") or {}
     if quote.get("text"):
         reply_parts.append(str(quote["text"]))
-    entity_urls = []
-    for entity_key in ("entities", "caption_entities"):
+    shared_metadata = "\n".join(own_parts + reply_parts)
+    found = []
+
+    def add(url, label=""):
+        normalized = _bulk_normalize_url(url)
+        if not normalized or not _valid_url(normalized):
+            return
+        metadata = "\n".join(part for part in (shared_metadata, str(label or "")) if part)
+        metadata = re.sub(r"\s+", " ", metadata).strip()
+        item = (normalized, metadata)
+        if item not in found:
+            found.append(item)
+
+    # Hidden text links can carry the quality label while the URL is stored in
+    # the entity. Telegram offsets/lengths are UTF-16 code units.
+    for text_key, entity_key in (("text", "entities"), ("caption", "caption_entities")):
+        source = str(msg.get(text_key) or "")
+        encoded = source.encode("utf-16-le")
         for entity in msg.get(entity_key) or []:
-            if str(entity.get("type") or "") == "text_link" and entity.get("url"):
-                entity_urls.append(str(entity["url"]))
-    button_parts, button_urls = [], []
+            if str(entity.get("type") or "") != "text_link" or not entity.get("url"):
+                continue
+            label = ""
+            try:
+                start = max(0, int(entity.get("offset") or 0)) * 2
+                end = start + max(0, int(entity.get("length") or 0)) * 2
+                label = encoded[start:end].decode("utf-16-le", errors="ignore")
+            except (TypeError, ValueError):
+                pass
+            add(entity["url"], label)
+
+    # Do not merge button labels: each URL must retain its own quality label.
     markup = msg.get("reply_markup") or {}
     for row in markup.get("inline_keyboard") or []:
         for button in row or []:
-            if button.get("text"):
-                button_parts.append(str(button["text"]))
-            if button.get("url"):
-                button_urls.append(str(button["url"]))
-    urls = list(entity_urls) + button_urls
+            if isinstance(button, dict) and button.get("url"):
+                add(button["url"], button.get("text") or "")
+
+    # Extract all URLs from message/reply text, including arbitrary HTTP(S)
+    # hosts, Telegram deep links, and bare domains.
+    pattern = re.compile(
+        r"(?:https?://|tg://|(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/|"
+        r"(?:www\.)?[a-z0-9][a-z0-9.-]*\.[a-z]{2,}(?::\d+)?(?:/[^\s<>]*)?)"
+        r"[^\s<>]*",
+        re.I,
+    )
     for source in own_parts + reply_parts:
-        urls.extend(re.findall(r"(?:https?://|tg://|(?:www\.)?t\.me/)[^\s<>]+", source, re.I))
-    url = urls[0].rstrip(".,;:!?)]}") if urls else ""
-    if url.lower().startswith(("t.me/", "www.t.me/")):
-        url = "https://" + url
-    metadata = "\n".join(own_parts + reply_parts + button_parts)
-    metadata = re.sub(r"(?:https?://|tg://|(?:www\.)?t\.me/)[^\s<>]+", " ", metadata, flags=re.I)
-    metadata = re.sub(r"\s+", " ", metadata).strip()
-    if not url or not _valid_url(url):
-        return None, metadata
-    return url, metadata
+        for match in pattern.findall(source):
+            add(match)
+
+    return found
+
+
+def _bulk_extract_link(msg):
+    """Backward-compatible single-link view of the multi-link extractor."""
+    links = _bulk_extract_links(msg)
+    if links:
+        return links[0]
+    parts = [str(msg.get(key) or "") for key in ("text", "caption") if msg.get(key)]
+    reply = msg.get("reply_to_message") or {}
+    parts.extend(str(reply.get(key) or "") for key in ("text", "caption") if reply.get(key))
+    return None, re.sub(r"\s+", " ", " ".join(parts)).strip()
 
 def _bulk_quality_buttons(post):
     mapping = {}
