@@ -1071,14 +1071,14 @@ def _private_transient_cleanup_snapshot(chat_id, uid=None, keep_ids=None):
     # transient and are cleaned as before; the shared picker edits this one panel
     # until CONFIRM/CANCEL, so generic cleanup must not delete it mid-selection.
     for feature in (_forward_feature, _extract_feature, _anime_feature, _change_feature,
-                    _empty_feature, _replace_feature, _scan_feature):
+                    _empty_feature, _replace_feature, _scan_feature, _ongoing_feature):
         states = getattr(feature, "_STATES", None) if feature else None
         if not isinstance(states, dict):
             continue
         feature_state = states.get(int(uid or 0))
         if not isinstance(feature_state, dict):
             continue
-        for key in ("destination_prompt_id", "destination_prompt_message_id"):
+        for key in ("destination_prompt_id", "destination_prompt_message_id", "destination_keyboard_message_id"):
             value = feature_state.get(key)
             if isinstance(value, (list, tuple, set)):
                 protected.update(int(item) for item in value if int(item or 0))
@@ -6712,6 +6712,15 @@ def callback(cq):
     cid = int((message.get("chat") or {}).get("id") or 0)
     mid = int(message.get("message_id") or 0)
     data = str(cq.get("data") or "")
+    if _ongoing_feature and data.startswith("ongoing:"):
+        try:
+            if _feature_panel_call(_ongoing_feature, "handle_callback", cq, tg, is_admin, ADMIN_IDS, answer):
+                return
+        except Exception as ongoing_callback_exc:
+            print(f"ONGOING CALLBACK ERROR uid={uid}: {ongoing_callback_exc}", flush=True)
+            traceback.print_exc()
+            answer(cq.get("id"), "Could not process this setting.", True)
+            return
     if _addadmin_feature and data.startswith("addadmin_"):
         try:
             if _addadmin_feature.handle_callback(cq, tg, is_admin, ADMIN_IDS, answer):
@@ -7848,12 +7857,27 @@ except Exception as _scan_import_error:
     _scan_feature = None
     print(f"SCAN FEATURE IMPORT ERROR: {_scan_import_error}", flush=True)
 
+try:
+    import ongoing as _ongoing_feature
+except Exception as _ongoing_import_error:
+    _ongoing_feature = None
+    print(f"ONGOING FEATURE IMPORT ERROR: {_ongoing_import_error}", flush=True)
+
 if _forward_feature:
     try:
         _forward_feature.set_source_markup_lookup(_lookup_source_keyboard)
         _forward_feature.set_source_markup_range_lookup(_lookup_source_keyboards)
     except Exception as _keyboard_lookup_error:
         print(f"SOURCE KEYBOARD LOOKUP SETUP ERROR: {_keyboard_lookup_error}", flush=True)
+
+
+if _ongoing_feature:
+    try:
+        _ongoing_feature.set_source_markup_lookup(_lookup_source_keyboard)
+        if supabase:
+            _ongoing_feature.set_settings_collection(supabase.raw_db["ongoing_settings"])
+    except Exception as _ongoing_setup_error:
+        print(f"ONGOING FEATURE STORAGE SETUP ERROR: {_ongoing_setup_error}", flush=True)
 
 
 if _scan_feature:
@@ -7887,7 +7911,7 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False):
         return {"ok": True, "description": "Superseded workflow cleanup"}
 
     for feature in (_fake_feature, _scan_feature, _empty_feature, _forward_feature, _extract_feature, _anime_feature,
-                    _replace_feature, _change_feature):
+                    _replace_feature, _change_feature, _ongoing_feature):
         handler = getattr(feature, "handle_message", None) if feature else None
         if not callable(handler):
             continue
@@ -7984,6 +8008,7 @@ def _process_message_impl(msg):
     feature_start_commands = {
         "/caption", "/copy", "/extract", "/empty", "/change", "/changet", "/addadmin",
         "/replace", "/scan", "/scam", "/details", "/anime", "/animet", "/fake",
+        "/ongoing", "/setong",
     }
     if is_private_admin_input and incoming_command in feature_start_commands:
         command_panel_clear(uid, cid)
@@ -7999,6 +8024,25 @@ def _process_message_impl(msg):
             _clear_session(uid)
         if incoming_command == "/caption":
             return
+    # /ongoing owns its private message-then-link workflow and /setong settings.
+    # Route it before other message consumers so the source post stays untouched.
+    if _ongoing_feature and not (is_slash_command and incoming_command in core_panel_commands):
+        try:
+            if _feature_panel_call(_ongoing_feature, "handle_message", msg, tg, is_admin, ADMIN_IDS):
+                return
+        except Exception as ongoing_exc:
+            print(f"ONGOING FEATURE ERROR uid={uid} chat={cid}: {ongoing_exc}", flush=True)
+            traceback.print_exc()
+            if incoming_command in {"/ongoing", "/setong"}:
+                try:
+                    tg("sendMessage", {
+                        "chat_id": cid,
+                        "text": "<i>Could not start the ongoing feature. The error was logged.</i>",
+                        "parse_mode": "HTML",
+                    })
+                except Exception:
+                    pass
+
     # /fake is a dedicated one-shot forwarded-post workflow; route it before
     # other message consumers so forwarded channel posts cannot be swallowed.
     if _fake_feature:
