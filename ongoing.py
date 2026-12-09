@@ -523,7 +523,13 @@ def _finish_publish(tg, uid, state, link):
             _STATES.pop(int(uid), None)
         return True
 
-    inline_button = {"text": button["text"], "url": link}
+    inline_button = {
+        "text": button["text"],
+        "url": link,
+        # The main bot strips this internal marker before Telegram's API call;
+        # it prevents the global UI formatter from changing the saved label.
+        "_preserve_button_content": True,
+    }
     if button.get("style") in _VALID_BUTTON_STYLES:
         inline_button["style"] = button["style"]
     reply_markup = {"inline_keyboard": [[inline_button]]}
