@@ -430,24 +430,25 @@ def _show_picker(tg, uid, state, settings):
     state.update({"flow": "config", "step": "destination"})
     state.pop("destination_keyboard_message_id", None)
     _destination_picker.request_ids(state)
-    # Clear the management panel's inline buttons before the shared picker edits
-    # the same panel into its familiar CHANNEL/GROUP destination prompt.
-    _edit_or_send_panel(
+    # Keep the shared /copy request_chat schema, while styling only this
+    # feature's keyboard labels in Small Caps.
+    result = _edit_or_send_panel(
         tg, uid, state,
         _panel_text("ONGOING DESTINATIONS", ["Select CHANNEL or GROUP below, then tap CONFIRM."]),
         [],
     )
-    result = _destination_picker.show(
-        tg, uid, state,
-        "Select CHANNEL or GROUP destinations, then tap CONFIRM.",
-        destinations=settings.get("destinations") or [],
-        prompt_id_key="destination_prompt_id",
-        tracked_ids_key="bot_messages",
-    )
-    keyboard_message_id = int(state.get("destination_keyboard_message_id") or 0)
-    if not keyboard_message_id:
-        # destination_picker.show writes this anchor using its standard key.
-        keyboard_message_id = int(state.get("destination_keyboard_message_id") or 0)
+    reply_keyboard = copy.deepcopy(_destination_picker.keyboard(state))
+    for row in reply_keyboard.get("keyboard") or []:
+        for button in row or []:
+            if isinstance(button, dict) and button.get("text"):
+                button["text"] = _small_caps(button["text"])
+    anchor = tg("sendMessage", {
+        "chat_id": int(uid),
+        "text": "<i>Select Option Below.</i>",
+        "parse_mode": "HTML",
+        "reply_markup": reply_keyboard,
+    })
+    _track_message(state, anchor, "destination_keyboard_message_id")
     return result
 
 
