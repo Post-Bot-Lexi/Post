@@ -9376,6 +9376,8 @@ BOT_COMMANDS = [
     ("settings", "Open the Bot settings"),
     ("change", "Change captions and video covers"),
     ("anime", "Repeated posts and updated links"),
+    ("ongoing", "Publish a post with a changing button link"),
+    ("setong", "Configure ongoing destinations and button"),
     ("post", "Create multiple types of posts"),
     ("edit", "Edit Messages in place"),
     ("copy", "Copy messages to selected chats"),
