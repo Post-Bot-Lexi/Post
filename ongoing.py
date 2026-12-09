@@ -15,12 +15,16 @@ _SETTINGS_COLLECTION = None
 _SOURCE_MARKUP_LOOKUP = None
 _MAX_DESTINATIONS = 10
 _VALID_BUTTON_STYLES = {"primary", "success", "danger"}
-_SMALL_CAPS = str.maketrans({
+_SMALL_CAPS_MAP = {
     "a": "ᴀ", "b": "ʙ", "c": "ᴄ", "d": "ᴅ", "e": "ᴇ", "f": "ғ",
     "g": "ɢ", "h": "ʜ", "i": "ɪ", "j": "ᴊ", "k": "ᴋ", "l": "ʟ",
     "m": "ᴍ", "n": "ɴ", "o": "ᴏ", "p": "ᴘ", "q": "ǫ", "r": "ʀ",
     "s": "ꜱ", "t": "ᴛ", "u": "ᴜ", "v": "ᴠ", "w": "ᴡ", "x": "ˣ",
     "y": "ʏ", "z": "ᴢ",
+}
+_SMALL_CAPS = str.maketrans({
+    **_SMALL_CAPS_MAP,
+    **{letter.upper(): small for letter, small in _SMALL_CAPS_MAP.items()},
 })
 
 
@@ -72,9 +76,9 @@ def _clean_button(button):
     if not isinstance(button, dict):
         return None
     label = str(button.get("text") or "").strip()
-    if not label:
+    if not label or len(label) > 64:
         return None
-    result = {"text": label[:256]}
+    result = {"text": label}
     style = str(button.get("style") or "").strip().lower()
     if style in _VALID_BUTTON_STYLES:
         result["style"] = style
@@ -368,6 +372,9 @@ def _button_from_message(msg):
     if len(buttons) != 1:
         return None, "Send a post containing exactly one inline button."
     button = buttons[0]
+    label = str(button.get("text") or "").strip()
+    if len(label) > 64:
+        return None, "The inline button label must be 64 characters or fewer."
     saved = _clean_button(button)
     if saved is None:
         return None, "The inline button must have a visible label."
@@ -426,16 +433,31 @@ def _validate_destination(tg, chat_id):
     return True, "", chat
 
 
+def _render_picker_prompt(tg, uid, state, settings, notice):
+    lines = [str(notice or "Select CHANNEL or GROUP destinations, then tap CONFIRM.")]
+    destinations = settings.get("destinations") or []
+    if destinations:
+        lines.append("")
+        lines.extend(
+            "{}. {}".format(index, item.get("title") or item.get("id"))
+            for index, item in enumerate(destinations, 1)
+        )
+    return _edit_or_send_panel(
+        tg, uid, state,
+        _panel_text("ONGOING DESTINATIONS", lines),
+        [],
+    )
+
+
 def _show_picker(tg, uid, state, settings):
     state.update({"flow": "config", "step": "destination"})
     state.pop("destination_keyboard_message_id", None)
     _destination_picker.request_ids(state)
     # Keep the shared /copy request_chat schema, while styling only this
     # feature's keyboard labels in Small Caps.
-    result = _edit_or_send_panel(
-        tg, uid, state,
-        _panel_text("ONGOING DESTINATIONS", ["Select CHANNEL or GROUP below, then tap CONFIRM."]),
-        [],
+    result = _render_picker_prompt(
+        tg, uid, state, settings,
+        "Select CHANNEL or GROUP below, then tap CONFIRM.",
     )
     reply_keyboard = copy.deepcopy(_destination_picker.keyboard(state))
     for row in reply_keyboard.get("keyboard") or []:
@@ -460,6 +482,14 @@ def _send_html_message(tg, uid, text):
     })
 
 
+def _render_prompt(tg, uid, state, text):
+    return _edit_or_send_panel(
+        tg, uid, state,
+        "<i>{}</i>".format(html.escape(str(text or ""))),
+        [],
+    )
+
+
 def _start_publish(tg, uid):
     settings = _load_settings(uid)
     if settings is None:
@@ -477,8 +507,7 @@ def _start_publish(tg, uid):
     }
     with _LOCK:
         _STATES[int(uid)] = state
-    result = _send_html_message(tg, uid, "Send the post you want to publish. Its content and formatting will be copied unchanged.")
-    _track_message(state, result)
+    _render_prompt(tg, uid, state, "Send the post you want to publish. Its content and formatting will be copied unchanged.")
     return True
 
 
@@ -556,11 +585,11 @@ def _handle_config_message(msg, tg, uid, state):
         if command:
             if command in {"/cancel", "/stop"}:
                 return _cancel(tg, uid, state, msg)
-            _send_html_message(tg, uid, "Send one post containing exactly one inline button, or use /cancel.")
+            _render_prompt(tg, uid, state, "Send one post containing exactly one inline button, or use /cancel.")
             return True
         button, error = _button_from_message(msg)
         if not button:
-            _send_html_message(tg, uid, error)
+            _render_prompt(tg, uid, state, error)
             return True
         settings["button"] = button
         if not _save_settings(uid, settings):
@@ -616,11 +645,9 @@ def _handle_config_message(msg, tg, uid, state):
                     tg("deleteMessage", {"chat_id": int(uid), "message_id": mid})
                 except Exception:
                     pass
-            _destination_picker.show(
-                tg, uid, state, "Destination already added. Select another or tap CONFIRM.",
-                destinations=existing,
-                prompt_id_key="destination_prompt_id",
-                tracked_ids_key="bot_messages",
+            _render_picker_prompt(
+                tg, uid, state, settings,
+                "Destination already added. Select another or tap CONFIRM.",
             )
             return True
         if len(existing) >= _MAX_DESTINATIONS:
@@ -633,11 +660,9 @@ def _handle_config_message(msg, tg, uid, state):
                     tg("deleteMessage", {"chat_id": int(uid), "message_id": mid})
                 except Exception:
                     pass
-            _destination_picker.show(
-                tg, uid, state, "Destination permission failed: {} Select another channel or group.".format(error),
-                destinations=existing,
-                prompt_id_key="destination_prompt_id",
-                tracked_ids_key="bot_messages",
+            _render_picker_prompt(
+                tg, uid, state, settings,
+                "Destination permission failed: {} Select another channel or group.".format(error),
             )
             return True
         title = str(shared.get("title") or shared.get("username") or chat.get("title") or chat.get("username") or selected_id)
@@ -650,14 +675,11 @@ def _handle_config_message(msg, tg, uid, state):
                 tg("deleteMessage", {"chat_id": int(uid), "message_id": mid})
             except Exception:
                 pass
-        _destination_picker.show(
-            tg, uid, state,
+        _render_picker_prompt(
+            tg, uid, state, settings,
             "Added {}. Select more destinations or tap CONFIRM. ({}/{})".format(
                 title, len(settings["destinations"]), _MAX_DESTINATIONS
             ),
-            destinations=settings["destinations"],
-            prompt_id_key="destination_prompt_id",
-            tracked_ids_key="bot_messages",
         )
         return True
 
@@ -735,14 +757,13 @@ def handle_message(msg, tg, is_admin, admin_ids):
         state["source_chat_id"] = cid
         state["source_message_id"] = mid
         state["step"] = "link"
-        result = _send_html_message(tg, uid, "Now send the link for the button. This link will replace the previous post's button URL.")
-        _track_message(state, result)
+        _render_prompt(tg, uid, state, "Now send the link for the button. This link will replace the previous post's button URL.")
         return True
 
     if state.get("step") == "link":
         link = _valid_button_url(text, msg)
         if not link:
-            _send_html_message(tg, uid, "Send a valid HTTP, HTTPS, t.me, or tg:// link.")
+            _render_prompt(tg, uid, state, "Send a valid HTTP, HTTPS, t.me, or tg:// link.")
             return True
         return _finish_publish(tg, uid, state, link)
 
