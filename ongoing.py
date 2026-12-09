@@ -75,8 +75,8 @@ def _clean_destinations(items):
 def _clean_button(button):
     if not isinstance(button, dict):
         return None
-    label = str(button.get("text") or "").strip()
-    if not label or len(label) > 64:
+    label = str(button.get("text") or "")
+    if not label.strip() or len(label) > 64:
         return None
     result = {"text": label}
     style = str(button.get("style") or "").strip().lower()
@@ -372,7 +372,7 @@ def _button_from_message(msg):
     if len(buttons) != 1:
         return None, "Send a post containing exactly one inline button."
     button = buttons[0]
-    label = str(button.get("text") or "").strip()
+    label = str(button.get("text") or "")
     if len(label) > 64:
         return None, "The inline button label must be 64 characters or fewer."
     saved = _clean_button(button)
@@ -382,31 +382,32 @@ def _button_from_message(msg):
 
 
 def _valid_button_url(value, msg=None):
+    candidates = []
+    if isinstance(msg, dict):
+        for entity_field in ("entities", "caption_entities"):
+            for entity in msg.get(entity_field) or []:
+                if isinstance(entity, dict) and entity.get("type") == "text_link" and entity.get("url"):
+                    candidates.append(str(entity.get("url")).strip())
     raw = str(value or "").strip()
-    if not raw and isinstance(msg, dict):
-        for entity in msg.get("entities") or []:
-            if isinstance(entity, dict) and entity.get("type") == "text_link" and entity.get("url"):
-                raw = str(entity.get("url")).strip()
-                break
-    if not raw and isinstance(msg, dict):
-        for entity in msg.get("caption_entities") or []:
-            if isinstance(entity, dict) and entity.get("type") == "text_link" and entity.get("url"):
-                raw = str(entity.get("url")).strip()
-                break
-    if not raw:
-        return None
-    if re.match(r"^(?:t\.me|telegram\.me)/", raw, re.I):
-        raw = "https://" + raw
-    elif "://" not in raw:
-        raw = "https://" + raw
-    parsed = urlsplit(raw)
-    scheme = parsed.scheme.lower()
-    if scheme in {"http", "https"} and parsed.netloc:
-        return raw
-    if scheme == "tg" and (parsed.netloc or parsed.path):
-        return raw
-    return None
+    if raw:
+        candidates.append(raw)
 
+    for candidate in candidates:
+        if not candidate:
+            continue
+        if re.match(r"^(?:t\.me|telegram\.me)/", candidate, re.I):
+            candidate = "https://" + candidate
+        elif "://" not in candidate:
+            candidate = "https://" + candidate
+        if re.search(r"\s", candidate):
+            continue
+        parsed = urlsplit(candidate)
+        scheme = parsed.scheme.lower()
+        if scheme in {"http", "https"} and parsed.netloc:
+            return candidate
+        if scheme == "tg" and (parsed.netloc or parsed.path):
+            return candidate
+    return None
 
 def _validate_destination(tg, chat_id):
     info = tg("getChat", {"chat_id": int(chat_id)})
@@ -767,7 +768,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
         return True
 
     if state.get("step") == "link":
-        link = _valid_button_url(text, msg)
+        link = _valid_button_url(text or msg.get("caption"), msg)
         if not link:
             _render_prompt(tg, uid, state, "Send a valid HTTP, HTTPS, t.me, or tg:// link.")
             return True
