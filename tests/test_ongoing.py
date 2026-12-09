@@ -106,6 +106,7 @@ class OngoingFeatureTests(unittest.TestCase):
                     "text": "JOIN NOW",
                     "url": "https://t.me/examplechannel/456",
                     "style": "success",
+                    "_preserve_button_content": True,
                 }]]},
             )
         deleted_ids = [
