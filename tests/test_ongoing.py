@@ -180,7 +180,9 @@ class OngoingFeatureTests(unittest.TestCase):
         )
         anchor = next(
             payload for method, payload in self.calls
-            if method == "sendMessage" and "reply_markup" in payload
+            if method == "sendMessage"
+            and isinstance(payload.get("reply_markup"), dict)
+            and "keyboard" in payload["reply_markup"]
         )
         keyboard = anchor["reply_markup"]["keyboard"]
         self.assertEqual(keyboard[0][0]["text"], "ᴄʜᴀɴɴᴇʟ")
