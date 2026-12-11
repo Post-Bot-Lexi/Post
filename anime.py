@@ -451,7 +451,10 @@ def _anime_queue_prompt(tg, uid, state, message, allow_actions=True, recovery=Fa
             rows.append([{"text": "Continue", "callback_data": "animeT:queue:continue"}])
         rows.append([{"text": "Clear Queue", "callback_data": "animeT:queue:clear"}])
     else:
-        rows = [[{"text": "Start", "callback_data": "animeT:queue:start"}]] if allow_actions else []
+        rows = [[
+            {"text": "Start", "callback_data": "animeT:queue:start"},
+            {"text": "No Starters", "callback_data": "animeT:queue:no-starters"},
+        ]] if allow_actions else []
     markup = {"inline_keyboard": rows}
     state["step"] = "queue_confirm"
     panel_id = int(state.get("queue_control_panel_id") or 0)
@@ -476,12 +479,7 @@ def _anime_queue_offer_recovery(tg, uid, state, message):
     separate_panel = bool(
         state.get("queue_task_active") and state.get("step") == "range_complete"
     )
-    report_mid = int(
-        state.get("animeT_status_message_id")
-        or state.get("animeT_details_message_id")
-        or state.get("range_panel_id")
-        or 0
-    )
+    report_mid = _anime_process_message_id(state)
     if separate_panel:
         state["queue_recovery_saved_step"] = state.get("step")
         state["queue_recovery_separate_panel"] = True
@@ -535,7 +533,7 @@ def _animeT_starters_prompt(tg, uid, state, notice=None):
     if starters:
         rows.append([{"text": "Continue to Posts", "callback_data": "animeT:starter:continue"}])
     rows.append([{"text": "No Starters", "callback_data": "animeT:starter:none"}])
-    panel_id = int(state.get("animeT_panel_id") or 0)
+    panel_id = int(state.get("animeT_process_message_id") or state.get("animeT_panel_id") or 0)
     payload = {
         "chat_id": int(uid),
         "text": (notice or "Starter messages for this AnimeT process. Send any message type. Save up to 20. Use /cancel to cancel.") + "\n\nSaved: {}/20".format(len(starters)),
@@ -553,6 +551,7 @@ def _animeT_starters_prompt(tg, uid, state, notice=None):
         mid = int((result.get("result") or {}).get("message_id") or panel_id or 0)
         if mid:
             state["animeT_panel_id"] = mid
+            state["animeT_process_message_id"] = mid
             state["prompt_ids"] = [mid]
     _persist_state(uid, state)
     return result
@@ -642,15 +641,21 @@ def _anime_process_details_text(state, process_number, status="Saved · Waiting"
     return "\n".join(lines)
 
 
-def _anime_process_panel_edit(tg, uid, state, text, reply_markup=None):
-    message_id = int(
-        state.get("animeT_status_message_id")
-        or state.get("animeT_details_message_id")
-        or state.get("range_panel_id")
-        or state.get("animeT_panel_id")
-        or state.get("anime_posts_panel_id")
+def _anime_process_message_id(state):
+    """Return the immutable Telegram panel ID assigned to one queued process."""
+    return int(
+        (state or {}).get("animeT_process_message_id")
+        or (state or {}).get("animeT_details_message_id")
+        or (state or {}).get("animeT_status_message_id")
+        or (state or {}).get("range_panel_id")
+        or (state or {}).get("animeT_panel_id")
+        or (state or {}).get("anime_posts_panel_id")
         or 0
     )
+
+
+def _anime_process_panel_edit(tg, uid, state, text, reply_markup=None):
+    message_id = _anime_process_message_id(state)
     if not message_id:
         return False
     result = tg("editMessageText", {
@@ -680,7 +685,9 @@ def _anime_queue_save_task(tg, uid, state):
     task.pop("queue_index", None)
     task["animeT_task_id"] = str(task.get("animeT_task_id") or secrets.token_hex(12))
     state["animeT_task_id"] = task["animeT_task_id"]
-    report_mid = int(state.get("animeT_panel_id") or state.get("anime_posts_panel_id") or 0)
+    report_mid = _anime_process_message_id(state)
+    task["animeT_process_message_id"] = report_mid
+    task["animeT_queue_panel_id"] = report_mid
     task["prompt_ids"] = []
     task.pop("destination_prompt_id", None)
     task.pop("bulk_prompt_id", None)
@@ -824,12 +831,14 @@ def _anime_queue_run_next(tg, uid):
         tg("sendMessage", {"chat_id": uid, "text": "Could not persist the active /animeT process in MongoDB. No task was started; check MongoDB and retry."})
         _ANIME_QUEUE_RUNNING.discard(uid)
         return
-    details_mid = int(task.get("animeT_details_message_id") or 0)
+    details_mid = _anime_process_message_id(task)
     if details_mid:
+        task["animeT_process_message_id"] = details_mid
         task["animeT_panel_id"] = details_mid
         task["anime_posts_panel_id"] = details_mid
         task["range_panel_id"] = details_mid
         task["animeT_status_message_id"] = details_mid
+        task["animeT_queue_panel_id"] = details_mid
         _anime_process_panel_edit(
             tg, uid, task,
             _anime_process_details_text(task, process_number, "Starting..."),
@@ -1151,12 +1160,7 @@ def recover_queued_tasks(tg, is_admin, admin_ids):
                 "A saved /animeT process was interrupted. Its MongoDB checkpoint is preserved. Choose Continue to resume it or Clear Queue to discard all saved processes.",
             )
             continue
-        report_mid = int(
-            head.get("animeT_queue_panel_id")
-            or head.get("animeT_details_message_id")
-            or head.get("animeT_status_message_id")
-            or 0
-        )
+        report_mid = _anime_process_message_id(head)
         recovery_panel_id = 0 if active_task_id else report_mid
         recovery_state = {
             "step": "queue_confirm",
@@ -1311,6 +1315,7 @@ def _send_prompt(tg, uid, state, text, done=False, done_cancel=True, done_label=
         if mid and state.get("step") == "posts":
             state["anime_posts_panel_id"] = mid
             state["animeT_panel_id"] = mid
+            state["animeT_process_message_id"] = mid
         if mid and mid not in state.setdefault("prompt_ids", []):
             state["prompt_ids"].append(mid)
     else:
@@ -3754,6 +3759,26 @@ def handle_callback(cq, tg, is_admin, admin_ids):
             return True
         if state.get("queue_recovery_pending"):
             return True
+        if data == "animeT:queue:no-starters" and state.get("step") == "queue_confirm":
+            panel_id = int(state.get("queue_control_panel_id") or mid)
+            fresh = {
+                "step": "animeT_starters", "mode": "single",
+                "prompt_ids": [panel_id] if panel_id else [],
+                "posts": [], "count": 0,
+                "animeT_panel_id": panel_id,
+                "animeT_process_message_id": panel_id,
+                "anime_posts_panel_id": panel_id,
+                "destinations": copy.deepcopy(state.get("destinations") or []),
+                "destination_ids": list(state.get("destination_ids") or []),
+                "destination_id": state.get("destination_id"),
+                "queue_mode": True,
+                "animeT_process": True,
+                "animeT_starter_messages": [],
+                "animeT_starters_configured": False,
+            }
+            _STATES[uid] = fresh
+            _animeT_starters_finish(tg, uid, fresh, none=True)
+            return True
         if data == "animeT:queue:start" and state.get("step") == "queue_confirm":
             synthetic = {
                 "message_id": int(state.get("queue_control_panel_id") or mid),
@@ -4142,7 +4167,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     if recovered_head is None:
                         tg("sendMessage", {"chat_id": uid, "text": "MongoDB could not load the first saved /animeT process. The queue is unchanged; check MongoDB and retry."})
                         return True
-                    restored_panel_id = int(recovered_head.get("animeT_queue_panel_id") or 0)
+                    restored_panel_id = _anime_process_message_id(recovered_head)
                     restored_state = {
                         "step": "queue_confirm",
                         "mode": "single",
@@ -4274,6 +4299,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             fresh = {
                 "step": "animeT_starters", "mode": "single", "prompt_ids": [], "posts": [], "count": 0,
                 "animeT_panel_id": int(state.get("queue_control_panel_id") or mid),
+                "animeT_process_message_id": int(state.get("queue_control_panel_id") or mid),
                 "destinations": copy.deepcopy(state.get("destinations") or []),
                 "destination_ids": list(state.get("destination_ids") or []),
                 "destination_id": state.get("destination_id"),

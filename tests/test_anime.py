@@ -1242,6 +1242,8 @@ class AnimeTQueueTests(unittest.TestCase):
         self.assertEqual(anime._STATES[uid]["step"], "queue_confirm")
         self.assertNotIn("animeT_queue_tasks", state)
         self.assertEqual(queue[0]["animeT_details_message_id"], 98)
+        self.assertEqual(queue[0]["animeT_process_message_id"], 98)
+        self.assertEqual(queue[0]["animeT_queue_panel_id"], 98)
         report_edit = next(
             payload for method, payload in calls
             if method == "editMessageText" and "Process 1 · Saved" in payload.get("text", "")
@@ -1254,13 +1256,63 @@ class AnimeTQueueTests(unittest.TestCase):
         )
         self.assertEqual(
             queue_control["reply_markup"]["inline_keyboard"],
-            [[{"text": "Start", "callback_data": "animeT:queue:start"}]],
+            [[
+                {"text": "Start", "callback_data": "animeT:queue:start"},
+                {"text": "No Starters", "callback_data": "animeT:queue:no-starters"},
+            ]],
         )
         self.assertNotIn("Next Process", str(queue_control["reply_markup"]))
         self.assertFalse(any(
             method == "sendMessage" and not str(payload.get("text") or "").strip()
             for method, payload in calls
         ))
+
+    def test_queue_no_starters_creates_a_new_process_on_its_own_panel(self):
+        uid = 12356
+        state = {
+            "step": "queue_confirm", "queue_mode": True, "animeT_process": True,
+            "queue_control_panel_id": 991,
+            "destinations": [{"id": -1001, "title": "Destination"}],
+            "destination_ids": [-1001], "destination_id": -1001,
+            "prompt_ids": [991],
+        }
+        anime._STATES[uid] = state
+        with patch.object(anime, "_persist_state", return_value=True), \
+             patch.object(anime, "_send_prompt") as send_prompt:
+            handled = anime.handle_callback(
+                {
+                    "data": "animeT:queue:no-starters",
+                    "from": {"id": uid},
+                    "message": {"chat": {"id": uid, "type": "private"}, "message_id": 991},
+                },
+                lambda method, payload: {"ok": True, "result": {"message_id": 991}},
+                lambda user_id: True, {uid},
+            )
+        self.assertTrue(handled)
+        fresh = anime._STATES[uid]
+        self.assertEqual(fresh["step"], "posts")
+        self.assertEqual(fresh["animeT_starter_messages"], [])
+        self.assertTrue(fresh["animeT_starters_configured"])
+        self.assertEqual(fresh["animeT_process_message_id"], 991)
+        self.assertEqual(fresh["anime_posts_panel_id"], 991)
+        send_prompt.assert_called_once()
+        self.assertTrue(send_prompt.call_args.kwargs["done"])
+        self.assertEqual(send_prompt.call_args.kwargs["done_label"], "Save Process")
+
+    def test_process_panel_edit_prefers_its_own_saved_message_id(self):
+        calls = []
+        state = {
+            "animeT_process_message_id": 777,
+            "animeT_details_message_id": 666,
+            "animeT_status_message_id": 555,
+        }
+        result = anime._anime_process_panel_edit(
+            lambda method, payload: calls.append((method, dict(payload))) or {"ok": True},
+            12345, state, "Process report",
+        )
+        self.assertTrue(result)
+        self.assertEqual(calls[0][0], "editMessageText")
+        self.assertEqual(calls[0][1]["message_id"], 777)
 
     def test_queue_control_starts_next_process_from_direct_starter_message(self):
         uid = 12355
@@ -2388,6 +2440,7 @@ class AnimeTPanelAndIdentityTests(unittest.TestCase):
         self.assertEqual([row[0]["text"] for row in captured["reply_markup"]["inline_keyboard"]],
                          ["Continue to Posts","No Starters"])
         self.assertEqual(state["animeT_panel_id"],900)
+        self.assertEqual(state["animeT_process_message_id"],900)
 
     def test_done_button_hidden_until_first_template_post(self):
         captured=[]
