@@ -1,6 +1,6 @@
 """Combined caption + cover workflow started with /change."""
 import html
-import destination_picker as _destination_picker
+from features import destination_picker as _destination_picker
 import os
 import json
 import re

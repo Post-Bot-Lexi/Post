@@ -9,7 +9,7 @@ import html
 import copy
 import re
 import secrets
-import destination_picker as _destination_picker
+from features import destination_picker as _destination_picker
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor

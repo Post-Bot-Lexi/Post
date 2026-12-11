@@ -1,6 +1,6 @@
 import unittest
 from unittest.mock import Mock, patch
-import addadmin
+from features import addadmin
 import mtproto_admin
 
 

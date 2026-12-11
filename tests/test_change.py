@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-import change
+from features import change
 
 
 class FakeMongoResult:

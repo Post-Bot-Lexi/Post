@@ -3,8 +3,8 @@ import unittest
 from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
-import anime
-import anime_autolinks
+from features import anime
+from features import anime_autolinks
 
 
 class AnimeAutoLinkDistributionTests(unittest.TestCase):

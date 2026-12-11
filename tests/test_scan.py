@@ -2,7 +2,7 @@ import unittest
 import time
 from unittest.mock import patch
 
-import scan
+from features import scan
 
 
 class ScanRewriteTests(unittest.TestCase):

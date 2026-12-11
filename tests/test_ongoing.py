@@ -1,7 +1,7 @@
 import copy
 import unittest
 
-import ongoing
+from features import ongoing
 
 
 class FakeCollection:

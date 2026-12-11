@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-import empty
+from features import empty
 
 
 class EmptyRangeTests(unittest.TestCase):

@@ -9,7 +9,7 @@ import time
 import os
 import unicodedata
 from urllib.parse import urlsplit
-import destination_picker as _destination_picker
+from features import destination_picker as _destination_picker
 from datetime import datetime, timezone
 
 try:
@@ -2116,7 +2116,7 @@ def _anime_auto_prompt_range(tg, uid, state, notice=None):
 def _anime_auto_range_worker(tg, uid, state, source_chat, first_id, last_id):
     try:
         import asyncio
-        from anime_autolinks import run_range
+        from features.anime_autolinks import run_range
 
         if not state.get("animeT_task_id"):
             state["animeT_task_id"] = secrets.token_hex(12)

@@ -1,6 +1,6 @@
 import unittest
 import bot
-import change
+from features import change as change
 from unittest.mock import Mock, patch
 
 

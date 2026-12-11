@@ -1,6 +1,6 @@
 import unittest
 
-import replace
+from features import replace
 
 
 class ReplacePermissionTests(unittest.TestCase):

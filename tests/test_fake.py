@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-import fake
+from features import fake
 
 
 class FakeWorkflowTests(unittest.TestCase):

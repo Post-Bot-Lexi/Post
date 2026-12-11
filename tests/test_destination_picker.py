@@ -1,6 +1,6 @@
 import unittest
 
-import destination_picker
+from features import destination_picker as destination_picker
 
 
 class DestinationPickerTests(unittest.TestCase):

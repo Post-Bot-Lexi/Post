@@ -6,7 +6,7 @@ import threading
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
-import destination_picker as _destination_picker
+from features import destination_picker as _destination_picker
 
 
 _LOCK = threading.RLock()

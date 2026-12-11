@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-import forward
+from features import forward
 
 
 def _public_markup(markup):

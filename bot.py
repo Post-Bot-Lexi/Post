@@ -53,7 +53,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from flask import Flask, request, jsonify, send_file, Response, stream_with_context
 import scheduled_task_queue as _scheduled_task_queue
-import alarm_clock as _alarm_clock
+from features import alarm_clock as _alarm_clock
 
 try:
     from mongo_storage import MongoStorage
@@ -7804,61 +7804,61 @@ def callback(cq):
 # Optional feature handlers are isolated so one optional module cannot
 # prevent the core bot from starting.
 try:
-    import anime as _anime_feature
+    from features import anime as _anime_feature
 except Exception as _anime_import_error:
     _anime_feature = None
     print(f"ANIME FEATURE IMPORT ERROR: {_anime_import_error}", flush=True)
 
 try:
-    import empty as _empty_feature
+    from features import empty as _empty_feature
 except Exception as _empty_import_error:
     _empty_feature = None
     print(f"EMPTY FEATURE IMPORT ERROR: {_empty_import_error}", flush=True)
 
 try:
-    import forward as _forward_feature
+    from features import forward as _forward_feature
 except Exception as _forward_import_error:
     _forward_feature = None
     print(f"FORWARD FEATURE IMPORT ERROR: {_forward_import_error}", flush=True)
 
 try:
-    import fake as _fake_feature
+    from features import fake as _fake_feature
 except Exception as _fake_import_error:
     _fake_feature = None
     print(f"FAKE FEATURE IMPORT ERROR: {_fake_import_error}", flush=True)
 
 try:
-    import extract as _extract_feature
+    from features import extract as _extract_feature
 except Exception as _extract_import_error:
     _extract_feature = None
     print(f"EXTRACT FEATURE IMPORT ERROR: {_extract_import_error}", flush=True)
 
 try:
-    import change as _change_feature
+    from features import change as _change_feature
 except Exception as _change_import_error:
     _change_feature = None
     print(f"CHANGE FEATURE IMPORT ERROR: {_change_import_error}", flush=True)
 
 try:
-    import addadmin as _addadmin_feature
+    from features import addadmin as _addadmin_feature
 except Exception as _addadmin_import_error:
     _addadmin_feature = None
     print(f"ADDADMIN FEATURE IMPORT ERROR: {_addadmin_import_error}", flush=True)
 
 try:
-    import replace as _replace_feature
+    from features import replace as _replace_feature
 except Exception as _replace_import_error:
     _replace_feature = None
     print(f"REPLACE FEATURE IMPORT ERROR: {_replace_import_error}", flush=True)
 
 try:
-    import scan as _scan_feature
+    from features import scan as _scan_feature
 except Exception as _scan_import_error:
     _scan_feature = None
     print(f"SCAN FEATURE IMPORT ERROR: {_scan_import_error}", flush=True)
 
 try:
-    import ongoing as _ongoing_feature
+    from features import ongoing as _ongoing_feature
 except Exception as _ongoing_import_error:
     _ongoing_feature = None
     print(f"ONGOING FEATURE IMPORT ERROR: {_ongoing_import_error}", flush=True)
@@ -8796,7 +8796,7 @@ def alarm_widget(uid, chat_id, mid=None):
 
 @app.get("/alarm-clock")
 def alarm_clock_page():
-    page=Path(__file__).with_name("alarm_clock.html")
+    page=Path(__file__).parent / "features" / "alarm_clock.html"
     if not page.is_file():
         return "Alarm Clock is not installed",404
     response=send_file(str(page),mimetype="text/html",max_age=0)
@@ -8919,7 +8919,7 @@ def alarm_api_delete():
 
 @app.get("/post-editor")
 def post_editor_page():
-    editor_path=Path(__file__).with_name("rich_editor.html")
+    editor_path=Path(__file__).parent / "features" / "rich_editor.html"
     if not editor_path.is_file():
         return "Rich editor is not installed",404
     response=send_file(str(editor_path),mimetype="text/html",max_age=0)

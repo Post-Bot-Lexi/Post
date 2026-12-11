@@ -2,7 +2,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-import extract
+from features import extract
 
 
 class ExtractTests(unittest.TestCase):
