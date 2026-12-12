@@ -33,8 +33,13 @@ class AllPromoCopyTests(unittest.TestCase):
         status, error = allpromo._copy_one(fake_tg, 12345, 77, -100456, keyboard, threading.Event())
         self.assertEqual((status, error), ("ok", ""))
         self.assertEqual(calls[0][0], "copyMessage")
-        self.assertEqual(calls[0][1]["reply_markup"]["inline_keyboard"], keyboard["inline_keyboard"])
-        self.assertTrue(all(button["text"] in {"ᴅᴏᴡɴʟᴏᴀᴅ", "Open"} for row in calls[0][1]["reply_markup"]["inline_keyboard"] for button in row))
+        copied_keyboard = calls[0][1]["reply_markup"]["inline_keyboard"]
+        self.assertEqual(
+            [[{key: value for key, value in button.items() if key != "_preserve_button_content"} for button in row]
+             for row in copied_keyboard],
+            keyboard["inline_keyboard"],
+        )
+        self.assertTrue(all(button["text"] in {"ᴅᴏᴡɴʟᴏᴀᴅ", "Open"} for row in copied_keyboard for button in row))
 
     def test_copy_one_retries_only_explicit_flood_wait(self):
         calls = []
@@ -43,7 +48,7 @@ class AllPromoCopyTests(unittest.TestCase):
             if len(calls) == 1:
                 return {"ok": False, "error_code": 429, "parameters": {"retry_after": 0}}
             return {"ok": True, "result": {"message_id": 101}}
-        with patch.object(allpromo.time, "sleep"):
+        with patch.object(threading.Event, "wait", return_value=False):
             status, error = allpromo._copy_one(fake_tg, 12345, 77, -100456, None, threading.Event())
         self.assertEqual(status, "ok")
         self.assertEqual(calls, ["copyMessage", "copyMessage"])
