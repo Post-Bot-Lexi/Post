@@ -1078,7 +1078,7 @@ def _private_transient_cleanup_snapshot(chat_id, uid=None, keep_ids=None):
         feature_state = states.get(int(uid or 0))
         if not isinstance(feature_state, dict):
             continue
-        for key in ("destination_prompt_id", "destination_prompt_message_id", "destination_keyboard_message_id"):
+        for key in ("destination_prompt_id", "destination_prompt_message_id", "destination_keyboard_message_id", "panel_message_id"):
             value = feature_state.get(key)
             if isinstance(value, (list, tuple, set)):
                 protected.update(int(item) for item in value if int(item or 0))
