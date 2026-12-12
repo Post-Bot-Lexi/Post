@@ -366,11 +366,6 @@ def handle_message(msg, tg, is_admin, admin_ids):
             source_markup = _source_markup(msg)
             state["step"] = "sending"
             state["cancel_event"] = threading.Event()
-            if mid:
-                try:
-                    tg("deleteMessage", {"chat_id": cid, "message_id": mid}) if False else None
-                except Exception:
-                    pass
             worker = threading.Thread(
                 target=_run_delivery,
                 args=(tg, uid, state, mid, destinations, source_markup),
