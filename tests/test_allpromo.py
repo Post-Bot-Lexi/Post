@@ -53,6 +53,35 @@ class AllPromoCopyTests(unittest.TestCase):
         self.assertEqual(status, "ok")
         self.assertEqual(calls, ["copyMessage", "copyMessage"])
 
+    def test_one_source_message_is_copied_exactly_once_to_each_selected_chat(self):
+        uid = 54321
+        calls = []
+        state = {"step": "sending", "cancel_event": threading.Event(), "bot_messages": []}
+        allpromo._STATES[uid] = state
+
+        def fake_tg(method, payload):
+            calls.append((method, dict(payload)))
+            if method == "copyMessage":
+                return {"ok": True, "result": {"message_id": 900 + len(calls)}}
+            return {"ok": True}
+
+        try:
+            with patch.object(allpromo, "_panel"):
+                allpromo._run_delivery(fake_tg, uid, state, 77, [-1001, -1002, 926], None)
+            copies = [payload for method, payload in calls if method == "copyMessage"]
+            self.assertEqual([payload["chat_id"] for payload in copies], [-1001, -1002, 926])
+            self.assertTrue(all(payload["from_chat_id"] == uid and payload["message_id"] == 77 for payload in copies))
+            self.assertEqual(len(copies), 3)
+            self.assertEqual(state["step"], "finished")
+        finally:
+            allpromo._STATES.pop(uid, None)
+
+    def test_panel_and_prompts_use_required_italic_and_heading_markup(self):
+        self.assertEqual(
+            allpromo._panel_text("Line one\\nLine two"),
+            "<b><u>ALL PROMO</u></b>\\n\\n<i>Line one&amp;#10;Line two</i>".replace("&amp;#10;", "\\n"),
+        )
+
     def test_copy_one_does_not_retry_ambiguous_or_permanent_failures(self):
         calls = []
         def fake_tg(method, payload):
