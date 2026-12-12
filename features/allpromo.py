@@ -186,6 +186,9 @@ def _run_delivery(tg, uid, state, source_mid, destinations, source_markup):
             _panel(tg, uid, state, "Sending one exact copy to each selected chat.\nProcessed: {}/{}\nDelivered: {}\nFailed: {}.".format(
                 index, total, delivered, len(failed)
             ), [[{"text": _small_caps("Cancel"), "callback_data": "allpromo:cancel"}]])
+    with _LOCK:
+        if _STATES.get(int(uid)) is not state:
+            return
     cancelled = cancel_event.is_set()
     report = "Delivery cancelled.\n" if cancelled else "Delivery complete.\n"
     report += "Selected chats: {}\nDelivered: {}\nFailed: {}".format(total, delivered, len(failed))
