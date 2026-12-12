@@ -285,7 +285,13 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 event = state.get("cancel_event")
                 if event is not None:
                     event.set()
+                old_message_ids = list(state.get("bot_messages") or [])
                 _STATES.pop(uid, None)
+                for old_mid in old_message_ids:
+                    try:
+                        tg("deleteMessage", {"chat_id": cid, "message_id": int(old_mid)})
+                    except Exception:
+                        pass
             state = {"step": "chats", "bot_messages": []}
             _STATES[uid] = state
             if mid:
@@ -339,7 +345,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _prompt(tg, uid, state, "The current one-message delivery is already running. Use the Cancel button if you need to stop it.")
             return True
         if state.get("step") == "finished":
-            return True
+            return False
         if state.get("step") == "chats":
             try:
                 destinations = _parse_chat_ids(text)
