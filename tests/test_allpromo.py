@@ -78,8 +78,8 @@ class AllPromoCopyTests(unittest.TestCase):
 
     def test_panel_and_prompts_use_required_italic_and_heading_markup(self):
         self.assertEqual(
-            allpromo._panel_text("Line one\\nLine two"),
-            "<b><u>ALL PROMO</u></b>\\n\\n<i>Line one\\nLine two</i>",
+            allpromo._panel_text("Line one\nLine two"),
+            "<b><u>ALL PROMO</u></b>\n\n<i>Line one\nLine two</i>",
         )
 
     def test_copy_one_does_not_retry_ambiguous_or_permanent_failures(self):
