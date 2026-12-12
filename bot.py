@@ -1071,7 +1071,7 @@ def _private_transient_cleanup_snapshot(chat_id, uid=None, keep_ids=None):
     # transient and are cleaned as before; the shared picker edits this one panel
     # until CONFIRM/CANCEL, so generic cleanup must not delete it mid-selection.
     for feature in (_forward_feature, _extract_feature, _anime_feature, _change_feature,
-                    _empty_feature, _replace_feature, _scan_feature, _ongoing_feature):
+                    _empty_feature, _replace_feature, _scan_feature, _ongoing_feature, _allpromo_feature):
         states = getattr(feature, "_STATES", None) if feature else None
         if not isinstance(states, dict):
             continue
@@ -6721,6 +6721,15 @@ def callback(cq):
             traceback.print_exc()
             answer(cq.get("id"), "Could not process this setting.", True)
             return
+    if _allpromo_feature and data.startswith("allpromo:"):
+        try:
+            if _feature_panel_call(_allpromo_feature, "handle_callback", cq, tg, is_admin, ADMIN_IDS, answer):
+                return
+        except Exception as allpromo_callback_exc:
+            print(f"ALLPROMO CALLBACK ERROR uid={uid}: {allpromo_callback_exc}", flush=True)
+            traceback.print_exc()
+            answer(cq.get("id"), "Could not process this action.", True)
+            return
     if _addadmin_feature and data.startswith("addadmin_"):
         try:
             if _addadmin_feature.handle_callback(cq, tg, is_admin, ADMIN_IDS, answer):
@@ -7863,6 +7872,12 @@ except Exception as _ongoing_import_error:
     _ongoing_feature = None
     print(f"ONGOING FEATURE IMPORT ERROR: {_ongoing_import_error}", flush=True)
 
+try:
+    from features import allpromo as _allpromo_feature
+except Exception as _allpromo_import_error:
+    _allpromo_feature = None
+    print(f"ALLPROMO FEATURE IMPORT ERROR: {_allpromo_import_error}", flush=True)
+
 if _forward_feature:
     try:
         _forward_feature.set_source_markup_lookup(_lookup_source_keyboard)
@@ -7911,7 +7926,7 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False):
         return {"ok": True, "description": "Superseded workflow cleanup"}
 
     for feature in (_fake_feature, _scan_feature, _empty_feature, _forward_feature, _extract_feature, _anime_feature,
-                    _replace_feature, _change_feature, _ongoing_feature):
+                    _replace_feature, _change_feature, _ongoing_feature, _allpromo_feature):
         handler = getattr(feature, "handle_message", None) if feature else None
         if not callable(handler):
             continue
@@ -8006,7 +8021,7 @@ def _process_message_impl(msg):
     # Feature commands replace the previous command screen with their own
     # prompt. Clear the old panel, but do not create a redundant intro/Back panel.
     feature_start_commands = {
-        "/caption", "/copy", "/extract", "/empty", "/change", "/changet", "/addadmin",
+        "/caption", "/copy", "/allpromo", "/extract", "/empty", "/change", "/changet", "/addadmin",
         "/replace", "/scan", "/scam", "/details", "/anime", "/animet", "/fake",
         "/ongoing", "/setong",
     }
@@ -8038,6 +8053,25 @@ def _process_message_impl(msg):
                     tg("sendMessage", {
                         "chat_id": cid,
                         "text": "<i>Could not start the ongoing feature. The error was logged.</i>",
+                        "parse_mode": "HTML",
+                    })
+                except Exception:
+                    pass
+
+    # /allpromo owns a single-message broadcast to an explicit, unbounded chat-ID list.
+    # Route it before other consumers so the chosen source message is copied exactly once.
+    if _allpromo_feature and not (is_slash_command and incoming_command in core_panel_commands):
+        try:
+            if _feature_panel_call(_allpromo_feature, "handle_message", msg, tg, is_admin, ADMIN_IDS):
+                return
+        except Exception as allpromo_exc:
+            print(f"ALLPROMO FEATURE ERROR uid={uid} chat={cid}: {allpromo_exc}", flush=True)
+            traceback.print_exc()
+            if incoming_command == "/allpromo":
+                try:
+                    tg("sendMessage", {
+                        "chat_id": cid,
+                        "text": "<i>Could not start /allpromo. The error was logged; please try again.</i>",
                         "parse_mode": "HTML",
                     })
                 except Exception:
