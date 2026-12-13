@@ -1121,3 +1121,11 @@ class FixedPostDestinationTests(unittest.TestCase):
         draft = bot.new_draft(54324)
         bot._destination_sync_legacy(draft, [])
         self.assertEqual([item["id"] for item in bot._destination_targets(draft)], ["-1003953020663"])
+
+
+def test_command_menu_hides_legacy_anime_and_change_aliases():
+    commands = {name for name, _ in bot.BOT_COMMANDS}
+    assert "anime" in commands
+    assert "change" in commands
+    assert "animet" not in commands
+    assert "changet" not in commands
