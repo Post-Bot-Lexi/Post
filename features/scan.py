@@ -361,10 +361,10 @@ def _scan_done(tg, uid, state):
     state["usernames"] = sorted(usernames)
     state["step"] = "mapping"
     if not state["records"]:
-        _send(tg, uid, "No forwarded messages received. Start /scan and forward messages first.")
+        _send(tg, uid, "No forwarded messages received. Start /replace_links and forward messages first.")
         return
     if not usernames:
-        _send(tg, uid, "SCAN COMPLETE\n\nNo Telegram usernames were found in the forwarded messages.\n\nForward more messages with /scan to scan another batch.")
+        _send(tg, uid, "SCAN COMPLETE\n\nNo Telegram usernames were found in the forwarded messages.\n\nForward more messages with /replace_links to scan another batch.")
         state["step"] = "done"
         _persist(uid, state)
         return
@@ -386,10 +386,10 @@ def handle_message(msg, tg, is_admin, admin_ids):
     mid = int(msg.get("message_id") or 0)
     text = str(msg.get("text") or "").strip()
     command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text.startswith("/") else ""
-    if command in {"/scan", "/scam"}:
+    if command in {"/replace_links", "/replace_links"}:
         if chat.get("type") != "private" or uid not in admin_ids or not is_admin(uid):
             if chat.get("type") == "private":
-                _send(tg, uid, "Only configured admins can use /scan.")
+                _send(tg, uid, "Only configured admins can use /replace_links.")
             return True
         _new_state(uid)
         _send(tg, uid, "<i>Forward all messages from the selected chats here. Use normal Forward (not Copy). You can forward multiple messages together. When finished, send /done. Only source channel posts with an editable source ID can be changed; other messages will appear in the report.</i>", None, True)
@@ -599,7 +599,7 @@ def handle_callback(cq, tg, is_admin, admin_ids):
         return True
     state = _state(uid)
     if not state:
-        _send(tg, uid, "This scan has expired. Start again with /scan.")
+        _send(tg, uid, "This scan has expired. Start again with /replace_links.")
         return True
     parts = data.split(":")
     action = parts[1] if len(parts) > 1 else ""
