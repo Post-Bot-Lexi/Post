@@ -1212,22 +1212,25 @@ class FixedChangeDestinationTests(unittest.TestCase):
             return {"ok": True, "result": {"message_id": 700}}
 
         try:
-            handled = change.handle_message(
-                {
-                    "chat": {"id": uid, "type": "private"},
-                    "from": {"id": uid},
-                    "message_id": 701,
-                    "text": "/change",
-                },
-                fake_tg,
-                lambda user_id: True,
-                {uid},
-            )
+            with patch.object(change, "_queue_collection", return_value=FakeQueueCollection()), \
+                 patch.object(change, "_queue_count", return_value=0):
+                handled = change.handle_message(
+                    {
+                        "chat": {"id": uid, "type": "private"},
+                        "from": {"id": uid},
+                        "message_id": 701,
+                        "text": "/change",
+                    },
+                    fake_tg,
+                    lambda user_id: True,
+                    {uid},
+                )
             self.assertTrue(handled)
             state = change._STATES[uid]
             self.assertEqual(state["destination_ids"], [-1003953020663, -1004430375220])
             self.assertEqual(state["destination_id"], -1003953020663)
-            self.assertNotEqual(state["step"], "destination")
+            self.assertTrue(state["queue_mode"])
+            self.assertEqual(state["step"], "caption")
             self.assertFalse(any("Select up to 10 destinations" in str(payload.get("text") or "") for method, payload in calls))
         finally:
             change._STATES.pop(uid, None)
