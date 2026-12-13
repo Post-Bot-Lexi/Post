@@ -9164,7 +9164,7 @@ def _owner_chat_action_for_update(data):
     )
     # Ordinary messages, menu navigation, and routine callbacks must never
     # display an Action Status. Only the task workflows below may show it.
-    task_commands = {"change", "changet", "copy_messages", "extract"}
+    task_commands = {"change", "copy_messages", "extract"}
     message = payload.get("message") if isinstance(payload.get("message"), dict) else payload
     text = str(message.get("text") or message.get("caption") or "").strip()
     command = re.match(r"^/([a-z0-9_]+)(?:@[a-z0-9_]+)?(?:\s|$)", text, re.IGNORECASE)
@@ -9173,7 +9173,7 @@ def _owner_chat_action_for_update(data):
 
     callback_data = str(payload.get("data") or "").strip().lower()
     if callback_data:
-        callback_action = re.match(r"^(change|copy|extract|empty)(?:[:_]|$)", callback_data)
+        callback_action = re.match(r"^(change|copy|extract)(?:[:_]|$)", callback_data)
         if callback_action:
             return "typing"
     return None
