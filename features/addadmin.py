@@ -24,7 +24,7 @@ def _collection():
     main = sys.modules.get("bot")
     store = getattr(main, "supabase", None) if main else None
     raw_db = getattr(store, "raw_db", None) if store else None
-    if raw_db is None: raise RuntimeError("MongoDB unavailable for temporary /addadmin state.")
+    if raw_db is None: raise RuntimeError("MongoDB unavailable for temporary /add_admin state.")
     _COLLECTION = raw_db["addadmin_temporary_states"]
     try: _COLLECTION.create_index("expires_at", expireAfterSeconds=0, name="addadmin_state_ttl")
     except Exception as exc: print(f"ADDADMIN TTL INDEX WARNING: {exc}", flush=True)
@@ -102,7 +102,7 @@ def _send(tg, uid, text, markup=None):
         fallback = {
             "chat_id": int(uid),
             "text": (
-                "Telegram could not show the chat picker. Please retry /addadmin or "
+                "Telegram could not show the chat picker. Please retry /add_admin or "
                 "select the target chat again from Telegram's chat picker."
             ),
             "reply_markup": {"remove_keyboard": True},
@@ -284,10 +284,10 @@ def handle_message(msg, tg, is_admin, admin_ids):
     mid = int(msg.get("message_id") or 0)
     text = str(msg.get("text") or "").strip()
     command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text.startswith("/") else ""
-    if command == "/addadmin":
+    if command == "/add_admin":
         if chat.get("type") != "private" or uid not in admin_ids or not is_admin(uid):
             if cid:
-                _send(tg, cid, "Only configured admins can use /addadmin in the bot's private chat.")
+                _send(tg, cid, "Only configured admins can use /add_admin in the bot's private chat.")
             return True
         with _LOCK:
             state = {"step": "recipients"}
