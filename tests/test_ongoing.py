@@ -118,6 +118,40 @@ class OngoingFeatureTests(unittest.TestCase):
         self.assertIn(78, deleted_ids)
         self.assertNotIn(self.uid, [payload.get("chat_id") for method, payload in self.calls if method == "copyMessage"])
 
+    def test_ongoing_stays_active_for_multiple_post_and_link_pairs_until_cancel(self):
+        self.save_settings()
+        admin = lambda uid: True
+
+        ongoing.handle_message(self.message(1, "/ongoing"), self.fake_tg, admin, {self.uid})
+        ongoing.handle_message(self.message(77, "First post"), self.fake_tg, admin, {self.uid})
+        ongoing.handle_message(self.message(78, "t.me/first/1"), self.fake_tg, admin, {self.uid})
+
+        self.assertIn(self.uid, ongoing._STATES)
+        self.assertEqual(ongoing._STATES[self.uid]["step"], "message")
+        first_deleted = [
+            payload["message_id"] for method, payload in self.calls
+            if method == "deleteMessage"
+        ]
+        self.assertIn(77, first_deleted)
+        self.assertIn(78, first_deleted)
+
+        ongoing.handle_message(self.message(79, "Second post"), self.fake_tg, admin, {self.uid})
+        self.assertEqual(ongoing._STATES[self.uid]["step"], "link")
+        ongoing.handle_message(self.message(80, "https://example.com/second"), self.fake_tg, admin, {self.uid})
+
+        copies = [payload for method, payload in self.calls if method == "copyMessage"]
+        self.assertEqual(
+            [payload["message_id"] for payload in copies],
+            [77, 77, 79, 79],
+        )
+        self.assertEqual(ongoing._STATES[self.uid]["step"], "message")
+        self.assertEqual(ongoing._STATES[self.uid]["user_input_message_ids"], [])
+
+        self.assertTrue(
+            ongoing.handle_message(self.message(81, "/cancel"), self.fake_tg, admin, {self.uid})
+        )
+        self.assertNotIn(self.uid, ongoing._STATES)
+
     def test_button_setup_saves_only_text_and_style_and_overwrites_previous(self):
         self.save_settings(button={"text": "OLD LABEL", "style": "danger"})
         ongoing._STATES[self.uid] = {
