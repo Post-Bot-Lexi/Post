@@ -683,7 +683,7 @@ class PersistentPanelTests(unittest.TestCase):
         self.assertEqual(len(commands), len(set(commands)))
         self.assertEqual(
             commands[:7],
-            ["settings", "change", "anime", "post", "edit", "copy", "fake"],
+            ["settings", "change", "anime", "ongoing", "setong", "post", "edit"],
         )
         self.assertTrue({"font", "replace", "empty", "details", "admin", "commands", "cancel", "done", "stop", "reset", "anime"}.issubset(commands))
 
