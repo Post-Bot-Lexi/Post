@@ -1,4 +1,4 @@
-"""One-shot /fake workflow that edits the original forwarded channel posts."""
+"""One-shot /fake_buttons workflow that edits the original forwarded channel posts."""
 import threading
 import time
 import uuid
@@ -116,7 +116,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
     with _LOCK:
         state = _STATES.get(uid)
 
-    if command == "/fake":
+    if command == "/fake_buttons":
         if state:
             _cancel_state(tg, uid, state)
         state = {"token": uuid.uuid4().hex[:20], "messages": [],
@@ -142,7 +142,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
     if not source:
         tg("sendMessage", {
             "chat_id": cid,
-            "text": "I couldn't read the original channel post from this forward. Please use Telegram's Forward option (with the forward tag visible). The /fake session is still active.",
+            "text": "I couldn't read the original channel post from this forward. Please use Telegram's Forward option (with the forward tag visible). The /fake_buttons session is still active.",
         })
         return True
 
