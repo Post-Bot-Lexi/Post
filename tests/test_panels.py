@@ -264,6 +264,8 @@ class SettingsMenuTests(unittest.TestCase):
         self.assertIn("settings_feature:copy", callbacks)
         self.assertIn("settings_feature:extract", callbacks)
         self.assertIn("settings_feature:fake", callbacks)
+        self.assertNotIn("settings_feature:empty", callbacks)
+        self.assertNotIn("settings_feature:replace", callbacks)
         self.assertNotIn("post_drafts", callbacks)
         labels = [button.get("text") for row in rows for button in row]
         self.assertEqual(len(labels), len(set(labels)))
