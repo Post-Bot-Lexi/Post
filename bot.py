@@ -8021,8 +8021,8 @@ def _process_message_impl(msg):
     # Feature commands replace the previous command screen with their own
     # prompt. Clear the old panel, but do not create a redundant intro/Back panel.
     feature_start_commands = {
-        "/caption", "/copy", "/allpromo", "/extract", "/empty", "/change", "/changet", "/addadmin",
-        "/replace", "/scan", "/scam", "/details", "/anime", "/animet", "/fake",
+        "/caption", "/copy", "/allpromo", "/extract", "/empty", "/change", "/addadmin",
+        "/replace", "/scan", "/scam", "/details", "/anime", "/fake",
         "/ongoing", "/setong",
     }
     if is_private_admin_input and incoming_command in feature_start_commands:
@@ -9417,7 +9417,6 @@ BOT_COMMANDS = [
     ("copy", "Copy messages to selected chats"),
     ("fake", "Add Fake Quality Buttons"),
     ("caption", "Generate and send three caption formats"),
-    ("animet", "Queue up to 100 sequential Anime processes"),
     ("extract", "Messages with selected skips"),
     ("font", "Font Changer"),
     ("replace", "Replace a post in place"),
@@ -9425,7 +9424,6 @@ BOT_COMMANDS = [
     ("empty", "Delete multiple messages range"),
     ("details", "Get Telegram I'D of Users, Bots And Chats"),
     ("export", "Export drafts and reminders as JSON"),
-    ("changet", "Queue up to 100 sequential change tasks"),
     ("addadmin", "Promote selected users in a channel or group"),
     # Workflow controls stay at the bottom of the menu.
     ("done", "Finish the current selection"),
