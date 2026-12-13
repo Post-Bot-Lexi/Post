@@ -288,9 +288,27 @@ def _dismiss_reply_keyboard(tg, uid, state):
     state.pop("destination_keyboard_message_id", None)
 
 
-def _cleanup(tg, uid, state, dismiss_keyboard=True):
+def _delete_user_message(tg, uid, message_id):
+    try:
+        message_id = int(message_id or 0)
+    except (TypeError, ValueError):
+        return False
+    if not message_id:
+        return False
+    try:
+        result = tg("deleteMessage", {"chat_id": int(uid), "message_id": message_id})
+        return bool(result.get("ok"))
+    except Exception as exc:
+        print("ONGOING USER INPUT CLEANUP ERROR uid={} mid={}: {}".format(uid, message_id, exc), flush=True)
+        return False
+
+
+def _cleanup(tg, uid, state, dismiss_keyboard=True, delete_user_inputs=False):
     if dismiss_keyboard and state.get("destination_keyboard_message_id"):
         _dismiss_reply_keyboard(tg, uid, state)
+    if delete_user_inputs:
+        for message_id in state.get("user_input_message_ids") or []:
+            _delete_user_message(tg, uid, message_id)
     ids = set()
     for value in state.get("bot_messages") or []:
         try:
@@ -505,6 +523,7 @@ def _start_publish(tg, uid):
         "destinations": copy.deepcopy(settings["destinations"]),
         "button": copy.deepcopy(settings["button"]),
         "bot_messages": [],
+        "user_input_message_ids": [],
     }
     with _LOCK:
         _STATES[int(uid)] = state
@@ -566,7 +585,10 @@ def _finish_publish(tg, uid, state, link):
                 flush=True,
             )
 
-    _cleanup(tg, uid, state)
+    if successes:
+        _cleanup(tg, uid, state, delete_user_inputs=True)
+    else:
+        _cleanup(tg, uid, state)
     with _LOCK:
         _STATES.pop(int(uid), None)
 
@@ -603,8 +625,7 @@ def _handle_config_message(msg, tg, uid, state):
             _send_html_message(tg, uid, "The button could not be saved. Your previous button setting is unchanged.")
             return True
         if mid:
-            # Keep the supplied example post intact; it is only used as a template.
-            pass
+            _delete_user_message(tg, uid, mid)
         _render_home(tg, uid, state, settings)
         return True
 
@@ -732,6 +753,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _send_html_message(tg, uid, "Ongoing settings storage is unavailable. Check the MongoDB connection.")
             return True
         state = {"flow": "config", "step": "home", "bot_messages": []}
+        _delete_user_message(tg, uid, msg.get("message_id"))
         with _LOCK:
             _STATES[uid] = state
         _render_home(tg, uid, state, settings)
@@ -763,6 +785,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return True
         state["source_chat_id"] = cid
         state["source_message_id"] = mid
+        state.setdefault("user_input_message_ids", []).append(mid)
         state["step"] = "link"
         _render_prompt(tg, uid, state, "Now send the link for the button. This link will replace the previous post's button URL.")
         return True
@@ -772,6 +795,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if not link:
             _render_prompt(tg, uid, state, "Send a valid HTTP, HTTPS, t.me, or tg:// link.")
             return True
+        if mid:
+            state.setdefault("user_input_message_ids", []).append(mid)
         return _finish_publish(tg, uid, state, link)
 
     return False
