@@ -8013,7 +8013,7 @@ def _process_message_impl(msg):
             _clear_session(uid)
         if incoming_command == "/caption":
             return
-    # /ongoing owns its private message-then-link workflow and /setong settings.
+    # /ongoing owns its private message-then-link workflow and /set_ongoing settings.
     # Route it before other message consumers so the source post stays untouched.
     if _ongoing_feature and not (is_slash_command and incoming_command in core_panel_commands):
         try:
@@ -8051,7 +8051,7 @@ def _process_message_impl(msg):
                 except Exception:
                     pass
 
-    # /fake is a dedicated one-shot forwarded-post workflow; route it before
+    # /fake_buttons is a dedicated one-shot forwarded-post workflow; route it before
     # other message consumers so forwarded channel posts cannot be swallowed.
     if _fake_feature:
         try:
@@ -8117,7 +8117,7 @@ def _process_message_impl(msg):
             _send_details_chat(cid, shared_chat, "channel" if req_id in {78103, 78105} else "group")
             _finish_details_workflow(uid, cid)
             return
-    # /copy owns its destination picker and first/last-message conversation.
+    # /copy_messages owns its destination picker and first/last-message conversation.
     # Route it before other optional handlers so shared-chat service updates are
     # consumed by the matching active forward session.
     if _forward_feature and not (is_slash_command and incoming_command in core_panel_commands):
@@ -8174,7 +8174,7 @@ def _process_message_impl(msg):
                     tg("sendMessage", {"chat_id": cid, "text": "⚠️ Could not start /change. The error was logged; please try again shortly."})
                 except Exception:
                     pass
-    # /addadmin owns its user and chat pickers; route shared-user/chat updates
+    # /add_admin owns its user and chat pickers; route shared-user/chat updates
     # before the generic share-notification cleanup below.
     if _addadmin_feature:
         try:
@@ -8185,7 +8185,7 @@ def _process_message_impl(msg):
             traceback.print_exc()
             if incoming_command == "/add_admin":
                 try:
-                    tg("sendMessage", {"chat_id": cid, "text": "Could not start /addadmin. The error was logged; please try again."})
+                    tg("sendMessage", {"chat_id": cid, "text": "Could not start /add_admin. The error was logged; please try again."})
                 except Exception:
                     pass
 
@@ -9164,7 +9164,7 @@ def _owner_chat_action_for_update(data):
     )
     # Ordinary messages, menu navigation, and routine callbacks must never
     # display an Action Status. Only the task workflows below may show it.
-    task_commands = {"change", "changet", "copy", "extract", "empty"}
+    task_commands = {"change", "changet", "copy_messages", "extract"}
     message = payload.get("message") if isinstance(payload.get("message"), dict) else payload
     text = str(message.get("text") or message.get("caption") or "").strip()
     command = re.match(r"^/([a-z0-9_]+)(?:@[a-z0-9_]+)?(?:\s|$)", text, re.IGNORECASE)
