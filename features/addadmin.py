@@ -30,29 +30,62 @@ def _collection():
     except Exception as exc: print(f"ADDADMIN TTL INDEX WARNING: {exc}", flush=True)
     return _COLLECTION
 def _state_get(uid):
+    uid = int(uid)
+    cached = _STATES.get(uid)
+    if isinstance(cached, dict):
+        return cached
     try:
-        doc = _collection().find_one({"_id": int(uid), "expires_at": {"$gt": time.time()}})
+        doc = _collection().find_one({"_id": uid, "expires_at": {"$gt": time.time()}})
         if doc and isinstance(doc.get("state"), dict):
-            return doc["state"]
-    except Exception as exc: print(f"ADDADMIN STATE LOAD ERROR uid={uid}: {exc}", flush=True)
+            _STATES[uid] = doc["state"]
+            return _STATES[uid]
+    except Exception as exc:
+        print(f"ADDADMIN STATE LOAD ERROR uid={uid}: {exc}", flush=True)
     return None
+
+
 def _state_save(uid, state):
-    try: _collection().update_one({"_id": int(uid)}, {"$set": {"state": state, "expires_at": time.time()+_STATE_TTL}}, upsert=True)
-    except Exception as exc: print(f"ADDADMIN STATE SAVE ERROR uid={uid}: {exc}", flush=True)
-def _state_pop(uid):
-    try: _collection().delete_one({"_id": int(uid)})
-    except Exception as exc: print(f"ADDADMIN STATE DELETE ERROR uid={uid}: {exc}", flush=True)
-def _prompt_send(tg, uid, text, markup=None):
+    uid = int(uid)
+    _STATES[uid] = state
     try:
-        old_id = int((_collection().find_one({"_id": int(uid)}) or {}).get("prompt_id") or 0)
-        if old_id: tg("deleteMessage", {"chat_id": int(uid), "message_id": old_id})
-    except Exception: pass
+        _collection().update_one(
+            {"_id": uid},
+            {"$set": {"state": state, "expires_at": time.time() + _STATE_TTL}},
+            upsert=True,
+        )
+    except Exception as exc:
+        print(f"ADDADMIN STATE SAVE ERROR uid={uid}: {exc}", flush=True)
+
+
+def _state_pop(uid):
+    uid = int(uid)
+    _STATES.pop(uid, None)
+    try:
+        _collection().delete_one({"_id": uid})
+    except Exception as exc:
+        print(f"ADDADMIN STATE DELETE ERROR uid={uid}: {exc}", flush=True)
+def _prompt_send(tg, uid, text, markup=None):
+    uid = int(uid)
+    old_id = int((_STATES.get(uid) or {}).get("prompt_id") or 0)
+    try:
+        old_id = old_id or int((_collection().find_one({"_id": uid}) or {}).get("prompt_id") or 0)
+    except Exception:
+        pass
+    if old_id:
+        tg("deleteMessage", {"chat_id": uid, "message_id": old_id})
     response = _send(tg, uid, text, markup)
     if (response or {}).get("ok"):
+        mid = int((response.get("result") or {}).get("message_id") or 0)
+        if uid in _STATES:
+            _STATES[uid]["prompt_id"] = mid
         try:
-            mid = int((response.get("result") or {}).get("message_id") or 0)
-            _collection().update_one({"_id": int(uid)}, {"$set": {"prompt_id": mid, "expires_at": time.time()+_STATE_TTL}}, upsert=True)
-        except Exception as exc: print(f"ADDADMIN PROMPT TRACK ERROR uid={uid}: {exc}", flush=True)
+            _collection().update_one(
+                {"_id": uid},
+                {"$set": {"prompt_id": mid, "expires_at": time.time() + _STATE_TTL}},
+                upsert=True,
+            )
+        except Exception as exc:
+            print(f"ADDADMIN PROMPT TRACK ERROR uid={uid}: {exc}", flush=True)
     return response
 def _send_reports(tg, uid, results):
     reports = list(results or ["No promotion results returned."])
