@@ -348,7 +348,7 @@ class OwnerProcessingMessageTests(unittest.TestCase):
             patch.object(bot, "_owner_chat_action_for_update", return_value="typing"),
             patch.object(bot, "tg") as tg,
         ):
-            handle = bot._owner_processing_begin(uid, {"message": {"text": "/copy"}})
+            handle = bot._owner_processing_begin(uid, {"message": {"text": "/copy_messages"}})
         self.assertIsNone(handle["status_message_id"])
         self.assertIn("state", handle)
         tg.assert_not_called()
@@ -683,9 +683,9 @@ class PersistentPanelTests(unittest.TestCase):
         self.assertEqual(len(commands), len(set(commands)))
         self.assertEqual(
             commands[:7],
-            ["settings", "change", "anime", "ongoing", "setong", "post", "edit"],
+            ["settings", "change", "anime", "ongoing", "set_ongoing", "post", "edit"],
         )
-        self.assertTrue({"font", "replace", "empty", "details", "admin", "commands", "cancel", "done", "stop", "reset", "anime"}.issubset(commands))
+        self.assertTrue({"font_changer", "replace_links", "details", "admin", "cancel", "done", "stop", "reset", "anime"}.issubset(commands))
 
 
     def test_post_media_selects_highest_resolution_photo(self):
@@ -1078,7 +1078,7 @@ class AdminInputDeletionOrderTests(unittest.TestCase):
             "message_id": 9002,
             "from": {"id": 12345},
             "chat": {"id": 12345, "type": "private"},
-            "text": "/copy",
+            "text": "/copy_messages",
         }
         with (
             patch.object(bot, "ADMIN_IDS", {12345}),
