@@ -585,19 +585,34 @@ def _finish_publish(tg, uid, state, link):
                 flush=True,
             )
 
-    if successes:
-        _cleanup(tg, uid, state, delete_user_inputs=True)
-    else:
-        _cleanup(tg, uid, state)
-    with _LOCK:
-        _STATES.pop(int(uid), None)
-
     summary = "Delivered to {}/{} destinations.".format(len(successes), len(destinations))
     if failures:
         summary += "\nFailed:"
         summary += "\n" + "\n".join("{}: {}".format(name, error) for name, error in failures[:5])
     summary += "\nYour original message was kept unchanged."
     _send_html_message(tg, uid, summary)
+
+    if successes:
+        # Keep /ongoing active for the next post + link pair. Only the inputs
+        # from this completed delivery are removed; the reusable prompt stays.
+        for message_id in state.get("user_input_message_ids") or []:
+            _delete_user_message(tg, uid, message_id)
+        state["user_input_message_ids"] = []
+        state.pop("source_chat_id", None)
+        state.pop("source_message_id", None)
+        state["step"] = "message"
+        _render_prompt(
+            tg, uid, state,
+            "Send the next post you want to publish. Then send its button link. Use /cancel to stop.",
+        )
+    else:
+        # Keep the post and session available so the user can retry with
+        # another link without having to submit the post again.
+        state["step"] = "link"
+        _render_prompt(
+            tg, uid, state,
+            "No destinations received this post. Send another valid link to retry, or use /cancel to stop.",
+        )
     return True
 
 
