@@ -30,7 +30,7 @@ class AnimeRangeApprovalTests(unittest.TestCase):
         state={
             "posts":[{"text":"Episode {count}","reply_markup":{"inline_keyboard":[[{"text":"480p"}]]}}],
             "button_refs":[{"text":"480p"}],
-            "range_episode_links":{1:{"480":"https://a"},2:{"480":"https://b"},3:{"480":"https://c"}},
+            "range_episode_links":{1:{"480":"https://a.example"},2:{"480":"https://b.example"},3:{"480":"https://c.example"}},
             "count_start":1,
         }
         with patch.object(anime,"_bulk_count_spec",return_value=(1,1)):
@@ -44,7 +44,7 @@ class AnimeRangeApprovalTests(unittest.TestCase):
         state={
             "posts":[{"text":"Episode {count}","reply_markup":{"inline_keyboard":[[{"text":"480p"}]]}}],
             "button_refs":[{"text":"480p"}],
-            "range_episode_links":{1:{"480":"https://a"},3:{"480":"https://c"}},
+            "range_episode_links":{1:{"480":"https://a.example"},3:{"480":"https://c.example"}},
             "count_start":1,
         }
         with patch.object(anime,"_bulk_count_spec",return_value=(1,1)):
@@ -59,7 +59,7 @@ class AnimeRangeApprovalTests(unittest.TestCase):
         state = {
             "posts":[{"text":"Episode {count}", "reply_markup":{"inline_keyboard":[[{"text":"480p"}]]}}],
             "button_refs":[{"text":"480p"}],
-            "range_episode_links":{1:{"480":"https://a"}},
+            "range_episode_links":{1:{"480":"https://a.example"}},
             "range_scan_issues":["Conflicting duplicate link for Episode 1 480"],
         }
         report, episodes, complete, missing = anime._anime_range_report_text(state)
@@ -635,10 +635,10 @@ class AnimeCountTests(unittest.TestCase):
     def test_bulk_validation_requires_each_template_quality_for_every_episode(self):
         state = {
             "bulk_expected_qualities": ["480", "720", "1080"],
-            "bulk_links": {"1": {"480": {"url": "https://a"}, "720": {"url": "https://b"}}},
+            "bulk_links": {"1": {"480": {"url": "https://a.example"}, "720": {"url": "https://b.example"}}},
         }
         self.assertIn("missing 1080", anime._bulk_validate_links(state))
-        state["bulk_links"]["1"]["1080"] = {"url": "https://c"}
+        state["bulk_links"]["1"]["1080"] = {"url": "https://c.example"}
         self.assertEqual(anime._bulk_validate_links(state), "")
 
     def test_bulk_delivery_uses_sorted_episode_order_for_count_and_deletes_per_episode(self):
@@ -655,12 +655,12 @@ class AnimeCountTests(unittest.TestCase):
             "bulk_expected_qualities": ["480", "720"],
             "bulk_links": {
                 "2": {
-                    "480": {"url": "https://file/2/480", "dm_message_ids": [9201], "source_message_ids": [201]},
-                    "720": {"url": "https://file/2/720", "dm_message_ids": [9202], "source_message_ids": [202]},
+                    "480": {"url": "https://file.example/2/480", "dm_message_ids": [9201], "source_message_ids": [201]},
+                    "720": {"url": "https://file.example/2/720", "dm_message_ids": [9202], "source_message_ids": [202]},
                 },
                 "3": {
-                    "480": {"url": "https://file/3/480", "dm_message_ids": [9301], "source_message_ids": [301]},
-                    "720": {"url": "https://file/3/720", "dm_message_ids": [9302], "source_message_ids": [302]},
+                    "480": {"url": "https://file.example/3/480", "dm_message_ids": [9301], "source_message_ids": [301]},
+                    "720": {"url": "https://file.example/3/720", "dm_message_ids": [9302], "source_message_ids": [302]},
                 },
             },
             "bulk_deliveries": {},
@@ -683,8 +683,8 @@ class AnimeCountTests(unittest.TestCase):
         # Preserve source episode numbers and bind each episode's own URLs.
         self.assertEqual(sent_counts, [1, 2])
         self.assertEqual(sent_urls, [
-            ["https://file/2/480", "https://file/2/720"],
-            ["https://file/3/480", "https://file/3/720"],
+            ["https://file.example/2/480", "https://file.example/2/720"],
+            ["https://file.example/3/480", "https://file.example/3/720"],
         ])
         self.assertEqual(deleted, [(12345, 9201), (12345, 9202), (12345, 9301), (12345, 9302)])
         self.assertEqual(state["bulk_deleted_episodes"], [2, 3])
@@ -695,7 +695,7 @@ class AnimeCountTests(unittest.TestCase):
             "destinations": [{"id": -1001, "title": "First"}, {"id": -1002, "title": "Second"}],
             "bulk_button_map": {"480": {"row": 0, "index": 0, "text": "480p SD"}},
             "bulk_expected_qualities": ["480"],
-            "bulk_links": {"1": {"480": {"url": "https://file/1", "message_ids": [301]}}},
+            "bulk_links": {"1": {"480": {"url": "https://file.example/1", "message_ids": [301]}}},
             "bulk_deliveries": {},
             "bulk_deleted_episodes": [],
             "prompt_ids": [],
@@ -724,8 +724,8 @@ class AnimeCountTests(unittest.TestCase):
             },
             "bulk_expected_qualities": ["480", "720"],
             "bulk_links": {"1": {
-                "480": {"url": "https://file/480", "message_ids": [101]},
-                "720": {"url": "https://file/720", "message_ids": [102]},
+                "480": {"url": "https://file.example/480", "message_ids": [101]},
+                "720": {"url": "https://file.example/720", "message_ids": [102]},
             }},
             "bulk_deliveries": {"-1001:1": {"message_id": 501}},
             "prompt_ids": [],
@@ -792,7 +792,8 @@ class AnimeDestinationPickerTests(unittest.TestCase):
 
         state = {
             "destination_prompt_id": 77,
-            "prompt_ids": [77],
+            "destination_keyboard_message_id": 78,
+            "prompt_ids": [77, 78],
             "destinations": [{"id": -1001, "title": "Anime Channel"}],
         }
         with patch.object(anime, "_persist_state", return_value=True):
@@ -806,7 +807,7 @@ class AnimeDestinationPickerTests(unittest.TestCase):
         self.assertEqual(edit_payload["message_id"], 77)
         self.assertIn("Anime Channel", edit_payload["text"])
         self.assertNotIn("reply_markup", edit_payload)
-        self.assertEqual(state["prompt_ids"], [77])
+        self.assertEqual(state["prompt_ids"], [77, 78])
 
     def test_destination_keyboard_keeps_request_ids_and_confirm_button_stable(self):
         state = {"request_ids": {"channel": 123, "group": 124}}
@@ -1085,22 +1086,22 @@ class FixedAnimeDestinationTests(unittest.TestCase):
 
 class AnimeSessionBsonKeyTests(unittest.TestCase):
     def test_nested_numeric_keys_are_stringified_for_bson(self):
-        state = {"range_episode_links": {1: {"720": "https://a"}, 12: {"1080": "https://b"}}}
+        state = {"range_episode_links": {1: {"720": "https://a.example"}, 12: {"1080": "https://b.example"}}}
         safe = anime._bson_safe_state(state)
         self.assertEqual(list(safe["range_episode_links"].keys()), ["1", "12"])
-        self.assertEqual(safe["range_episode_links"]["1"]["720"], "https://a")
+        self.assertEqual(safe["range_episode_links"]["1"]["720"], "https://a.example")
 
     def test_episode_keys_restore_after_database_load(self):
-        loaded = {"range_episode_links": {"1": {"720": "https://a"}, "12": {"1080": "https://b"}}}
+        loaded = {"range_episode_links": {"1": {"720": "https://a.example"}, "12": {"1080": "https://b.example"}}}
         restored = anime._restore_session_state(loaded)
         self.assertIn(1, restored["range_episode_links"])
         self.assertIn(12, restored["range_episode_links"])
-        self.assertEqual(restored["range_episode_links"][12]["1080"], "https://b")
+        self.assertEqual(restored["range_episode_links"][12]["1080"], "https://b.example")
 
     def test_round_trip_preserves_range_report_link_lookup(self):
         state = {"posts": [{"text": "Episode {count}", "reply_markup": {"inline_keyboard": [[{"text": "720p"}]]}}],
                  "button_refs": [{"text": "720p"}],
-                 "range_episode_links": {1: {"720": "https://a"}, 2: {"720": "https://b"}},
+                 "range_episode_links": {1: {"720": "https://a.example"}, 2: {"720": "https://b.example"}},
                  "count_start": 1}
         saved = anime._bson_safe_state(state)
         loaded = anime._restore_session_state(saved)
@@ -1111,7 +1112,7 @@ class AnimeSessionBsonKeyTests(unittest.TestCase):
         self.assertEqual(missing, [])
     def test_normalized_range_state_is_bson_encodable(self):
         from bson import BSON
-        state = {"range_episode_links": {1: {"720": "https://a"}, 12: {"1080": "https://b"}},
+        state = {"range_episode_links": {1: {"720": "https://a.example"}, 12: {"1080": "https://b.example"}},
                  "round_deliveries": {"-100:0:0": {"message_id": 123}}}
         BSON.encode(anime._bson_safe_state(state))
 
