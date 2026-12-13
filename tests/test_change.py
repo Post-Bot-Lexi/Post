@@ -426,8 +426,9 @@ class ChangeQualityProgressTests(unittest.TestCase):
             calls.append((method, payload))
             return {"ok": True, "result": {"message_id": 99}}
         state = {
-            "bot_messages": [99],
+            "bot_messages": [99, 100],
             "destination_prompt_message_id": 99,
+            "destination_keyboard_message_id": 100,
             "destination_ids": [-100123],
             "destination_names": [{"id": -100123, "title": "My Channel"}],
         }
@@ -455,9 +456,14 @@ class ChangeQualityProgressTests(unittest.TestCase):
             return {"ok": True, "result": {"message_id": 777}}
         state = {"bot_messages": []}
         change._destination_prompt(fake_tg, 12345, state, "Choose a destination.")
-        self.assertEqual([method for method, _ in calls], ["sendMessage"])
+        self.assertEqual([method for method, _ in calls], ["sendMessage", "sendMessage"])
         self.assertEqual(state["destination_prompt_message_id"], 777)
-        self.assertEqual([[button["text"] for button in row] for row in calls[0][1]["reply_markup"]["keyboard"]], [["CHANNEL", "GROUP"], ["CONFIRM"]])
+        self.assertEqual(state["destination_keyboard_message_id"], 777)
+        self.assertNotIn("reply_markup", calls[0][1])
+        self.assertEqual(
+            [[button["text"] for button in row] for row in calls[1][1]["reply_markup"]["keyboard"]],
+            [["CHANNEL", "GROUP"], ["CONFIRM"]],
+        )
 
     def test_multiple_quality_mode_is_offered_and_selected_explicitly(self):
         uid = 12345
