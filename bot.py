@@ -1071,7 +1071,7 @@ def _private_transient_cleanup_snapshot(chat_id, uid=None, keep_ids=None):
     # transient and are cleaned as before; the shared picker edits this one panel
     # until CONFIRM/CANCEL, so generic cleanup must not delete it mid-selection.
     for feature in (_forward_feature, _extract_feature, _anime_feature, _change_feature,
-                    _empty_feature, _replace_feature, _scan_feature, _ongoing_feature, _allpromo_feature):
+                    _scan_feature, _ongoing_feature, _allpromo_feature):
         states = getattr(feature, "_STATES", None) if feature else None
         if not isinstance(states, dict):
             continue
@@ -3547,10 +3547,10 @@ def root_menu_rows(root_admin=True):
     if root_admin:
         rows.extend([
             [btn("ACCESS", "users", emoji_key="5942877472163892475"), btn("NON-USER MESSAGE", "nonuser_message")],
-            [btn("COPY", "admin_feature:copy"), btn("EMPTY", "admin_feature:empty")],
+            [btn("COPY", "admin_feature:copy")],
             [btn("EDIT POST", "admin_feature:edit"), btn("ANIME", "admin_feature:anime")],
             [btn("CHANGE", "admin_feature:change"), btn("DRAFTS", "admin_feature:drafts")],
-            [btn("REPLACE", "admin_feature:replace"), btn("SCAN", "admin_feature:scan")],
+            [btn("SCAN", "admin_feature:scan")],
         ])
     return rows
 
@@ -3561,8 +3561,7 @@ def settings_menu_rows():
         [btn("POST", "post"), btn("FONT", "font")],
         [btn("ACCESS", "users"), btn("NON-USER MESSAGE", "nonuser_message")],
         [btn("COPY", "settings_feature:copy"), btn("EXTRACT", "settings_feature:extract")],
-        [btn("EMPTY", "settings_feature:empty"), btn("CHANGE", "settings_feature:change")],
-        [btn("REPLACE", "settings_feature:replace"), btn("SCAN", "settings_feature:scan")],
+        [btn("CHANGE", "settings_feature:change"), btn("SCAN", "settings_feature:scan")],
         [btn("EDIT POST", "settings_feature:edit"), btn("ANIME", "settings_feature:anime")],
         [btn("FAKE", "settings_feature:fake"), btn("DETAILS", "settings_feature:details")],
         [btn("EXPORT", "settings_feature:export")],
@@ -6751,15 +6750,8 @@ def callback(cq):
             answer(cq.get("id"), "Could not process this confirmation.", True)
             return
 
-    try:
-        if _feature_panel_call(_empty_feature, "handle_callback", cq, tg, is_admin, ADMIN_IDS):
-            return
-    except Exception as empty_callback_error:
-        print(f"EMPTY CALLBACK ERROR uid={uid}: {empty_callback_error}", flush=True)
-        traceback.print_exc()
-        return
     # Remove feature result messages too, not just core Builder panels.
-    for _feature in (_forward_feature, _empty_feature):
+    for _feature in (_forward_feature,):
         try:
             if _feature and hasattr(_feature, "cleanup_transients"):
                 _feature_panel_call(_feature, "cleanup_transients", tg, uid)
@@ -6914,14 +6906,12 @@ def callback(cq):
             _clear_session(uid)
             _dismiss_native_reply_keyboard(cid)
         command_for_feature = {
-            "copy": "/copy",
+            "copy": "/copy_messages",
             "extract": "/extract",
-            "empty": "/empty",
             "anime": "/anime",
             "change": "/change",
-            "replace": "/replace",
-            "scan": "/scan",
-            "fake": "/fake",
+            "scan": "/replace_links",
+            "fake": "/fake_buttons",
         }.get(feature_name)
         if feature_name == "drafts":
             drafts_menu(cid, mid, uid)
@@ -6955,16 +6945,12 @@ def callback(cq):
                 handled = bool(_feature_panel_call(_extract_feature, "handle_message", fake_message, tg, is_admin, ADMIN_IDS))
             elif feature_name == "fake" and _fake_feature:
                 handled = bool(_feature_panel_call(_fake_feature, "handle_message", fake_message, tg, is_admin, ADMIN_IDS))
-            elif feature_name == "empty" and _empty_feature:
-                handled = bool(_feature_panel_call(_empty_feature, "handle_message", fake_message, tg, is_admin, ADMIN_IDS))
             elif feature_name == "anime" and _anime_feature:
                 handled = bool(_feature_panel_call(_anime_feature, "handle_message", fake_message, tg, is_admin, ADMIN_IDS))
             elif feature_name == "change" and _change_feature:
                 handled = bool(_feature_panel_call(_change_feature, "handle_message", fake_message, tg, is_admin, ADMIN_IDS))
             elif feature_name == "scan" and _scan_feature:
                 handled = bool(_feature_panel_call(_scan_feature, "handle_message", fake_message, tg, is_admin, ADMIN_IDS))
-            elif feature_name == "replace" and _replace_feature:
-                handled = bool(_feature_panel_call(_replace_feature, "handle_message", fake_message, tg, is_admin, ADMIN_IDS))
         except Exception as feature_exc:
             print(f"ADMIN FEATURE BUTTON ERROR feature={feature_name} uid={uid}: {feature_exc}", flush=True)
             traceback.print_exc()
@@ -7819,12 +7805,6 @@ except Exception as _anime_import_error:
     print(f"ANIME FEATURE IMPORT ERROR: {_anime_import_error}", flush=True)
 
 try:
-    from features import empty as _empty_feature
-except Exception as _empty_import_error:
-    _empty_feature = None
-    print(f"EMPTY FEATURE IMPORT ERROR: {_empty_import_error}", flush=True)
-
-try:
     from features import forward as _forward_feature
 except Exception as _forward_import_error:
     _forward_feature = None
@@ -7853,12 +7833,6 @@ try:
 except Exception as _addadmin_import_error:
     _addadmin_feature = None
     print(f"ADDADMIN FEATURE IMPORT ERROR: {_addadmin_import_error}", flush=True)
-
-try:
-    from features import replace as _replace_feature
-except Exception as _replace_import_error:
-    _replace_feature = None
-    print(f"REPLACE FEATURE IMPORT ERROR: {_replace_import_error}", flush=True)
 
 try:
     from features import scan as _scan_feature
@@ -7925,8 +7899,8 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False):
                 return tg(method, payload)
         return {"ok": True, "description": "Superseded workflow cleanup"}
 
-    for feature in (_fake_feature, _scan_feature, _empty_feature, _forward_feature, _extract_feature, _anime_feature,
-                    _replace_feature, _change_feature, _ongoing_feature, _allpromo_feature):
+    for feature in (_fake_feature, _scan_feature, _forward_feature, _extract_feature, _anime_feature,
+                    _change_feature, _ongoing_feature, _allpromo_feature):
         handler = getattr(feature, "handle_message", None) if feature else None
         if not callable(handler):
             continue
@@ -8004,7 +7978,7 @@ def _process_message_impl(msg):
     incoming_text = str(msg.get("text") or "").strip()
     is_slash_command = incoming_text.startswith("/")
     incoming_command = incoming_text.split(maxsplit=1)[0].split("@", 1)[0].lower() if is_slash_command else ""
-    core_panel_commands = {"/admin", "/start", "/commands", "/settings", "/post", "/font", "/edit", "/alarms", "/reminders", "/export"}
+    core_panel_commands = {"/admin", "/start", "/commands", "/settings", "/post", "/font_changer", "/edit", "/alarms", "/reminders", "/export"}
     if is_private_admin_input and not is_slash_command:
         _schedule_private_transient_cleanup(cid, uid)
     current_state = _session(uid)
@@ -8021,9 +7995,9 @@ def _process_message_impl(msg):
     # Feature commands replace the previous command screen with their own
     # prompt. Clear the old panel, but do not create a redundant intro/Back panel.
     feature_start_commands = {
-        "/caption", "/copy", "/allpromo", "/extract", "/empty", "/change", "/addadmin",
-        "/replace", "/scan", "/scam", "/details", "/anime", "/fake",
-        "/ongoing", "/setong",
+        "/caption", "/copy_messages", "/allpromo", "/extract", "/change", "/add_admin",
+        "/replace_links", "/details", "/anime", "/fake_buttons",
+        "/ongoing", "/set_ongoing",
     }
     if is_private_admin_input and incoming_command in feature_start_commands:
         command_panel_clear(uid, cid)
@@ -8048,7 +8022,7 @@ def _process_message_impl(msg):
         except Exception as ongoing_exc:
             print(f"ONGOING FEATURE ERROR uid={uid} chat={cid}: {ongoing_exc}", flush=True)
             traceback.print_exc()
-            if incoming_command in {"/ongoing", "/setong"}:
+            if incoming_command in {"/ongoing", "/set_ongoing"}:
                 try:
                     tg("sendMessage", {
                         "chat_id": cid,
@@ -8086,8 +8060,8 @@ def _process_message_impl(msg):
         except Exception as fake_exc:
             print(f"FAKE FEATURE ERROR uid={uid} chat={cid}: {fake_exc}", flush=True)
             traceback.print_exc()
-            if incoming_command == "/fake":
-                send(cid, "Could not start /fake. Please check the service logs.")
+            if incoming_command == "/fake_buttons":
+                send(cid, "Could not start /fake_buttons. Please check the service logs.")
 
     if _scan_feature and not (is_slash_command and incoming_command in core_panel_commands):
         try:
@@ -8096,8 +8070,8 @@ def _process_message_impl(msg):
         except Exception as scan_exc:
             print(f"SCAN FEATURE ERROR uid={uid}: {scan_exc}", flush=True)
             traceback.print_exc()
-            if incoming_command in {"/scan", "/scam"}:
-                send(cid, "Could not start /scan. The error was logged; please try again.")
+            if incoming_command == "/replace_links":
+                send(cid, "Could not start /replace_links. The error was logged; please try again.")
                 return
     if incoming_command == "/details":
         if str((msg.get("chat") or {}).get("type") or "") != "private" or not is_admin(uid):
@@ -8143,14 +8117,6 @@ def _process_message_impl(msg):
             _send_details_chat(cid, shared_chat, "channel" if req_id in {78103, 78105} else "group")
             _finish_details_workflow(uid, cid)
             return
-    # /empty owns its private first/last forwarded-message workflow.
-    if _empty_feature and not (is_slash_command and incoming_command in core_panel_commands):
-        try:
-            if _feature_panel_call(_empty_feature, "handle_message", msg, tg, is_admin, ADMIN_IDS):
-                return
-        except Exception as exc:
-            print(f"EMPTY COMMAND ERROR uid={uid} chat={cid}: {exc}", flush=True)
-            traceback.print_exc()
     # /copy owns its destination picker and first/last-message conversation.
     # Route it before other optional handlers so shared-chat service updates are
     # consumed by the matching active forward session.
@@ -8161,9 +8127,9 @@ def _process_message_impl(msg):
         except Exception as exc:
             print(f"FORWARD FEATURE ERROR uid={uid} chat={cid}: {exc}", flush=True)
             traceback.print_exc()
-            if is_slash_command and incoming_text.split(maxsplit=1)[0].split("@", 1)[0].lower() == "/copy":
+            if is_slash_command and incoming_text.split(maxsplit=1)[0].split("@", 1)[0].lower() == "/copy_messages":
                 try:
-                    tg("sendMessage", {"chat_id": cid, "text": "Could not start /copy. The error was logged; please try again shortly."})
+                    tg("sendMessage", {"chat_id": cid, "text": "Could not start /copy_messages. The error was logged; please try again shortly."})
                 except Exception:
                     pass
     # /extract owns its private source-range forwarding workflow.
@@ -8192,19 +8158,6 @@ def _process_message_impl(msg):
                     tg("sendMessage", {"chat_id": cid, "text": "Could not start /anime. The error was logged."})
                 except Exception:
                     pass
-    # /replace owns its private source/new-message workflow.
-    if _replace_feature and not (is_slash_command and incoming_command in core_panel_commands):
-        try:
-            if _feature_panel_call(_replace_feature, "handle_message", msg, tg, is_admin, ADMIN_IDS):
-                return
-        except Exception as exc:
-            print(f"REPLACE FEATURE ERROR uid={uid} chat={cid}: {exc}", flush=True)
-            traceback.print_exc()
-            if is_slash_command and incoming_text.split(maxsplit=1)[0].split("@", 1)[0].lower() == "/replace":
-                try:
-                    tg("sendMessage", {"chat_id": cid, "text": "Could not start /replace. The error was logged; please try again."})
-                except Exception:
-                    pass
     # /change owns its command and its private multi-step conversation. Route it
     # before the core dispatcher, including slash commands used to start/cancel it.
     if is_slash_command and incoming_text.split(maxsplit=1)[0].split("@", 1)[0].lower() == "/change":
@@ -8230,7 +8183,7 @@ def _process_message_impl(msg):
         except Exception as exc:
             print(f"ADDADMIN FEATURE ERROR uid={uid} chat={cid}: {exc}", flush=True)
             traceback.print_exc()
-            if incoming_command == "/addadmin":
+            if incoming_command == "/add_admin":
                 try:
                     tg("sendMessage", {"chat_id": cid, "text": "Could not start /addadmin. The error was logged; please try again."})
                 except Exception:
@@ -8533,7 +8486,7 @@ def _process_message_impl(msg):
         return
     text=str(msg.get("text") or "")
     command=text.split(maxsplit=1)[0].split("@",1)[0].lower() if text else ""
-    if command in {"/admin", "/start", "/commands", "/settings", "/post", "/font", "/edit", "/alarms", "/reminders", "/export"}:
+    if command in {"/admin", "/start", "/commands", "/settings", "/post", "/font_changer", "/edit", "/alarms", "/reminders", "/export"}:
         print(f"PROCESS COMMAND uid={uid} command={command} elapsed={time.monotonic()-started_at:.2f}s", flush=True)
         log_activity(uid, "command", {"command": command}); _clear_session(uid)
         if command == "/admin" and not is_admin(uid):
@@ -8557,7 +8510,7 @@ def _process_message_impl(msg):
                 "EDIT POST\n━━━━━━━━━━━━━━━━━━\n\nForward the original post directly from its source channel. Group posts and copied messages are not supported. The bot must be a channel admin with Edit Messages permission.",
                 [[btn("Cancel Edit", "root", style="danger")]]
             )
-        elif command == "/font":
+        elif command == "/font_changer":
             command_panel_send(uid,cid,_page_text("font_menu",**{"Font Count":len(FONT_STYLES)}),_font_keyboard(1))
         elif command in {"/alarms", "/reminders"}:
             tg("sendMessage", {"chat_id": cid, "text": "Alarms and reminders have been removed."})
@@ -9406,32 +9359,27 @@ async def _aiogram_callback_handler(callback_query: AiogramCallbackQuery, bot: A
 
 
 BOT_COMMANDS = [
-    # Only /anime and /change are public entry points for their queue workflows.
-    # Most-used creation and editing workflows first.
+    # Canonical command names; handlers and feature modules use these same names.
     ("settings", "Open the Bot settings"),
     ("change", "Change captions and video covers"),
     ("anime", "Repeated posts and updated links"),
     ("ongoing", "Publish a post with a changing button link"),
-    ("setong", "Configure ongoing destinations and button"),
+    ("set_ongoing", "Configure ongoing destinations and button"),
     ("post", "Create multiple types of posts"),
     ("edit", "Edit Messages in place"),
-    ("copy", "Copy messages to selected chats"),
-    ("fake", "Add Fake Quality Buttons"),
+    ("copy_messages", "Copy messages to selected chats"),
+    ("fake_buttons", "Add Fake Quality Buttons"),
     ("caption", "Generate and send three caption formats"),
     ("extract", "Messages with selected skips"),
-    ("font", "Font Changer"),
-    ("replace", "Replace a post in place"),
-    ("scan", "Replace usernames in links"),
-    ("empty", "Delete multiple messages range"),
+    ("font_changer", "Font Changer"),
+    ("replace_links", "Replace usernames in links"),
     ("details", "Get Telegram I'D of Users, Bots And Chats"),
     ("export", "Export drafts and reminders as JSON"),
-    ("addadmin", "Promote selected users in a channel or group"),
-    # Workflow controls stay at the bottom of the menu.
+    ("add_admin", "Promote selected users in a channel or group"),
     ("done", "Finish the current selection"),
     ("cancel", "Cancel the active process"),
     ("start", "Open the main menu"),
     ("admin", "Open administrator tools"),
-    ("commands", "List available commands"),
     ("stop", "Stop the active process"),
     ("reset", "Reset the current process"),
 ]
