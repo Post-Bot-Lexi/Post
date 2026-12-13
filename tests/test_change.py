@@ -1567,12 +1567,12 @@ class ChangeTaskQueueTests(unittest.TestCase):
              patch.object(change, "_queue_collection", return_value=object()):
             handled = change.handle_message(
                 {"chat": {"id": uid, "type": "private"}, "from": {"id": uid},
-                 "message_id": 16, "text": "/changeT"},
+                 "message_id": 16, "text": "/change"},
                 fake_tg, lambda user_id: True, {uid},
             )
         self.assertTrue(handled)
         self.assertEqual(change._STATES[uid]["step"], "queue_confirm")
-        self.assertTrue(any("Recovered 1 saved /changeT tasks" in p.get("text", "") for _, p in calls))
+        self.assertTrue(any("Recovered 1 saved /change tasks" in p.get("text", "") for _, p in calls))
         self.assertTrue(any("may repeat messages already delivered" in p.get("text", "") for _, p in calls))
         self.assertTrue(any(p.get("reply_markup", {}).get("inline_keyboard") for _, p in calls))
         change._STATES.pop(uid, None)
@@ -1601,7 +1601,7 @@ class ChangeTaskQueueTests(unittest.TestCase):
              patch.object(change, "_queue_count", return_value=0):
             handled = change.handle_message(
                 {"chat": {"id": uid, "type": "private"}, "from": {"id": uid},
-                 "message_id": 12, "text": "/changeT"},
+                 "message_id": 12, "text": "/change"},
                 fake_tg, lambda user_id: True, {uid},
             )
         self.assertTrue(handled)
