@@ -1,4 +1,4 @@
-"""MTProto-backed administrator promotion for /addadmin.
+"""MTProto-backed administrator promotion for /add_admin.
 
 Configuration (Render environment):
     API_ID, API_HASH, MT_SESSION
