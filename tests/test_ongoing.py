@@ -114,8 +114,8 @@ class OngoingFeatureTests(unittest.TestCase):
             for method, payload in self.calls
             if method == "deleteMessage"
         ]
-        self.assertNotIn(77, deleted_ids)
-        self.assertNotIn(78, deleted_ids)
+        self.assertIn(77, deleted_ids)
+        self.assertIn(78, deleted_ids)
         self.assertNotIn(self.uid, [payload.get("chat_id") for method, payload in self.calls if method == "copyMessage"])
 
     def test_button_setup_saves_only_text_and_style_and_overwrites_previous(self):
@@ -144,6 +144,12 @@ class OngoingFeatureTests(unittest.TestCase):
         self.assertEqual(saved["button"], {"text": "New Label", "style": "primary"})
         self.assertNotIn("url", saved["button"])
         self.assertEqual(ongoing._STATES[self.uid]["step"], "home")
+        deleted_ids = [
+            payload["message_id"]
+            for method, payload in self.calls
+            if method == "deleteMessage"
+        ]
+        self.assertIn(90, deleted_ids)
 
     def test_button_setup_rejects_multiple_inline_buttons(self):
         self.save_settings()
