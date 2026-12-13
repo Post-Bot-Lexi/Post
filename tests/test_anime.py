@@ -1031,11 +1031,10 @@ class FixedAnimeDestinationTests(unittest.TestCase):
             patch.object(anime, "_delete_saved_state"),
             patch.object(anime, "_persist_state", return_value=True),
             patch.object(anime, "_delete"),
-            patch.object(anime, "_send_mode_prompt") as mode_prompt,
-            patch.object(anime, "_validate_target", side_effect=[
-                (True, "", {"title": "First Channel"}, 123),
-                (True, "", {"title": "Second Channel"}, 123),
-            ]) as validate_target,
+            patch.object(anime, "_anime_queue_count", return_value=0),
+            patch.object(anime, "_anime_queue_clear", return_value=True),
+            patch.object(anime, "_animeT_starters_prompt") as starter_prompt,
+            patch.object(anime, "_validate_target", return_value=(True, "", {"title": "First Channel"}, 123)) as validate_target,
         ):
             handled = anime.handle_message(
                 {
@@ -1051,10 +1050,12 @@ class FixedAnimeDestinationTests(unittest.TestCase):
         try:
             self.assertTrue(handled)
             state = anime._STATES[uid]
-            self.assertEqual(state["step"], "posts")
+            self.assertEqual(state["step"], "animeT_starters")
             self.assertEqual(state["destination_ids"], [-1003953020663])
             self.assertEqual([item["id"] for item in state["destinations"]], [-1003953020663])
-            mode_prompt.assert_not_called()
+            self.assertTrue(state["queue_mode"])
+            self.assertTrue(state["animeT_process"])
+            starter_prompt.assert_called_once()
             self.assertEqual(validate_target.call_count, 1)
         finally:
             anime._STATES.pop(uid, None)
