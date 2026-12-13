@@ -22,7 +22,7 @@ class FakeWorkflowTests(unittest.TestCase):
     def admin(self, uid):
         return uid == self.uid
 
-    def admin_message(self, text="/fake"):
+    def admin_message(self, text="/fake_buttons"):
         return {
             "message_id": 10,
             "from": {"id": self.uid},
