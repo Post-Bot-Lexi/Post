@@ -1727,3 +1727,33 @@ class ChangeFloodWaitTests(unittest.TestCase):
         self.assertFalse(any("Final report" in p.get("text", "") for method, p in sent if method == "sendMessage"))
         self.assertNotIn(uid, change._STATES)
 
+
+
+class ChangeCommandRemapTests(unittest.TestCase):
+    def test_change_starts_the_existing_queue_workflow(self):
+        uid = 7654322
+        change._STATES.pop(uid, None)
+        try:
+            calls = []
+
+            def fake_tg(method, payload):
+                calls.append((method, dict(payload)))
+                return {"ok": True, "result": {"message_id": 88}}
+
+            with (
+                patch.object(change, "_queue_collection", return_value=FakeQueueCollection()),
+                patch.object(change, "_queue_count", return_value=0),
+                patch.object(change, "_FIXED_DESTINATIONS", [-100123]),
+                patch.object(change, "_delete"),
+            ):
+                handled = change.handle_message(
+                    {"chat": {"id": uid, "type": "private"}, "from": {"id": uid},
+                     "message_id": 11, "text": "/change"},
+                    fake_tg, lambda user_id: True, {uid},
+                )
+            self.assertTrue(handled)
+            self.assertTrue(change._STATES[uid]["queue_mode"])
+            self.assertEqual(change._STATES[uid]["step"], "caption")
+            self.assertTrue(any(method == "sendMessage" for method, _ in calls))
+        finally:
+            change._STATES.pop(uid, None)
