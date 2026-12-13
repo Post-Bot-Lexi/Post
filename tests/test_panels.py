@@ -682,10 +682,22 @@ class PersistentPanelTests(unittest.TestCase):
         commands = [name for name, _ in bot.BOT_COMMANDS]
         self.assertEqual(len(commands), len(set(commands)))
         self.assertEqual(
-            commands[:7],
-            ["settings", "change", "anime", "ongoing", "set_ongoing", "post", "edit"],
+            commands,
+            [
+                "settings", "change", "anime", "ongoing", "set_ongoing", "post", "edit",
+                "copy_messages", "fake_buttons", "caption", "extract", "font_changer",
+                "replace_links", "details", "export", "add_admin", "done", "cancel",
+                "start", "admin", "stop", "reset",
+            ],
         )
-        self.assertTrue({"font_changer", "replace_links", "details", "admin", "cancel", "done", "stop", "reset", "anime"}.issubset(commands))
+        self.assertNotIn("replace", commands)
+        self.assertNotIn("empty", commands)
+        self.assertNotIn("commands", commands)
+        self.assertNotIn("copy", commands)
+        self.assertNotIn("fake", commands)
+        self.assertNotIn("font", commands)
+        self.assertNotIn("scan", commands)
+        self.assertNotIn("addadmin", commands)
 
 
     def test_post_media_selects_highest_resolution_photo(self):
@@ -995,8 +1007,6 @@ class ActiveWorkflowPromptCleanupTests(unittest.TestCase):
             patch.object(bot, "_extract_feature", None),
             patch.object(bot, "_anime_feature", None),
             patch.object(bot, "_change_feature", None),
-            patch.object(bot, "_empty_feature", None),
-            patch.object(bot, "_replace_feature", None),
             patch.object(bot, "_scan_feature", None),
         ):
             found_chat, stale = bot._private_transient_cleanup_snapshot(chat_id, chat_id)
@@ -1030,11 +1040,9 @@ class WorkflowCancellationKeyboardTests(unittest.TestCase):
             patch.object(bot, "is_admin", return_value=True),
             patch.object(bot, "ADMIN_IDS", {uid}),
             patch.object(bot, "_scan_feature", feature),
-            patch.object(bot, "_empty_feature", None),
             patch.object(bot, "_forward_feature", None),
             patch.object(bot, "_extract_feature", None),
             patch.object(bot, "_anime_feature", None),
-            patch.object(bot, "_replace_feature", None),
             patch.object(bot, "_change_feature", None),
         ):
             bot._cancel_user_feature_workflows(uid, uid, notify=False)
