@@ -464,6 +464,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 results = ["Promotion process stopped: {}".format(str(exc)[:220])]
                 print(f"ADDADMIN PROMOTION ERROR uid={uid}: {exc}", flush=True)
             _state_pop(uid)
+            _send_reports(tg, uid, results)
             print(f"ADDADMIN PROMOTION REPORT uid={uid} destinations={len(results)} delivered separately", flush=True)
             _remove(tg, cid, mid)
             return True
