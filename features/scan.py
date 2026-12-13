@@ -386,7 +386,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
     mid = int(msg.get("message_id") or 0)
     text = str(msg.get("text") or "").strip()
     command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text.startswith("/") else ""
-    if command in {"/replace_links", "/replace_links"}:
+    if command == "/replace_links":
         if chat.get("type") != "private" or uid not in admin_ids or not is_admin(uid):
             if chat.get("type") == "private":
                 _send(tg, uid, "Only configured admins can use /replace_links.")
