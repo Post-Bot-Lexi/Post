@@ -53,7 +53,7 @@ def cache_source_message(msg):
             _SOURCE_MARKUP_CACHE.pop(next(iter(_SOURCE_MARKUP_CACHE)))
 
 def has_active_state(uid):
-    """Return whether this admin has an active /copy conversation."""
+    """Return whether this admin has an active /copy_messages conversation."""
     with _LOCK:
         return int(uid) in _STATES
 
@@ -166,7 +166,7 @@ def cleanup_transients(tg, uid, preserve_state=False):
     """Clear result messages and, unless requested otherwise, cancel stale flow state.
 
     handle_message runs for every incoming update, so it must preserve an active
-    /copy conversation while processing destination/source selection messages.
+    /copy_messages conversation while processing destination/source selection messages.
     Navigation callbacks use the default and cancel stale prompts/state.
     """
     uid = int(uid)
@@ -683,10 +683,10 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _prompt(tg, uid, state, "✅ Pending count variables reset.")
             return True
 
-        if command == "/copy":
+        if command == "/copy_messages":
             if chat.get("type") != "private" or uid not in admin_ids or not is_admin(uid):
                 if chat.get("type") == "private" and cid:
-                    tg("sendMessage", {"chat_id": cid, "text": "⛔ Only configured admins can use /copy."})
+                    tg("sendMessage", {"chat_id": cid, "text": "⛔ Only configured admins can use /copy_messages."})
                 return True
             if state:
                 cancel_event = state.get("cancel_event")
@@ -965,14 +965,14 @@ def handle_message(msg, tg, is_admin, admin_ids):
 
         if state.get("step") == "messages":
             # One-by-one mode copies each message the admin sends to this bot
-            # immediately. The message's origin/copy metadata is irrelevant.
+            # immediately. The message's origin/copy_messages metadata is irrelevant.
             # Keep the admin's message intact and copy it directly to every
             # configured destination, without waiting for /done.
             if mid <= 0:
                 return True
             destinations = list(state.get("destinations") or [])
             if not destinations:
-                _prompt(tg, uid, state, "No destinations are configured. Cancel and start /copy again.")
+                _prompt(tg, uid, state, "No destinations are configured. Cancel and start /copy_messages again.")
                 return True
 
             failures = []
