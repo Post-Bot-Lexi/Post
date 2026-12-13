@@ -2528,3 +2528,32 @@ class AnimeTSharedSetupPanelTests(unittest.TestCase):
         self.assertEqual(state["anime_posts_panel_id"], 321)
 
 
+
+
+class AnimeCommandRemapTests(unittest.TestCase):
+    def test_anime_starts_the_existing_queue_and_starter_workflow(self):
+        uid = 7654321
+        anime._STATES.pop(uid, None)
+        try:
+            with (
+                patch.object(anime, "_anime_queue_count", return_value=0),
+                patch.object(anime, "_anime_queue_clear", return_value=True),
+                patch.object(anime, "_persist_state", return_value=True),
+                patch.object(anime, "_animeT_starters_prompt") as starter_prompt,
+                patch.object(anime, "_validate_target", return_value=(True, "", {"title": "Target"}, 123)),
+                patch.object(anime, "_FIXED_DESTINATIONS", [-100123]),
+                patch.object(anime, "_delete"),
+            ):
+                handled = anime.handle_message(
+                    {"chat": {"id": uid, "type": "private"}, "from": {"id": uid},
+                     "message_id": 10, "text": "/anime"},
+                    lambda method, payload: {"ok": True, "result": {"message_id": 99}},
+                    lambda user_id: True, {uid},
+                )
+            self.assertTrue(handled)
+            self.assertTrue(anime._STATES[uid]["queue_mode"])
+            self.assertTrue(anime._STATES[uid]["animeT_process"])
+            self.assertEqual(anime._STATES[uid]["step"], "animeT_starters")
+            starter_prompt.assert_called_once()
+        finally:
+            anime._STATES.pop(uid, None)
