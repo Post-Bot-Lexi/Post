@@ -9406,6 +9406,7 @@ async def _aiogram_callback_handler(callback_query: AiogramCallbackQuery, bot: A
 
 
 BOT_COMMANDS = [
+    # Only /anime and /change are public entry points for their queue workflows.
     # Most-used creation and editing workflows first.
     ("settings", "Open the Bot settings"),
     ("change", "Change captions and video covers"),
