@@ -3687,6 +3687,11 @@ def _bulk_finish_posts(tg, uid, state):
 
 def handle_callback(cq, tg, is_admin, admin_ids):
     data = str(cq.get("data") or "")
+    # Accept the visible Small Caps label if a client/integration returns it
+    # as callback data, while keeping the displayed label and canonical
+    # callback_data unchanged.
+    if not data.startswith(("anime:", "animeT:")) and _normalise_bulk_text(data) == "done":
+        data = "anime:done"
     if not (data.startswith("anime:") or data.startswith("animeT:starter:") or data.startswith("animeT:queue:")):
         return False
     uid = int((cq.get("from") or {}).get("id") or 0)
