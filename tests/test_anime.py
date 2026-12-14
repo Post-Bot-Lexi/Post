@@ -2377,6 +2377,38 @@ class AnimeManualRecoveryTests(unittest.TestCase):
         setup.assert_called_once()
         self.assertEqual(len(state["posts"]), 1, "Small Caps Done must not be saved as a post")
 
+    def test_small_caps_done_callback_completes_posts_setup(self):
+        uid = 776610
+        state = {
+            "step": "posts",
+            "posts": [{"text": "Title"}],
+            "anime_posts_panel_id": 995,
+            "prompt_ids": [995],
+        }
+        anime._STATES[uid] = state
+
+        with patch.object(anime, "_cleanup_prompt"), \
+             patch.object(anime, "_prepare_links", return_value=""), \
+             patch.object(anime, "_persist_state", return_value=True), \
+             patch.object(anime, "_animeT_setup_complete", return_value=True) as setup:
+            handled = anime.handle_callback(
+                {
+                    "data": "ᴅᴏɴᴇ",
+                    "from": {"id": uid},
+                    "message": {
+                        "chat": {"id": uid, "type": "private"},
+                        "message_id": 995,
+                    },
+                },
+                lambda method, payload: {"ok": True},
+                lambda user_id: True, {uid},
+            )
+
+        self.assertTrue(handled)
+        setup.assert_called_once()
+        self.assertEqual(len(state["posts"]), 1)
+        anime._STATES.pop(uid, None)
+
     def test_text_content_is_saved_without_command_normalization(self):
         uid = 776606
         state = {"step": "posts", "posts": [], "prompt_ids": []}
