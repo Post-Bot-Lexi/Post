@@ -90,7 +90,21 @@ def _load_settings(uid):
     if collection is None:
         return None
     try:
-        record = collection.find_one({"_id": "ongoing:{}".format(int(uid))}) or {}
+        # All owners intentionally share one configuration. Migrate the first
+        # legacy per-owner record encountered when the shared record is absent.
+        record = collection.find_one({"_id": "ongoing:shared"})
+        if not record:
+            legacy = collection.find_one({" _id": "ongoing:shared"}) or {}
+            if legacy:
+                migrated = {
+                    "destinations": _clean_destinations(legacy.get("destinations") or []),
+                    "button": _clean_button(legacy.get("button")),
+                }
+                if _save_settings(uid, migrated):
+                    record = migrated
+                else:
+                    record = legacy
+        record = record or {}
         return {
             "destinations": _clean_destinations(record.get("destinations") or []),
             "button": _clean_button(record.get("button")),
