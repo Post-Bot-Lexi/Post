@@ -90,30 +90,32 @@ def _load_settings(uid):
     if collection is None:
         return None
     try:
-        # All owners intentionally share one configuration. Migrate the first
-        # legacy per-owner record encountered when the shared record is absent.
-        record = collection.find_one({"_id": "ongoing:shared"})
-        if not record:
-            legacy = collection.find_one({"_id": "ongoing:{}".format(int(uid))}) or {}
-            if legacy:
-                migrated = {
-                    "destinations": _clean_destinations(legacy.get("destinations") or []),
-                    "button": _clean_button(legacy.get("button")),
-                }
-                if _save_settings(uid, migrated):
-                    record = migrated
-                else:
-                    record = legacy
-        record = record or {}
-        return {
-            "destinations": _clean_destinations(record.get("destinations") or []),
-            "button": _clean_button(record.get("button")),
-        }
+        record = collection.find_one({"_id": "ongoing:shared"}) or {}
+        destinations = _clean_destinations(record.get("destinations") or [])
+        button = _clean_button(record.get("button"))
+        # Import all legacy owner records once, even if an empty shared record exists.
+        if not record.get("legacy_migrated"):
+            finder = getattr(collection, "find", None)
+            if callable(finder):
+                legacy_records = [item for item in finder({"_id": {"$regex": "^ongoing:"}}) if isinstance(item, dict) and item.get("_id") != "ongoing:shared"]
+            else:
+                legacy = collection.find_one({"_id": "ongoing:{}".format(int(uid))})
+                legacy_records = [legacy] if legacy else []
+            def score(item):
+                return (int(bool(_clean_destinations(item.get("destinations") or []))) + int(bool(_clean_button(item.get("button")))), str(item.get("updated_at") or ""))
+            legacy_records.sort(key=score, reverse=True)
+            for legacy in legacy_records:
+                if not destinations:
+                    destinations = _clean_destinations(legacy.get("destinations") or [])
+                if not button:
+                    button = _clean_button(legacy.get("button"))
+                if destinations and button:
+                    break
+            collection.update_one({"_id": "ongoing:shared"}, {"$set": {"uid": int(uid), "destinations": destinations, "button": button, "legacy_migrated": True, "updated_at": datetime.now(timezone.utc)}}, upsert=True)
+        return {"destinations": destinations, "button": button}
     except Exception as exc:
         print("ONGOING SETTINGS LOAD ERROR uid={}: {}".format(uid, exc), flush=True)
         return None
-
-
 def _save_settings(uid, settings):
     collection = _collection()
     if collection is None:
@@ -122,6 +124,7 @@ def _save_settings(uid, settings):
         "uid": int(uid),
         "destinations": _clean_destinations(settings.get("destinations") or []),
         "button": _clean_button(settings.get("button")),
+        "legacy_migrated": True,
         "updated_at": datetime.now(timezone.utc),
     }
     try:
