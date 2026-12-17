@@ -9364,7 +9364,6 @@ BOT_COMMANDS = [
     ("change", "Change captions and video covers"),
     ("anime", "Repeated posts and updated links"),
     ("ongoing", "Publish a post with a changing button link"),
-    ("set_ongoing", "Configure ongoing destinations and button"),
     ("post", "Create multiple types of posts"),
     ("edit", "Edit Messages in place"),
     ("copy_messages", "Copy messages to selected chats"),
@@ -9382,6 +9381,7 @@ BOT_COMMANDS = [
     ("admin", "Open administrator tools"),
     ("stop", "Stop the active process"),
     ("reset", "Reset the current process"),
+    ("set_ongoing", "Configure ongoing destinations and button"),
 ]
 
 
