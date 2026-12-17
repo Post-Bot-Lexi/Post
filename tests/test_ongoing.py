@@ -16,6 +16,10 @@ class FakeCollection:
         record = self.records.setdefault(key, {"_id": key})
         record.update(copy.deepcopy(update.get("$set") or {}))
 
+    def find(self, query):
+        return [copy.deepcopy(record) for record in self.records.values() if str(record.get("_id") or "").startswith("ongoing:")]
+
+
 
 class OngoingFeatureTests(unittest.TestCase):
     def setUp(self):
@@ -94,6 +98,21 @@ class OngoingFeatureTests(unittest.TestCase):
         )
         self.assertIn("ongoing:shared", self.collection.records)
 
+    def test_existing_settings_from_any_owner_migrate_even_if_empty_shared_record_exists(self):
+        self.collection.records["ongoing:shared"] = {"_id": "ongoing:shared", "destinations": [], "button": None}
+        legacy = {"_id": "ongoing:98765", "destinations": [{"id": -100606, "title": "Existing Owner Channel"}], "button": {"text": "EXISTING OWNER BUTTON", "style": "primary"}}
+        self.collection.records[legacy["_id"]] = copy.deepcopy(legacy)
+        expected = {"destinations": [{"id": -100606, "title": "Existing Owner Channel"}], "button": {"text": "EXISTING OWNER BUTTON", "style": "primary"}}
+        self.assertEqual(ongoing._load_settings(self.uid + 2), expected)
+        self.assertEqual(ongoing._load_settings(self.uid + 3), expected)
+        self.assertTrue(self.collection.records["ongoing:shared"]["legacy_migrated"])
+
+    def test_existing_shared_values_are_not_overwritten_by_legacy_values(self):
+        shared = {"_id": "ongoing:shared", "destinations": [{"id": -100707, "title": "Current Shared Channel"}], "button": {"text": "CURRENT SHARED BUTTON", "style": "danger"}}
+        legacy = {"_id": "ongoing:98766", "destinations": [{"id": -100808, "title": "Old Owner Channel"}], "button": {"text": "OLD OWNER BUTTON", "style": "success"}}
+        self.collection.records[shared["_id"]] = copy.deepcopy(shared)
+        self.collection.records[legacy["_id"]] = copy.deepcopy(legacy)
+        self.assertEqual(ongoing._load_settings(self.uid + 4), {"destinations": shared["destinations"], "button": shared["button"]})
     def test_ongoing_copies_same_source_with_exact_label_and_replaced_url(self):
         self.save_settings()
         self.assertTrue(
