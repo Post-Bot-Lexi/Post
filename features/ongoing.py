@@ -94,7 +94,7 @@ def _load_settings(uid):
         # legacy per-owner record encountered when the shared record is absent.
         record = collection.find_one({"_id": "ongoing:shared"})
         if not record:
-            legacy = collection.find_one({" _id": "ongoing:shared"}) or {}
+            legacy = collection.find_one({"_id": "ongoing:{}".format(int(uid))}) or {}
             if legacy:
                 migrated = {
                     "destinations": _clean_destinations(legacy.get("destinations") or []),
@@ -126,7 +126,7 @@ def _save_settings(uid, settings):
     }
     try:
         collection.update_one(
-            {"_id": "ongoing:{}".format(int(uid))},
+            {"_id": "ongoing:shared"},
             {"$set": payload},
             upsert=True,
         )
