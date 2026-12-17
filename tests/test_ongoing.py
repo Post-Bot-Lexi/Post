@@ -60,6 +60,40 @@ class OngoingFeatureTests(unittest.TestCase):
         value.update(extra)
         return value
 
+    def test_all_owners_read_and_write_the_same_shared_settings(self):
+        first_owner = self.uid
+        second_owner = self.uid + 1
+        initial = {
+            "destinations": [{"id": -100303, "title": "Shared Channel"}],
+            "button": {"text": "SHARED BUTTON", "style": "primary"},
+        }
+        self.assertTrue(ongoing._save_settings(first_owner, initial))
+        self.assertEqual(ongoing._load_settings(second_owner), initial)
+
+        updated = {
+            "destinations": [{"id": -100404, "title": "Updated Channel"}],
+            "button": {"text": "UPDATED BUTTON", "style": "danger"},
+        }
+        self.assertTrue(ongoing._save_settings(second_owner, updated))
+        self.assertEqual(ongoing._load_settings(first_owner), updated)
+        self.assertEqual(list(self.collection.records), ["ongoing:shared"])
+
+    def test_legacy_owner_settings_migrate_to_shared_record(self):
+        legacy = {
+            "_id": "ongoing:{}".format(self.uid),
+            "destinations": [{"id": -100505, "title": "Legacy Channel"}],
+            "button": {"text": "LEGACY BUTTON", "style": "success"},
+        }
+        self.collection.records[legacy["_id"]] = copy.deepcopy(legacy)
+        self.assertEqual(
+            ongoing._load_settings(self.uid),
+            {
+                "destinations": [{"id": -100505, "title": "Legacy Channel"}],
+                "button": {"text": "LEGACY BUTTON", "style": "success"},
+            },
+        )
+        self.assertIn("ongoing:shared", self.collection.records)
+
     def test_ongoing_copies_same_source_with_exact_label_and_replaced_url(self):
         self.save_settings()
         self.assertTrue(
