@@ -686,10 +686,10 @@ class PersistentPanelTests(unittest.TestCase):
         self.assertEqual(
             commands,
             [
-                "settings", "change", "anime", "ongoing", "set_ongoing", "post", "edit",
+                "settings", "change", "anime", "ongoing", "post", "edit",
                 "copy_messages", "fake_buttons", "caption", "extract", "font_changer",
                 "replace_links", "details", "export", "add_admin", "done", "cancel",
-                "start", "admin", "stop", "reset",
+                "start", "admin", "stop", "reset", "set_ongoing",
             ],
         )
         self.assertNotIn("replace", commands)
