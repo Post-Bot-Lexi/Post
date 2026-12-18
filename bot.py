@@ -7987,11 +7987,13 @@ def _process_message_impl(msg):
         # session; otherwise the later check no longer knows it was active.
         if current_state.get("flow") == "details" and incoming_command != "/details":
             _dismiss_native_reply_keyboard(cid)
-        # Every new command owns the next workflow slot. Tear down all older
-        # feature prompts/state first so feature handlers cannot consume the
-        # new command as input to an unrelated workflow.
-        _cancel_user_feature_workflows(uid, cid, notify=(incoming_command in {"/cancel", "/stop"}))
-        current_state = {}
+        # /done is a workflow terminator, not a new workflow. Preserve the
+        # active feature state so its own handler (scan/forward, etc.) can
+        # finalize the collected messages. All other slash commands supersede
+        # the current workflow and must clear its transient state first.
+        if incoming_command != "/done":
+            _cancel_user_feature_workflows(uid, cid, notify=(incoming_command in {"/cancel", "/stop"}))
+            current_state = {}
     # Feature commands replace the previous command screen with their own
     # prompt. Clear the old panel, but do not create a redundant intro/Back panel.
     feature_start_commands = {
