@@ -1054,6 +1054,41 @@ class WorkflowCancellationKeyboardTests(unittest.TestCase):
         self.assertTrue(calls[0][1]["reply_markup"]["remove_keyboard"])
 
 
+class DoneWorkflowRoutingTests(unittest.TestCase):
+    def test_done_does_not_cancel_active_scan_before_feature_handler(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        uid = 12345
+        message = {
+            "message_id": 9003,
+            "from": {"id": uid},
+            "chat": {"id": uid, "type": "private"},
+            "text": "/done",
+        }
+        handler = Mock(return_value=True)
+        feature = SimpleNamespace(handle_message=handler)
+
+        with (
+            patch.object(bot, "ADMIN_IDS", {uid}),
+            patch.object(bot, "is_admin", return_value=True),
+            patch.object(bot, "_session", return_value={}),
+            patch.object(bot, "_cancel_user_feature_workflows") as cancel,
+            patch.object(bot, "_scan_feature", feature),
+            patch.object(bot, "_ongoing_feature", None),
+            patch.object(bot, "_allpromo_feature", None),
+            patch.object(bot, "_fake_feature", None),
+            patch.object(bot, "_forward_feature", None),
+            patch.object(bot, "_extract_feature", None),
+            patch.object(bot, "_anime_feature", None),
+            patch.object(bot, "_change_feature", None),
+        ):
+            bot._process_message_impl(message)
+
+        cancel.assert_not_called()
+        handler.assert_called_once()
+
+
 class AdminInputDeletionOrderTests(unittest.TestCase):
     def test_admin_input_is_not_globally_deleted_after_processing(self):
         events = []
