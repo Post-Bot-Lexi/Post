@@ -18,10 +18,17 @@ class CaptionSequenceRegression(unittest.TestCase):
         loop = statements[second_format_block]
         loop_source = ast.get_source_segment(source, loop)
         self.assertIn("if index == 2:", loop_source)
-        self.assertIn("Episode {0count}", loop_source)
+        self.assertIn("_caption_build_episode_message()", loop_source)
         episode_block = loop_source.index("if index == 2:")
-        episode_send = loop_source.index("Episode {0count}")
+        episode_send = loop_source.index("_caption_build_episode_message()")
         self.assertLess(episode_block, episode_send)
+        episode_builder = next(
+            n for n in tree.body
+            if isinstance(n, ast.FunctionDef) and n.name == "_caption_build_episode_message"
+        )
+        builder_source = ast.get_source_segment(source, episode_builder)
+        self.assertIn("Episode ", builder_source)
+        self.assertIn("count_token", builder_source)
 
 if __name__ == "__main__":
     unittest.main()

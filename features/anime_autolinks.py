@@ -5,6 +5,7 @@ import os
 import random
 import re
 import time
+import threading
 
 from telethon import TelegramClient
 from telethon.sessions import StringSession
@@ -22,6 +23,7 @@ DEFAULT_LINKS_CHANNEL = -1005822555597
 PROMPT_TIMEOUT = 10
 COUNT_TIMEOUT = 30
 MAX_COUNT_RETRIES = 2
+_RUN_LOCK = threading.Lock()
 
 
 def _read_settings():
@@ -195,7 +197,7 @@ async def _wait_generation(client, bot, expected, started_at, links_channel):
 async def _run(client, source_chat, first_id, last_id, links_channel, status_callback, payload_callback=None, exact_ids=None):
     if first_id <= 0 or last_id < first_id:
         raise ValueError("The source message range is invalid.")
-    if last_id - first_id + 1 > 10000:
+    if exact_ids is None and last_id - first_id + 1 > 10000:
         raise ValueError("Maximum source range is 10,000 message IDs.")
 
     source = await client.get_entity(source_chat)
@@ -369,37 +371,46 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
     return links_channel, generated_ids[0], generated_ids[-1], links_channel, generated_ids, generated_payloads
 
 
-async def run_range(source_chat, first_id, last_id, status_callback, payload_callback=None):
-    api_id, api_hash, session, links_channel = _read_settings()
-    client = TelegramClient(StringSession(session), api_id, api_hash)
-    await client.connect()
+async def _run_exclusive(source_chat, first_id, last_id, status_callback, payload_callback=None, exact_ids=None):
+    """Serialize helper-bot sessions because all five bots share one output channel."""
+    acquired = False
+    while not acquired:
+        acquired = _RUN_LOCK.acquire(blocking=False)
+        if not acquired:
+            await asyncio.sleep(0.25)
+    client = None
     try:
+        api_id, api_hash, session, links_channel = _read_settings()
+        client = TelegramClient(StringSession(session), api_id, api_hash)
+        await client.connect()
         if not await client.is_user_authorized():
             raise RuntimeError("MT_SESSION is not authorized. Regenerate it locally; do not paste it into chat.")
         return await _run(
             client, source_chat, int(first_id), int(last_id), links_channel,
-            status_callback, payload_callback,
+            status_callback, payload_callback, exact_ids=exact_ids,
         )
     finally:
-        await client.disconnect()
+        try:
+            if client is not None:
+                await client.disconnect()
+        finally:
+            _RUN_LOCK.release()
+
+
+async def run_range(source_chat, first_id, last_id, status_callback, payload_callback=None):
+    return await _run_exclusive(
+        source_chat, int(first_id), int(last_id), status_callback, payload_callback,
+    )
 
 
 async def run_ids(source_chat, message_ids, status_callback, payload_callback=None):
     """Generate File Bot links for an exact, pre-validated set of processed posts."""
     ids = sorted({int(value) for value in (message_ids or []) if int(value) > 0})
     if not ids:
-        raise ValueError("The exact processed message ID list is empty.")
+        raise ValueError("The exact source message ID list is empty.")
     if len(ids) > 10000:
         raise ValueError("Maximum exact source list is 10,000 message IDs.")
-    api_id, api_hash, session, links_channel = _read_settings()
-    client = TelegramClient(StringSession(session), api_id, api_hash)
-    await client.connect()
-    try:
-        if not await client.is_user_authorized():
-            raise RuntimeError("MT_SESSION is not authorized. Regenerate it locally; do not paste it into chat.")
-        return await _run(
-            client, source_chat, ids[0], ids[-1], links_channel,
-            status_callback, payload_callback, exact_ids=ids,
-        )
-    finally:
-        await client.disconnect()
+    return await _run_exclusive(
+        source_chat, ids[0], ids[-1], status_callback, payload_callback,
+        exact_ids=ids,
+    )
