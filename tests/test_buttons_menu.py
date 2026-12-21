@@ -1,3 +1,6 @@
+import unittest
+from unittest.mock import patch
+
 import bot
 
 
@@ -105,4 +108,23 @@ def test_button_mode_toggles_preserve_three_independent_modes(monkeypatch):
     assert draft["buttons_mode"]=="inline"
     assert saved==["rich","ephemeral","rich","inline"]
     assert shown==saved
+
+
+class RichButtonModeToggleTests(unittest.TestCase):
+    def test_three_modes_toggle_without_resetting_rich_to_ephemeral(self):
+        draft = {"id": "draft-toggle-ci", "buttons_mode": "inline", "created_by": 123}
+        saved = []
+        with patch.object(bot, "draft_load", return_value=draft), \
+             patch.object(bot, "draft_save", side_effect=lambda value: saved.append(value["buttons_mode"]) or True), \
+             patch.object(bot, "_builder_preview_refresh"), \
+             patch.object(bot, "buttons_menu"):
+            bot._handle_buttons_mode_toggle(123, 456, 789, "p_buttons_rich_toggle:draft-toggle-ci")
+            self.assertEqual(draft["buttons_mode"], "rich")
+            bot._handle_buttons_mode_toggle(123, 456, 789, "p_buttons_mode_toggle:draft-toggle-ci")
+            self.assertEqual(draft["buttons_mode"], "ephemeral")
+            bot._handle_buttons_mode_toggle(123, 456, 789, "p_buttons_rich_toggle:draft-toggle-ci")
+            self.assertEqual(draft["buttons_mode"], "rich")
+            bot._handle_buttons_mode_toggle(123, 456, 789, "p_buttons_rich_toggle:draft-toggle-ci")
+            self.assertEqual(draft["buttons_mode"], "inline")
+        self.assertEqual(saved, ["rich", "ephemeral", "rich", "inline"])
 
