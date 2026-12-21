@@ -524,3 +524,51 @@ def test_virtual_editor_uses_safe_editable_rich_html_controls():
     assert "function insertHTML(html)" in source
     assert "new URL(url)" in source
 
+
+class RichMessageRegressionTests(unittest.TestCase):
+    def test_markdown_rich_buttons_keep_markdown_payload(self):
+        button = {"text": "Open", "kind": "url", "url": "https://example.com"}
+        with patch.object(bot, "_button_state_sync", return_value=[[button]]), \
+             patch.object(bot, "_button_items_get", return_value=[button]):
+            method, payload = bot._rich_post_payload({
+                "id": "b2_markdown_ci", "title": "Heading",
+                "rich_title_format": "markdown", "rich_title_content": "**Body**",
+                "buttons_mode": "rich", "button_items": [button],
+                "buttons": [[button]], "rich_media": [],
+            }, "-1001234567890")
+        self.assertEqual(method, "sendRichMessage")
+        self.assertIn("markdown", payload["rich_message"])
+        self.assertNotIn("html", payload["rich_message"])
+        self.assertIn("**Body**", payload["rich_message"]["markdown"])
+        self.assertIn("<tg-button-row", payload["rich_message"]["markdown"])
+
+    def test_rich_body_counter_is_replaced(self):
+        method, payload = bot.publish_payload({
+            "id": "b2_count_ci", "title": "Naruto",
+            "rich_title_format": "html", "rich_title_content": "<p>Episode {395count}</p>",
+            "buttons_mode": "inline", "buttons": [[]], "button_items": [],
+            "rich_media": [], "title_count": 0,
+        }, "-1001234567890", count_value=1)
+        self.assertEqual(method, "sendRichMessage")
+        self.assertIn("Episode 395", payload["rich_message"]["html"])
+        self.assertNotIn("{395count}", payload["rich_message"]["html"])
+
+    def test_rich_delivery_edit_never_deletes_existing_message(self):
+        calls = []
+        with patch.object(bot, "tg", side_effect=lambda method, payload: calls.append((method, payload)) or {"ok": True}):
+            result = bot._edit_delivery_message(
+                {"method": "sendRichMessage", "target": "-1001234567890", "message_id": 77},
+                ("sendRichMessage", {"rich_message": {"html": "<p>Updated</p>"}}),
+            )
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "editMessageText")
+        self.assertEqual(calls[0][1]["message_id"], 77)
+        self.assertEqual(calls[0][1]["reply_markup"], {"inline_keyboard": []})
+
+    def test_virtual_editor_html_tools_are_safe_and_editable(self):
+        source = Path("features/rich_editor.html").read_text(encoding="utf-8")
+        self.assertIn('id="applyRawHtml"', source)
+        self.assertIn("walk(child);", source)
+        self.assertNotIn("data-highlight", source)
+        self.assertIn("new URL(url)", source)
