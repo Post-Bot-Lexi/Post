@@ -7799,6 +7799,12 @@ def callback(cq):
 # Optional feature handlers are isolated so one optional module cannot
 # prevent the core bot from starting.
 try:
+    from features import auto as _auto_feature
+except Exception as _auto_import_error:
+    _auto_feature = None
+    print(f"AUTO FEATURE IMPORT ERROR: {_auto_import_error}", flush=True)
+
+try:
     from features import anime as _anime_feature
 except Exception as _anime_import_error:
     _anime_feature = None
@@ -7900,7 +7906,7 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False):
         return {"ok": True, "description": "Superseded workflow cleanup"}
 
     for feature in (_fake_feature, _scan_feature, _forward_feature, _extract_feature, _anime_feature,
-                    _change_feature, _ongoing_feature, _allpromo_feature):
+                    _change_feature, _ongoing_feature, _allpromo_feature, _auto_feature):
         handler = getattr(feature, "handle_message", None) if feature else None
         if not callable(handler):
             continue
@@ -7999,7 +8005,7 @@ def _process_message_impl(msg):
     feature_start_commands = {
         "/caption", "/copy_messages", "/allpromo", "/extract", "/change", "/add_admin",
         "/replace_links", "/details", "/anime", "/fake_buttons",
-        "/ongoing", "/set_ongoing",
+        "/ongoing", "/set_ongoing", "/auto",
     }
     if is_private_admin_input and incoming_command in feature_start_commands:
         command_panel_clear(uid, cid)
@@ -8147,6 +8153,17 @@ def _process_message_impl(msg):
                     tg("sendMessage", {"chat_id": cid, "text": "<i>Could not start /extract. Please try again.</i>", "parse_mode": "HTML"})
                 except Exception:
                     pass
+    # /auto owns its transient input collection and is routed before the legacy pipelines.
+    if _auto_feature and not (is_slash_command and incoming_command in core_panel_commands):
+        try:
+            if _feature_panel_call(_auto_feature, "handle_message", msg, tg, is_admin, ADMIN_IDS):
+                return
+        except Exception as exc:
+            print(f"AUTO FEATURE ERROR uid={uid} chat={cid}: {exc}", flush=True)
+            traceback.print_exc()
+            if incoming_command == "/auto":
+                tg("sendMessage", {"chat_id": cid, "text": "Could not start /auto. Error logged; please retry."})
+                return
     # /anime owns its private multi-post workflow and /cancel handling.
     if _anime_feature and not (is_slash_command and incoming_command in core_panel_commands):
         try:
@@ -9365,6 +9382,7 @@ BOT_COMMANDS = [
     ("settings", "Open the Bot settings"),
     ("change", "Change captions and video covers"),
     ("anime", "Repeated posts and updated links"),
+    ("auto", "Automatic Anime processing"),
     ("ongoing", "Publish a post with a changing button link"),
     ("post", "Create multiple types of posts"),
     ("edit", "Edit Messages in place"),
