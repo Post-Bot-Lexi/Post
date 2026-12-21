@@ -941,6 +941,8 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
     copied = max(0, int(completed_before or 0))
     skipped = missing = ignored = 0
     errors = []
+    delivered_message_ids = []
+    delivered_message_ids = []
     quality_final_stage = max(0, min(3, int(quality_final if quality_final is not None else 3)))
     quality_start_stage = min(quality_final_stage, max(0, int(quality_start or 0)))
     metadata_chat_id = int(metadata_chat_id or destination)
@@ -990,6 +992,7 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
 
         result = None
         dest_mid = 0
+        delivered_mid = 0
         if not (cover_id and video_file and token):
             result = _telegram_with_retry(tg, "copyMessage", {
                 "chat_id": int(destination),
@@ -1006,6 +1009,7 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
                 break
 
             dest_mid = int((result.get("result") or {}).get("message_id") or 0)
+            delivered_mid = dest_mid
             if not dest_mid:
                 skipped += 1
                 errors.append("Source message {}: Telegram returned no destination message ID (stopped here to preserve sequence)".format(source_mid))
@@ -1081,6 +1085,7 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
             if sent and sent.get("ok"):
                 replacement_mid = int((sent.get("result") or {}).get("message_id") or 0)
                 if replacement_mid:
+                    delivered_mid = replacement_mid
                     if dest_mid:
                         deleted = _telegram_with_retry(tg, "deleteMessage", {"chat_id": int(destination), "message_id": dest_mid})
                         if not deleted.get("ok"):
@@ -1123,6 +1128,8 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
                 errors.append("Source message {} poster: source is not a Telegram video message".format(source_mid))
 
         copied += 1
+        if delivered_mid:
+            delivered_message_ids.append(int(delivered_mid))
         if callable(progress_callback):
             try:
                 progress_callback(copied, skipped, source_mid)
@@ -1131,7 +1138,7 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
                 raise
         if stop_after_current:
             break
-    return {"copied": copied, "skipped": skipped, "missing": missing, "ignored": ignored, "errors": errors}
+    return {"copied": copied, "skipped": skipped, "missing": missing, "ignored": ignored, "errors": errors, "message_ids": delivered_message_ids}
 
 
 def _edit_copied_caption(tg, destination, dest_mid, source_message, value, entities, source_mid, errors):
@@ -1168,7 +1175,7 @@ def _edit_copied_caption(tg, destination, dest_mid, source_message, value, entit
     errors.append("Source message {} caption: {}".format(source_mid, str((last or {}).get("description") or "Edit failed")[:120]))
     return False
 
-def _copy_multiple_quality_rounds(tg, uid, state, source_chat, first_id, last_id, destinations, token, source_messages=None):
+def _copy_multiple_quality_rounds(tg, uid, state, source_chat, first_id, last_id, destinations, token, source_messages=None, delivery_callback=None):
     """Consume a NEW source message for every quality output.
 
     One round contains up to one source message per selected quality. All
@@ -1248,6 +1255,10 @@ def _copy_multiple_quality_rounds(tg, uid, state, source_chat, first_id, last_id
                         quality_stage_override=stage,
                         round_count=True,
                     )
+                    if callable(delivery_callback):
+                        for delivered_mid in result.get("message_ids") or []:
+                            delivery_callback(int(destination), int(source_mid), int(delivered_mid), int(stage))
+                    return result
                 except Exception as exc:
                     return {"copied": 0, "skipped": 1, "errors": [str(exc)]}
             # Parallel fan-out across destinations, but source+quality outputs
