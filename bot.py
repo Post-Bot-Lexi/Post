@@ -1070,7 +1070,7 @@ def _private_transient_cleanup_snapshot(chat_id, uid=None, keep_ids=None):
     # Preserve only the active destination panel. Other feature prompts remain
     # transient and are cleaned as before; the shared picker edits this one panel
     # until CONFIRM/CANCEL, so generic cleanup must not delete it mid-selection.
-    for feature in (_forward_feature, _extract_feature, _anime_feature, _change_feature,
+    for feature in (_forward_feature, _extract_feature, _anime_feature, _change_feature, _auto_feature,
                     _scan_feature, _ongoing_feature, _allpromo_feature):
         states = getattr(feature, "_STATES", None) if feature else None
         if not isinstance(states, dict):
@@ -6847,6 +6847,14 @@ def callback(cq):
             print(f"SCAN CALLBACK ERROR uid={uid}: {scan_exc}", flush=True)
             traceback.print_exc()
             return
+    if _auto_feature:
+        try:
+            if _feature_panel_call(_auto_feature, "handle_callback", cq, tg, is_admin, ADMIN_IDS):
+                return
+        except Exception as auto_callback_exc:
+            print(f"AUTO CALLBACK ERROR uid={uid}: {auto_callback_exc}", flush=True)
+            traceback.print_exc()
+            return
     if _change_feature:
         try:
             if _feature_panel_call(_change_feature, "handle_callback", cq, tg, is_admin, ADMIN_IDS):
@@ -7829,6 +7837,16 @@ except Exception as _change_import_error:
     print(f"CHANGE FEATURE IMPORT ERROR: {_change_import_error}", flush=True)
 
 try:
+    from features import auto as _auto_feature
+    _auto_feature.set_caption_engine(
+        _caption_parse_input, _caption_build_formats, _caption_html_escape,
+        _CAPTION_FAKE_BUTTONS,
+    )
+except Exception as _auto_import_error:
+    _auto_feature = None
+    print(f"AUTO FEATURE IMPORT ERROR: {_auto_import_error}", flush=True)
+
+try:
     from features import addadmin as _addadmin_feature
 except Exception as _addadmin_import_error:
     _addadmin_feature = None
@@ -7900,7 +7918,7 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False):
         return {"ok": True, "description": "Superseded workflow cleanup"}
 
     for feature in (_fake_feature, _scan_feature, _forward_feature, _extract_feature, _anime_feature,
-                    _change_feature, _ongoing_feature, _allpromo_feature):
+                    _change_feature, _auto_feature, _ongoing_feature, _allpromo_feature):
         handler = getattr(feature, "handle_message", None) if feature else None
         if not callable(handler):
             continue
@@ -7982,7 +8000,7 @@ def _process_message_impl(msg):
     if is_private_admin_input and not is_slash_command:
         _schedule_private_transient_cleanup(cid, uid)
     current_state = _session(uid)
-    if is_private_admin_input and is_slash_command:
+    if is_private_admin_input and is_slash_command and incoming_command != "/auto":
         # Dismiss Details' native request keyboard before cancellation clears its
         # session; otherwise the later check no longer knows it was active.
         if current_state.get("flow") == "details" and incoming_command != "/details":
@@ -7997,7 +8015,7 @@ def _process_message_impl(msg):
     # Feature commands replace the previous command screen with their own
     # prompt. Clear the old panel, but do not create a redundant intro/Back panel.
     feature_start_commands = {
-        "/caption", "/copy_messages", "/allpromo", "/extract", "/change", "/add_admin",
+        "/caption", "/copy_messages", "/allpromo", "/extract", "/change", "/auto", "/add_admin",
         "/replace_links", "/details", "/anime", "/fake_buttons",
         "/ongoing", "/set_ongoing",
     }
@@ -8145,6 +8163,20 @@ def _process_message_impl(msg):
             if is_slash_command and incoming_command == "/extract":
                 try:
                     tg("sendMessage", {"chat_id": cid, "text": "<i>Could not start /extract. Please try again.</i>", "parse_mode": "HTML"})
+                except Exception:
+                    pass
+    # /auto owns the complete Anime publishing pipeline; route it before the
+    # legacy /anime and /change handlers so source messages stay with the job.
+    if _auto_feature and not (is_slash_command and incoming_command in core_panel_commands):
+        try:
+            if _feature_panel_call(_auto_feature, "handle_message", msg, tg, is_admin, ADMIN_IDS):
+                return
+        except Exception as auto_exc:
+            print(f"AUTO FEATURE ERROR uid={uid} chat={cid}: {auto_exc}", flush=True)
+            traceback.print_exc()
+            if incoming_command == "/auto":
+                try:
+                    tg("sendMessage", {"chat_id": cid, "text": "Could not start /auto. The error was logged; please try again."})
                 except Exception:
                     pass
     # /anime owns its private multi-post workflow and /cancel handling.
@@ -9865,6 +9897,12 @@ def _initialize_background_services():
             _change_feature.recover_queued_tasks(tg, is_admin, ADMIN_IDS)
     except Exception as exc:
         print(f"CHANGE QUEUE RECOVERY ERROR: {type(exc).__name__}: {exc}", flush=True)
+        traceback.print_exc()
+    try:
+        if _auto_feature and hasattr(_auto_feature, "recover_pending"):
+            _auto_feature.recover_pending(tg, is_admin, ADMIN_IDS)
+    except Exception as exc:
+        print(f"AUTO QUEUE RECOVERY ERROR: {type(exc).__name__}: {exc}", flush=True)
         traceback.print_exc()
 
 

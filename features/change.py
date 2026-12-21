@@ -942,7 +942,6 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
     skipped = missing = ignored = 0
     errors = []
     delivered_message_ids = []
-    delivered_message_ids = []
     quality_final_stage = max(0, min(3, int(quality_final if quality_final is not None else 3)))
     quality_start_stage = min(quality_final_stage, max(0, int(quality_start or 0)))
     metadata_chat_id = int(metadata_chat_id or destination)
@@ -1246,7 +1245,7 @@ def _copy_multiple_quality_rounds(tg, uid, state, source_chat, first_id, last_id
             def _deliver_quality_output(destination):
                 _check_process_cancelled()
                 try:
-                    return _copy_change_range(
+                    result = _copy_change_range(
                         tg, source_chat, source_mid, source_mid, int(destination),
                         state.get("caption"), state.get("entities") or [], base_count,
                         token=token, cover_id=state.get("cover_id"), metadata_chat_id=uid,
