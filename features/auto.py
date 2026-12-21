@@ -162,20 +162,24 @@ def _get_item(job_id, key):
         return None
 
 
-def _find_items(job_id, query=None, sort=None):
+def _iter_items(job_id, query=None, sort=None):
     _, items = _collections()
     if items is None:
-        return []
+        return
     criteria = {"job_id": str(job_id)}
     criteria.update(query or {})
     try:
         cursor = items.find(criteria)
         if sort:
             cursor = cursor.sort(sort)
-        return list(cursor)
+        for record in cursor:
+            yield record
     except Exception as exc:
         print(f"AUTO TEMP ITEM QUERY ERROR job={job_id}: {exc}", flush=True)
-        return []
+
+
+def _find_items(job_id, query=None, sort=None):
+    return list(_iter_items(job_id, query, sort) or [])
 
 
 def _cleanup_job(uid, job_id):
@@ -251,14 +255,24 @@ def _episode_display(value, episode):
 
 def _quality(value):
     text = _normalise(value)
+    field = re.search(r"\bquality\s*[:：=\-]\s*([^\n|]+)", text, re.I)
+    candidates = field.group(1) if field else text
+    patterns = [
+        (r"(?<![a-z0-9])(?:2160p|4k)(?![a-z0-9])", "4k"),
+        (r"(?<![a-z0-9])1080p(?![a-z0-9])", "1080"),
+        (r"(?<![a-z0-9])720p(?![a-z0-9])", "720"),
+        (r"(?<![a-z0-9])480p(?![a-z0-9])", "480"),
+    ]
+    if field:
+        patterns.extend([
+            (r"(?<![a-z0-9])(?:uhd|ultra\s*hd)(?![a-z0-9])", "4k"),
+            (r"(?<![a-z0-9])(?:fhd|full\s*hd)(?![a-z0-9])", "1080"),
+            (r"(?<![a-z0-9])(?:hd|high\s*definition)(?![a-z0-9])", "720"),
+            (r"(?<![a-z0-9])(?:sd|standard\s*definition)(?![a-z0-9])", "480"),
+        ])
     found = set()
-    for pattern, quality in (
-        (r"(?<![a-z0-9])(?:2160p|4k|uhd|ultra\s*hd)(?![a-z0-9])", "4k"),
-        (r"(?<![a-z0-9])(?:1080p|fhd|full\s*hd)(?![a-z0-9])", "1080"),
-        (r"(?<![a-z0-9])(?:720p|hd|high\s*definition)(?![a-z0-9])", "720"),
-        (r"(?<![a-z0-9])(?:480p|sd|standard\s*definition)(?![a-z0-9])", "480"),
-    ):
-        if re.search(pattern, text, re.I):
+    for pattern, quality in patterns:
+        if re.search(pattern, candidates, re.I):
             found.add(quality)
     return next(iter(found)) if len(found) == 1 else None
 
@@ -691,6 +705,22 @@ def _scan_range(tg, job):
         return False
     first_episode = int(first_item["episode"])
     last_episode = int(last_item["episode"])
+    out_of_range = [
+        int(item.get("episode") or 0)
+        for item in _iter_items(job["job_id"], {"kind": "source"})
+        if int(item.get("episode") or 0) < first_episode
+        or int(item.get("episode") or 0) > last_episode
+    ]
+    if out_of_range:
+        job["step"] = "scan_failed"
+        job["last_error"] = (
+            "Source range contains episode numbers outside its First/Last boundaries: "
+            + ", ".join(map(str, sorted(set(out_of_range))[:20]))
+        )
+        _save_job(job)
+        _panel(tg, job, "AUTO · SCAN BLOCKED\n\n" + job["last_error"],
+               [[{"text": "CANCEL", "callback_data": "auto:cancel"}]])
+        return False
     if last_episode < first_episode:
         raise RuntimeError("Last Episode number is smaller than First Episode number.")
     if last_episode - first_episode + 1 > 10000:
@@ -839,13 +869,12 @@ def _run_change(tg, job):
                 "bot_messages": [int(job.get("panel_message_id") or 0)] if job.get("panel_message_id") else [],
             }
 
+            checkpoint_failed = {"value": False}
             def delivered(destination, original_id, output_id, delivered_stage):
                 _check_cancel(uid)
                 if not _mark_processed(job, destination, original_id, output_id, quality):
-                    raise RuntimeError(
-                        "MongoDB could not checkpoint a delivered /change output. "
-                        "The task is paused to prevent automatic duplicate delivery."
-                    )
+                    checkpoint_failed["value"] = True
+                    raise RuntimeError("MongoDB could not checkpoint a delivered /change output.")
 
             report = change._copy_multiple_quality_rounds(
                 tg,
@@ -859,6 +888,20 @@ def _run_change(tg, job):
                 source_messages=[copy.deepcopy(source_item["message"])],
                 delivery_callback=delivered,
             )
+            if checkpoint_failed["value"]:
+                job["step"] = "change_uncertain"
+                job["last_error"] = (
+                    "A processed video may already exist in the /change destination, "
+                    "but its temporary Message ID checkpoint failed. Automatic replay is blocked."
+                )
+                _save_job(job)
+                _panel(
+                    tg, job,
+                    "AUTO · CHANGE DELIVERY CHECK REQUIRED\n\n" + job["last_error"] +
+                    "\nCheck the latest destination messages before cancelling this job.",
+                    [[{"text": "CANCEL TEMPORARY JOB", "callback_data": "auto:cancel"}]],
+                )
+                return False
             remaining = [
                 destination for destination in missing_destinations
                 if not _get_item(job["job_id"], _processed_key(job["job_id"], source_id, destination))
@@ -903,11 +946,10 @@ def _processed_ids_for_filebots(job, source_destination):
 
 
 def _map_filebot_payloads(job, expected_total):
-    payloads = _find_items(job["job_id"], {"kind": "filebot"})
-    if len(payloads) != int(expected_total):
-        raise RuntimeError("File Bot returned {}/{} link messages.".format(len(payloads), expected_total))
+    payload_count = 0
     seen = set()
-    for record in payloads:
+    for record in _iter_items(job["job_id"], {"kind": "filebot"}):
+        payload_count += 1
         payload = record.get("payload") or {}
         for url, metadata in anime._bulk_extract_links(payload):
             episode = anime._bulk_detect_episode(metadata)
@@ -938,6 +980,8 @@ def _map_filebot_payloads(job, expected_total):
         for episode in range(int(job["first_episode"]), int(job["last_episode"]) + 1)
         for quality in _EXPECTED_QUALITIES
     }
+    if payload_count != int(expected_total):
+        raise RuntimeError("File Bot returned {}/{} link messages.".format(payload_count, expected_total))
     missing = sorted(expected - seen)
     if missing:
         preview = ", ".join("Episode {} {}".format(ep, quality) for ep, quality in missing[:30])
@@ -1207,7 +1251,7 @@ def _run_job(tg, job):
         print(f"AUTO PIPELINE ERROR uid={uid} job={job.get('job_id')}: {type(exc).__name__}: {exc}", flush=True)
         job["last_error"] = "{}: {}".format(type(exc).__name__, exc)[:2200]
         _save_job(job)
-        if job.get("step") in {"filebots_started", "filebots_interrupted", "delivery_uncertain"}:
+        if job.get("step") in {"change_uncertain", "filebots_started", "filebots_interrupted", "delivery_uncertain"}:
             rows = [[{"text": "CANCEL TEMPORARY JOB", "callback_data": "auto:cancel"}]]
         else:
             rows = [
@@ -1450,7 +1494,7 @@ def handle_callback(cq, tg, is_admin, admin_ids):
         _panel(tg, job, "Forward one missing Episode/Quality video from the same source channel. Bot will identify the Episode and Quality automatically.")
         return True
     if data == "auto:resume":
-        if job.get("step") in {"filebots_started", "filebots_interrupted", "delivery_uncertain"}:
+        if job.get("step") in {"change_uncertain", "filebots_started", "filebots_interrupted", "delivery_uncertain"}:
             _panel(
                 tg, job,
                 "Automatic resume is blocked at this stage to prevent duplicate File Bot storage or duplicate posts.\nCheck the last operation, then Cancel this temporary job if it must be restarted.",
@@ -1481,7 +1525,7 @@ def recover_pending(tg, is_admin, admin_ids):
         if not job:
             continue
         _STATES[int(uid)] = str(job.get("job_id") or job.get("_id"))
-        if job.get("step") in {"filebots_started", "filebots_interrupted", "delivery_uncertain"}:
+        if job.get("step") in {"change_uncertain", "filebots_started", "filebots_interrupted", "delivery_uncertain"}:
             rows = [[{"text": "CANCEL TEMPORARY JOB", "callback_data": "auto:cancel"}]]
             note = (
                 "The last stage may already have stored files or sent a message. "

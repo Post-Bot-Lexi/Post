@@ -815,6 +815,41 @@ class ChangeRangeAndCoverInputTests(unittest.TestCase):
         self.assertEqual(ignored, 1)
         self.assertFalse(errors)
 
+    def test_range_returns_exact_destination_message_ids_for_auto_handoff(self):
+        def fake_tg(method, payload):
+            if method == "forwardMessage":
+                return {"ok": True, "result": {"message_id": 700 + payload["message_id"], "video": {"file_id": "source"}}}
+            if method == "copyMessage":
+                return {"ok": True, "result": {"message_id": 9000 + payload["message_id"]}}
+            return {"ok": True}
+        result = change._copy_change_range(
+            fake_tg, -100123, 10, 12, -100456, None, [], 0,
+        )
+        self.assertEqual(result["message_ids"], [9010, 9011, 9012])
+
+    def test_multiple_quality_range_reports_each_exact_output_id_to_auto(self):
+        callbacks = []
+        def fake_tg(method, payload):
+            if method == "copyMessage":
+                return {"ok": True, "result": {"message_id": 5000 + payload["message_id"]}}
+            return {"ok": True}
+        state = {
+            "caption": None, "entities": [], "quality_start": 0, "quality_final": 0,
+            "count": 0,
+        }
+        def record(destination, source_id, output_id, stage):
+            callbacks.append((destination, source_id, output_id, stage))
+        report = change._copy_multiple_quality_rounds(
+            fake_tg, 12345, state, -100123, 10, 10, [-100456], "token",
+            source_messages=[{
+                "message_id": 10, "_change_source_message_id": 10,
+                "video": {"file_id": "source-video"},
+            }],
+            delivery_callback=record,
+        )
+        self.assertEqual(callbacks, [(-100456, 10, 5010, 0)])
+        self.assertIn("Total deliveries: 1", report)
+
     def test_range_continues_in_exact_ascending_order_when_all_messages_exist(self):
         calls = []
         def fake_tg(method, payload):
