@@ -6,6 +6,8 @@ import json
 import time
 from urllib.parse import urlencode
 
+from pathlib import Path
+
 import bot
 
 
@@ -511,4 +513,14 @@ def test_rich_delivery_edit_uses_edit_message_text_without_deleting_original(mon
     assert calls[0][1]["message_id"]==77
     assert calls[0][1]["rich_message"]=={"html":"<p>Updated</p>"}
     assert calls[0][1]["reply_markup"]=={"inline_keyboard":[]}
+
+
+def test_virtual_editor_uses_safe_editable_rich_html_controls():
+    source = Path("features/rich_editor.html").read_text(encoding="utf-8")
+    assert 'id="applyRawHtml"' in source
+    assert "function sanitizeMarkup(" in source
+    assert "walk(child);" in source
+    assert "data-highlight" not in source
+    assert "function insertHTML(html)" in source
+    assert "new URL(url)" in source
 
