@@ -192,7 +192,7 @@ async def _wait_generation(client, bot, expected, started_at, links_channel):
     raise TimeoutError(f"{bot}: generation did not report {expected}/{expected} completion")
 
 
-async def _run(client, source_chat, first_id, last_id, links_channel, status_callback, payload_callback=None):
+async def _run(client, source_chat, first_id, last_id, links_channel, status_callback, payload_callback=None, exact_ids=None):
     if first_id <= 0 or last_id < first_id:
         raise ValueError("The source message range is invalid.")
     if last_id - first_id + 1 > 10000:
@@ -201,13 +201,40 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
     source = await client.get_entity(source_chat)
     messages = []
     source_metadata = {}
-    async for message in client.iter_messages(
-        source, min_id=first_id - 1, max_id=last_id + 1, reverse=True
-    ):
-        if first_id <= int(message.id) <= last_id and not _is_service_or_empty(message):
-            source_id = int(message.id)
-            messages.append(source_id)
-            source_metadata[source_id] = _message_text(message)[:1024]
+    if exact_ids is not None:
+        wanted_ids = sorted({int(value) for value in exact_ids if int(value) > 0})
+        if not wanted_ids:
+            raise ValueError("The exact source message ID list is empty.")
+        if len(wanted_ids) > 10000:
+            raise ValueError("Maximum exact source list is 10,000 message IDs.")
+        # Fetch bounded batches so large episode seasons do not accumulate
+        # Telegram Message objects in memory. Keep only the IDs and captions
+        # needed by the helper-bot mapper.
+        for offset in range(0, len(wanted_ids), 50):
+            batch = wanted_ids[offset:offset + 50]
+            fetched = await client.get_messages(source, ids=batch)
+            if fetched is None:
+                fetched = []
+            elif not isinstance(fetched, (list, tuple)):
+                fetched = [fetched]
+            by_id = {int(item.id): item for item in fetched if item is not None and getattr(item, "id", None)}
+            missing = [value for value in batch if value not in by_id]
+            if missing:
+                raise RuntimeError("Processed source messages are no longer accessible: " + ", ".join(map(str, missing[:20])))
+            for source_id in batch:
+                message = by_id[source_id]
+                if _is_service_or_empty(message):
+                    raise RuntimeError("Processed source message {} has no media or content.".format(source_id))
+                messages.append(source_id)
+                source_metadata[source_id] = _message_text(message)[:1024]
+    else:
+        async for message in client.iter_messages(
+            source, min_id=first_id - 1, max_id=last_id + 1, reverse=True
+        ):
+            if first_id <= int(message.id) <= last_id and not _is_service_or_empty(message):
+                source_id = int(message.id)
+                messages.append(source_id)
+                source_metadata[source_id] = _message_text(message)[:1024]
     if not messages:
         raise RuntimeError("No usable messages were found in the selected source range.")
 
@@ -352,6 +379,27 @@ async def run_range(source_chat, first_id, last_id, status_callback, payload_cal
         return await _run(
             client, source_chat, int(first_id), int(last_id), links_channel,
             status_callback, payload_callback,
+        )
+    finally:
+        await client.disconnect()
+
+
+async def run_ids(source_chat, message_ids, status_callback, payload_callback=None):
+    """Generate File Bot links for an exact, pre-validated set of processed posts."""
+    ids = sorted({int(value) for value in (message_ids or []) if int(value) > 0})
+    if not ids:
+        raise ValueError("The exact processed message ID list is empty.")
+    if len(ids) > 10000:
+        raise ValueError("Maximum exact source list is 10,000 message IDs.")
+    api_id, api_hash, session, links_channel = _read_settings()
+    client = TelegramClient(StringSession(session), api_id, api_hash)
+    await client.connect()
+    try:
+        if not await client.is_user_authorized():
+            raise RuntimeError("MT_SESSION is not authorized. Regenerate it locally; do not paste it into chat.")
+        return await _run(
+            client, source_chat, ids[0], ids[-1], links_channel,
+            status_callback, payload_callback, exact_ids=ids,
         )
     finally:
         await client.disconnect()
