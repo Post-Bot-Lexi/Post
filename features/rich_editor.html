@@ -95,7 +95,7 @@ function sanitizeMarkup(markup,useTelegramMedia=false){
  };
  const blocked=new Set(['SCRIPT','STYLE','IFRAME','OBJECT','EMBED','SVG','LINK','META','BASE','TEMPLATE']);
  const mediaTags=new Set(['IMG','VIDEO','AUDIO','TG-DOCUMENT']);
- const blockTags=new Set(['P','DIV','H1','H2','H3','H4','H5','H6','PRE','HR','UL','OL','BLOCKQUOTE','ASIDE','TABLE','DETAILS','FIGURE','TG-COLLAGE','TG-SLIDESHOW','TG-MAP','TG-MATH-BLOCK','TG-BUTTON-ROW','FOOTER']);
+ const blockTags=new Set(['P','DIV','H1','H2','H3','H4','H5','H6','PRE','HR','UL','OL','BLOCKQUOTE','ASIDE','TABLE','DETAILS','FIGURE','IMG','VIDEO','AUDIO','TG-DOCUMENT','TG-COLLAGE','TG-SLIDESHOW','TG-MAP','TG-MATH-BLOCK','TG-BUTTON-ROW','FOOTER']);
  const validMediaSource=value=>{
   const src=String(value||'').trim();
   if(/^https?:\/\//i.test(src)){
