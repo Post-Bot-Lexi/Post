@@ -86,3 +86,23 @@ def test_post_button_url_rejects_non_web_schemes_and_non_urls():
 def test_post_button_link_input_accepts_bare_domains_and_normalizes():
     assert bot._extract_post_url("please use www.example.com/a?b=1 thanks") == "https://www.example.com/a?b=1"
     assert bot._extract_post_url("t.me/LexiAnimeFinderBot/hindiofficialanimes") == "https://t.me/LexiAnimeFinderBot/hindiofficialanimes"
+
+
+def test_button_mode_toggles_preserve_three_independent_modes(monkeypatch):
+    draft = {"id": "draft-toggle", "buttons_mode": "inline", "created_by": 123}
+    saved, shown = [], []
+    monkeypatch.setattr(bot, "draft_load", lambda pid, uid: draft)
+    monkeypatch.setattr(bot, "draft_save", lambda value: saved.append(value["buttons_mode"]) or True)
+    monkeypatch.setattr(bot, "_builder_preview_refresh", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bot, "buttons_menu", lambda chat_id, mid, value: shown.append(value["buttons_mode"]))
+    bot._handle_buttons_mode_toggle(123,456,789,"p_buttons_rich_toggle:draft-toggle")
+    assert draft["buttons_mode"]=="rich"
+    bot._handle_buttons_mode_toggle(123,456,789,"p_buttons_mode_toggle:draft-toggle")
+    assert draft["buttons_mode"]=="ephemeral"
+    bot._handle_buttons_mode_toggle(123,456,789,"p_buttons_rich_toggle:draft-toggle")
+    assert draft["buttons_mode"]=="rich"
+    bot._handle_buttons_mode_toggle(123,456,789,"p_buttons_rich_toggle:draft-toggle")
+    assert draft["buttons_mode"]=="inline"
+    assert saved==["rich","ephemeral","rich","inline"]
+    assert shown==saved
+
