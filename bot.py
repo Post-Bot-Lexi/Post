@@ -7909,7 +7909,7 @@ if _scan_feature:
         print(f"SCAN FEATURE STORAGE/RETRY SETUP ERROR: {_scan_keyboard_error}", flush=True)
 
 
-def _cancel_user_feature_workflows(uid, chat_id=None, notify=False):
+def _cancel_user_feature_workflows(uid, chat_id=None, notify=False, skip_auto=False):
     """Clear every feature's transient state before a different command starts."""
     uid = int(uid or 0)
     synthetic = {
@@ -7931,6 +7931,8 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False):
 
     for feature in (_fake_feature, _scan_feature, _forward_feature, _extract_feature, _anime_feature,
                     _change_feature, _auto_feature, _ongoing_feature, _allpromo_feature):
+        if skip_auto and feature is _auto_feature:
+            continue
         handler = getattr(feature, "handle_message", None) if feature else None
         if not callable(handler):
             continue
@@ -8012,7 +8014,7 @@ def _process_message_impl(msg):
     if is_private_admin_input and not is_slash_command:
         _schedule_private_transient_cleanup(cid, uid)
     current_state = _session(uid)
-    if is_private_admin_input and is_slash_command and incoming_command != "/auto":
+    if is_private_admin_input and is_slash_command:
         # Dismiss Details' native request keyboard before cancellation clears its
         # session; otherwise the later check no longer knows it was active.
         if current_state.get("flow") == "details" and incoming_command != "/details":
@@ -8022,7 +8024,11 @@ def _process_message_impl(msg):
         # finalize the collected messages. All other slash commands supersede
         # the current workflow and must clear its transient state first.
         if incoming_command != "/done":
-            _cancel_user_feature_workflows(uid, cid, notify=(incoming_command in {"/cancel", "/stop"}))
+            _cancel_user_feature_workflows(
+                uid, cid,
+                notify=(incoming_command in {"/cancel", "/stop"}),
+                skip_auto=(incoming_command == "/auto"),
+            )
             current_state = {}
     # Feature commands replace the previous command screen with their own
     # prompt. Clear the old panel, but do not create a redundant intro/Back panel.

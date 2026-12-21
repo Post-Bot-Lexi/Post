@@ -262,16 +262,23 @@ def _episode_display(value, episode):
 
 
 def _quality(value):
-    text = _normalise(value)
-    field = re.search(r"\bquality\s*[:：=\-]\s*([^\n|]+)", text, re.I)
-    candidates = field.group(1) if field else text
+    raw = _plain_font(value)
+    # Inspect the actual labelled line before normalising whitespace. The
+    # Audio field may legitimately contain "HD" and must not become 720p.
+    fields = re.findall(
+        r"(?im)^\s*quality\s*[:：=\-]\s*([^\r\n|]+)",
+        raw,
+    )
+    if len(fields) > 1:
+        return None
+    candidates = _normalise(fields[0]) if fields else _normalise(raw)
     patterns = [
         (r"(?<![a-z0-9])(?:2160p|4k)(?![a-z0-9])", "4k"),
         (r"(?<![a-z0-9])1080p(?![a-z0-9])", "1080"),
         (r"(?<![a-z0-9])720p(?![a-z0-9])", "720"),
         (r"(?<![a-z0-9])480p(?![a-z0-9])", "480"),
     ]
-    if field:
+    if fields:
         patterns.extend([
             (r"(?<![a-z0-9])(?:uhd|ultra\s*hd)(?![a-z0-9])", "4k"),
             (r"(?<![a-z0-9])(?:fhd|full\s*hd)(?![a-z0-9])", "1080"),
@@ -287,12 +294,15 @@ def _quality(value):
 
 def _season_number(value):
     text = _normalise(value)
-    match = re.search(
+    patterns = (
         r"\bseason\s*(?:(?:number|no\.?)\s*)?[:#=\-]?\s*(\d{1,3})\b",
-        text,
-        re.I,
+        r"\bs(\d{1,3})\s*e\s*\d{1,4}\b",
     )
-    return int(match.group(1)) if match else None
+    for pattern in patterns:
+        match = re.search(pattern, text, re.I)
+        if match:
+            return int(match.group(1))
+    return None
 
 
 def _anime_name(value):

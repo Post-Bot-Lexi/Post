@@ -14,9 +14,11 @@ class AutoMetadataTests(unittest.TestCase):
 
     def test_quality_parser_prefers_quality_field_and_rejects_ambiguity(self):
         self.assertEqual(auto._quality("Audio: HD Audio\nQuality: 480p [SD]"), "480")
+        self.assertEqual(auto._quality("Audio: HD Audio\nQuality: HD"), "720")
         self.assertEqual(auto._quality("Quality: 720p [HD]"), "720")
         self.assertEqual(auto._quality("Quality: 1080p [FHD]"), "1080")
         self.assertIsNone(auto._quality("Quality: 480p / 720p / 1080p"))
+        self.assertIsNone(auto._quality("Quality: 720p\nQuality: 1080p"))
 
     def test_missing_season_is_not_a_source_validation_error(self):
         job = {
@@ -49,6 +51,10 @@ class AutoMetadataTests(unittest.TestCase):
             "message": {"video": {"file_id": "video-file"}},
         }
         self.assertIn("Season mismatch", auto._validate_source_metadata(job, analysed))
+
+    def test_season_s01e395_shorthand_is_supported(self):
+        self.assertEqual(auto._season_number("S01E395"), 1)
+        self.assertEqual(auto._season_number("s06e002"), 6)
 
     def test_season_one_and_zero_one_are_equivalent(self):
         job = {
