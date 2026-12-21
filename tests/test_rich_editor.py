@@ -475,3 +475,40 @@ class EphemeralButtonTests(unittest.TestCase):
         with patch.object(bot, "tg", return_value={"ok": True, "result": {"type": "channel"}}):
             self.assertIn("only in groups and supergroups", bot._ephemeral_destination_error("-1001234567890"))
 
+
+def test_rich_markdown_buttons_preserve_markdown_format(monkeypatch):
+    button={"text":"Open","kind":"url","url":"https://example.com"}
+    monkeypatch.setattr(bot,"_button_state_sync",lambda draft:[[button]])
+    monkeypatch.setattr(bot,"_button_items_get",lambda draft:[button])
+    draft={"id":"b2_markdown_buttons","title":"Post title","rich_title_format":"markdown",
+           "rich_title_content":"**Body**","buttons_mode":"rich","button_items":[button],
+           "buttons":[[button]],"rich_media":[]}
+    method,payload=bot._rich_post_payload(draft,"-1001234567890")
+    assert method=="sendRichMessage"
+    assert "markdown" in payload["rich_message"] and "html" not in payload["rich_message"]
+    assert "**Body**" in payload["rich_message"]["markdown"]
+    assert '<tg-button type="url" url="https://example.com">Open</tg-button>' in payload["rich_message"]["markdown"]
+
+
+def test_rich_message_count_variables_are_replaced_in_body():
+    draft={"id":"b2_rich_count","title":"Naruto Shippuden","rich_title_format":"html",
+           "rich_title_content":"<p>Episode {395count}</p>","buttons_mode":"inline",
+           "button_items":[],"buttons":[[]],"rich_media":[],"title_count":0}
+    method,payload=bot.publish_payload(draft,"-1001234567890",count_value=1)
+    assert method=="sendRichMessage"
+    assert "Episode 395" in payload["rich_message"]["html"]
+    assert "{395count}" not in payload["rich_message"]["html"]
+
+
+def test_rich_delivery_edit_uses_edit_message_text_without_deleting_original(monkeypatch):
+    calls=[]
+    monkeypatch.setattr(bot,"tg",lambda method,payload:calls.append((method,payload)) or {"ok":True})
+    result=bot._edit_delivery_message(
+        {"method":"sendRichMessage","target":"-1001234567890","message_id":77},
+        ("sendRichMessage",{"chat_id":"-1001234567890","rich_message":{"html":"<p>Updated</p>"}}))
+    assert result["ok"] is True and len(calls)==1
+    assert calls[0][0]=="editMessageText"
+    assert calls[0][1]["message_id"]==77
+    assert calls[0][1]["rich_message"]=={"html":"<p>Updated</p>"}
+    assert calls[0][1]["reply_markup"]=={"inline_keyboard":[]}
+
