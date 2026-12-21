@@ -1704,6 +1704,18 @@ def _caption_build_formats(parsed):
     )
     return [format1, format2, format3]
 
+
+def _caption_build_season_message(parsed):
+    """Canonical plain Season/Movie starter used by /caption and /auto."""
+    label = "𝐌ᴏᴠɪᴇ:" if parsed.get("is_movie") else "𝐒ᴇᴀsᴏɴ:"
+    return "<b><i>" + label + " " + _caption_html_escape(parsed.get("season_display") or parsed.get("season") or "") + "</i></b>"
+
+
+def _caption_build_episode_message(count_token="{0count}"):
+    """Canonical Episode counter message used between /caption formats 2 and 3."""
+    return "<b><i>Episode " + str(count_token) + "</i></b>"
+
+
 _CAPTION_FAKE_BUTTONS = {
     "inline_keyboard": [
         [
@@ -1796,7 +1808,7 @@ def _caption_deliver(chat_id, parsed, media):
         # Place the episode counter between Format 2 and Format 3, not after
         # all three formats. This preserves the requested post sequence.
         if index == 2:
-            episode_result = _caption_tg_retry("sendMessage", {"chat_id": _CAPTION_DESTINATION, "text": "<b><i>Episode {0count}</i></b>", "parse_mode": "HTML"})
+            episode_result = _caption_tg_retry("sendMessage", {"chat_id": _CAPTION_DESTINATION, "text": _caption_build_episode_message(), "parse_mode": "HTML"})
             if not episode_result.get("ok"):
                 description = str(episode_result.get("description") or "Episode counter delivery failed")
                 return False, f"Formats 1 and 2 sent, but episode counter failed: {description}. Format 3 stopped."
@@ -1829,8 +1841,7 @@ def _caption_feature_handle(msg, uid, chat_id):
     if media and media.get("type") != "photo":
         send(chat_id, "Only a photo attachment is supported for this caption workflow. Please resend as an image.")
         return True
-    season_label = "𝐌ᴏᴠɪᴇ:" if parsed["is_movie"] else "𝐒ᴇᴀsᴏɴ:"
-    _caption_tg_retry("sendMessage", {"chat_id": _CAPTION_DESTINATION, "text": "<b><i>" + season_label + " " + _caption_html_escape(parsed["season_display"]) + "</i></b>", "parse_mode": "HTML"})
+    _caption_tg_retry("sendMessage", {"chat_id": _CAPTION_DESTINATION, "text": _caption_build_season_message(parsed), "parse_mode": "HTML"})
     try:
         ok, result_text = _caption_deliver(chat_id, parsed, media)
     except Exception as caption_delivery_exc:
@@ -7840,7 +7851,8 @@ try:
     from features import auto as _auto_feature
     _auto_feature.set_caption_engine(
         _caption_parse_input, _caption_build_formats, _caption_html_escape,
-        _CAPTION_FAKE_BUTTONS,
+        _CAPTION_FAKE_BUTTONS, _caption_build_season_message,
+        _caption_build_episode_message,
     )
 except Exception as _auto_import_error:
     _auto_feature = None

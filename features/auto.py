@@ -43,6 +43,8 @@ _CAPTION_PARSE = None
 _CAPTION_BUILD = None
 _CAPTION_ESCAPE = None
 _CAPTION_BUTTONS = None
+_CAPTION_SEASON_BUILDER = None
+_CAPTION_EPISODE_BUILDER = None
 
 
 class _AutoCancelled(BaseException):
@@ -53,13 +55,19 @@ class _AutoUncertainDelivery(Exception):
     pass
 
 
-def set_caption_engine(parse_input, build_formats, html_escape, fake_buttons=None):
-    """Inject the exact /caption functions and button layout from bot.py."""
+def set_caption_engine(
+    parse_input, build_formats, html_escape, fake_buttons=None,
+    season_builder=None, episode_builder=None,
+):
+    """Inject the exact /caption builders and button layout from bot.py."""
     global _CAPTION_PARSE, _CAPTION_BUILD, _CAPTION_ESCAPE, _CAPTION_BUTTONS
+    global _CAPTION_SEASON_BUILDER, _CAPTION_EPISODE_BUILDER
     _CAPTION_PARSE = parse_input if callable(parse_input) else None
     _CAPTION_BUILD = build_formats if callable(build_formats) else None
     _CAPTION_ESCAPE = html_escape if callable(html_escape) else None
     _CAPTION_BUTTONS = copy.deepcopy(fake_buttons) if isinstance(fake_buttons, dict) else None
+    _CAPTION_SEASON_BUILDER = season_builder if callable(season_builder) else None
+    _CAPTION_EPISODE_BUILDER = episode_builder if callable(episode_builder) else None
 
 
 def _collections():
@@ -499,7 +507,10 @@ def _html_to_entities(value):
 
 
 def _caption_artifacts(job):
-    if not (_CAPTION_PARSE and _CAPTION_BUILD and _CAPTION_ESCAPE):
+    if not (
+        _CAPTION_PARSE and _CAPTION_BUILD and _CAPTION_ESCAPE
+        and _CAPTION_SEASON_BUILDER and _CAPTION_EPISODE_BUILDER
+    ):
         raise RuntimeError("/caption format engine was not registered by bot.py.")
     parsed = job.get("parsed_details") or {}
     formats = _CAPTION_BUILD(parsed)
@@ -508,8 +519,8 @@ def _caption_artifacts(job):
     token = "{{{}count}}".format(str(job.get("first_episode_display") or job.get("first_episode")))
     change_html = str(formats[1]).replace("{0count}", token)
     anime_html = str(formats[2]).replace("{0count}", token)
-    episode_html = "<b><i>Episode " + token + "</i></b>"
-    season_html = "<b><i>𝐒ᴇᴀsᴏɴ: " + _CAPTION_ESCAPE(_season_display(job)) + "</i></b>"
+    episode_html = _CAPTION_EPISODE_BUILDER(token)
+    season_html = _CAPTION_SEASON_BUILDER(parsed)
     change_text, change_entities = _html_to_entities(change_html)
     anime_text, anime_entities = _html_to_entities(anime_html)
     episode_text, episode_entities = _html_to_entities(episode_html)
@@ -633,6 +644,7 @@ def _scan_range(tg, job):
     _panel(tg, job, "AUTO · SCANNING\nChecking every source message in ascending order…")
     issues = []
     ignored = 0
+    source_count = 0
     batch_size = 16
     for batch_start in range(start_id, end_id + 1, batch_size):
         _check_cancel(uid)
@@ -665,13 +677,14 @@ def _scan_range(tg, job):
                 continue
             if not _store_source(job, analysed):
                 raise RuntimeError("MongoDB could not save scanned source message {}.".format(source_id))
+            source_count += 1
         job["scan_done"] = min(end_id - start_id + 1, batch_start + len(batch) - start_id)
         if not _save_job(job):
             raise RuntimeError("MongoDB could not save scan progress.")
         if job["scan_done"] % 64 < batch_size or job["scan_done"] == job["scan_total"]:
             _panel(tg, job, "AUTO · SCANNING\nScanned {}/{} source IDs.\nVideos found: {}\nNon-video/deleted messages ignored: {}".format(
                 job["scan_done"], job["scan_total"],
-                len(_find_items(job["job_id"], {"kind": "source"})), ignored,
+                source_count, ignored,
             ))
     if issues:
         job["step"] = "scan_failed"

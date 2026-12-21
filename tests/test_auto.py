@@ -77,7 +77,11 @@ class AutoCaptionEntityTests(unittest.TestCase):
 
     def test_caption_artifacts_use_injected_caption_builder_and_episode_token(self):
         parsed = {"season": "01", "season_display": "01"}
-        original = (auto._CAPTION_PARSE, auto._CAPTION_BUILD, auto._CAPTION_ESCAPE, auto._CAPTION_BUTTONS)
+        original = (
+            auto._CAPTION_PARSE, auto._CAPTION_BUILD, auto._CAPTION_ESCAPE,
+            auto._CAPTION_BUTTONS, auto._CAPTION_SEASON_BUILDER,
+            auto._CAPTION_EPISODE_BUILDER,
+        )
         try:
             auto.set_caption_engine(
                 lambda raw: (parsed, None),
@@ -88,6 +92,8 @@ class AutoCaptionEntityTests(unittest.TestCase):
                 ],
                 lambda value: str(value),
                 {"inline_keyboard": []},
+                lambda parsed: "<b><i>Season: " + str(parsed["season_display"]) + "</i></b>",
+                lambda token: "<b><i>Episode " + str(token) + "</i></b>",
             )
             job = {
                 "parsed_details": parsed,
