@@ -120,6 +120,14 @@ class ButtonModeTests(unittest.TestCase):
             self.assertIn("<video ",bot.publish_payload(draft,123)[1]["rich_message"]["html"])
             self.assertFalse(bot._embed_block('javascript:alert(1)'))
 
+    def test_channel_private_alert(self):
+        cq={"id":"q","data":"ep:x","from":{"id":45},"message":{"chat":{"id":-100123,"type":"channel"}}}
+        action=dict(text="Open",kind="url",url="https://example.com/qa")
+        with patch.object(bot,"_ephemeral_button_action_load",return_value=action), patch.object(bot,"answer") as ack, patch.object(bot,"_content_tg",return_value=dict(ok=True)) as send:
+            bot._handle_ephemeral_button_callback(cq)
+            ack.assert_called_once_with("q",action["url"],True)
+            self.assertEqual(send.call_args.args[1]["ephemeral_message_parameters"]["receiver_user_id"],45)
+
     def test_channel_ephemeral_recipient(self):
         cq=dict(id="query",data="ep:token",message={"chat":{"id":-100123,"type":"channel"}})
         cq["from"]={"id":42}
@@ -167,7 +175,7 @@ class ButtonModeTests(unittest.TestCase):
             body = send.call_args.args[1]
             self.assertEqual(body["reply_markup"]["inline_keyboard"][0][0]["copy_text"]["text"],"Hidden")
             self.assertEqual(body["ephemeral_message_parameters"],{"callback_query_id":"query"})
-            ack.assert_called_once_with("query")
+            ack.assert_called_once_with("query","Hidden",True)
 
     def test_embed_positions_and_link_preview(self):
         draft = dict(title="😀 A\nB\nC",embed_url="https://example.org/photo.jpg",
