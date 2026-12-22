@@ -175,7 +175,7 @@ class ButtonModeTests(unittest.TestCase):
             body = send.call_args.args[1]
             self.assertEqual(body["reply_markup"]["inline_keyboard"][0][0]["copy_text"]["text"],"Hidden")
             self.assertEqual(body["ephemeral_message_parameters"],{"callback_query_id":"query"})
-            ack.assert_called_once_with("query")
+            ack.assert_called_once_with("query","Hidden",True)
 
     def test_embed_positions_and_link_preview(self):
         draft = dict(title="😀 A\nB\nC",embed_url="https://example.org/photo.jpg",
