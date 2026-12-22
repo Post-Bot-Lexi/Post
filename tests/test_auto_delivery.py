@@ -54,9 +54,9 @@ class AutoDeliveryTests(unittest.TestCase):
         for label, expected in (("Full HD", "1080"), ("480p [FHD]", None), ("480p | 720p", None),
                                 ("720p [HD]", "720"), ("1080p [FHD]", "1080")):
             self.assertEqual(auto._quality("Audio: HD Audio\n➥ 𝐐ᴜᴀʟɪᴛʏ: " + label), expected)
-        self.assertEqual(auto._anime_name("➥ 𝐄ᴘɪsᴏᴅᴇ: 12\n➥ 𝐐ᴜᴀʟɪᴛʏ: 480p"), "")
         post = auto._analyse_message({"video": {"file_id": "file", "width": 1280, "height": 720},
-                                      "caption": "Episode 1\nQuality: 480p"}, 10)
+                                      "caption": "Unrelated Title\nEpisode 1\nQuality: 480p"}, 10)
+        self.assertNotIn("anime_name", post)
         self.assertIn("resolution", auto._validate_source_metadata(self.job, post))
 
     def test_unverified_send_blocks_replay(self):
