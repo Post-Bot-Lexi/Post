@@ -1431,7 +1431,21 @@ def _run_change_task_queue(uid, tg, is_admin, admin_ids):
                     edit_payload["reply_markup"] = {"inline_keyboard": []}
                     edit_payload["chat_id"] = int(uid)
                     edit_payload["message_id"] = int(report["message_id"])
-                    return tg("editMessageText", edit_payload)
+                    result = tg("editMessageText", edit_payload)
+                    # A later command may have retired this saved task's old DM.
+                    # Never send a duplicate after a timeout or flood limit.
+                    if not result.get("ok") and "message to edit not found" in str(result.get("description", "")).lower():
+                        edit_payload.pop("message_id")
+                        edit_payload.pop("reply_markup")
+                        result = tg("sendMessage", edit_payload)
+                        new_mid = int((result.get("result") or {}).get("message_id") or 0)
+                        if result.get("ok") and new_mid:
+                            report["message_id"] = new_mid
+                            task.update(change_report_message_id=new_mid, progress_message_id=new_mid,
+                                        bot_messages=[new_mid])
+                            if not _queue_update_task(uid, task):
+                                raise _ChangeQueueCheckpointFailed("Could not store the new report message.")
+                    return result
                 return tg(method, payload)
             if task.get("change_report_completed"):
                 if not _queue_pop(uid, task["change_task_id"]):
@@ -1635,8 +1649,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     recovery_notice = ""
                     if head.get("change_report_message_id"):
                         recovery_notice = (
-                            " The head task has a saved processing report from an interrupted run. "
-                            "Inspect it before Start: retrying the source range may repeat messages already delivered."
+                            " This task has a saved report. If delivery was interrupted, "
+                            "inspect it before Start. Retrying the source range may repeat messages already delivered."
                         )
                     state = {
                         "step": "queue_confirm",

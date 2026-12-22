@@ -407,6 +407,7 @@ def tg(method, payload=None):
             raise _ProcessCancelled()
     payload = dict(payload or {})
     payload.pop("_bypass_active_panel_router", None)
+    payload.pop("_new_task_report", None)
     success = payload.pop("_ui_success", None)
     try:
         cid = int(payload.get("chat_id") or 0)
@@ -1477,6 +1478,7 @@ def _feature_panel_call(feature, method_name, *args):
                     return {"ok": True, "result": True}
                 markup = payload.get("reply_markup") or {}
                 if (method == "sendMessage" and not markup.get("keyboard")
+                        and not payload.get("_new_task_report") and not getattr(TG_LOCAL, "opening_feature", False)
                         and payload.get("text") not in {"", "\u2063"}):
                     method = "editMessageText"
                     payload = dict(payload, message_id=report_id)

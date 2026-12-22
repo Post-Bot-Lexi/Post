@@ -299,6 +299,7 @@ class TaskMessages(ChatHarness):
                 self.stack.enter_context(patch.object(mod, name, _MemoryCollection()))
         self.stack.enter_context(patch.object(change, "_bot_admin_check", return_value=(True, "")))
         self.stack.enter_context(patch.object(forward, "_bot_admin_check", return_value=(True, "")))
+        self.stack.enter_context(patch.object(forward, "_delete_transient_async", forward._delete))
         self.stack.enter_context(patch.object(auto, "_validate_configuration", return_value={}))
         self.stack.enter_context(patch.object(auto, "_CAPTION_PARSE", return_value=({"season": "01", "title": "Sample"}, None)))
         self.stack.enter_context(patch.object(auto, "_CAPTION_BUILD", return_value=[]))
@@ -400,3 +401,72 @@ class TaskMessages(ChatHarness):
         self.assertEqual(self.copy.tasks(self.uid),[])
         self.assertEqual([p["message_id"] for m,p in self.calls if "✨ Complete" in p.get("text","")], [401,last])
         self.check_controls()
+
+    def test_real_dispatch_keeps_task_ids_and_removes_picker(self):
+        def update(idx, text):
+            msg = {"message_id": idx, "text": text, "chat": self.chat, "from": {"id": self.uid}}
+            bot._process_update(bot._prepare_queued_update({"message": msg}))
+
+        with patch.object(bot, "_owner_processing_begin", return_value=None):
+            update(1, "/copy_message")
+            self.assertEqual(self.last, 402)
+            self.forward(2, 20)
+            update(3, "Confirm")
+            self.assertNotIn(self.uid, bot.PICKER_ANCHORS)
+            update(4, "test input")
+            update(5, "/done")
+            self.assertEqual([t["mid"] for t in self.copy.tasks(self.uid)], [401])
+            self.check_controls()
+            calls_before = len(self.calls)
+            update(6, "/cancel")
+            self.assertEqual(self.copy.tasks(self.uid), [])
+            calls = self.calls[calls_before:]
+            self.assertIn("cancelled", calls[0][1]["text"])
+            self.assertTrue(any(401 in p.get("message_ids", []) for m,p in calls))
+
+    def test_copy_interrupted_does_not_replay_or_advance(self):
+        state = self._destination()
+        for i in (10, 20):
+            self.message(i, text="QA input")
+            self.message(i+1, text="/done")
+        first, second = self.copy.tasks(self.uid)
+        with patch.object(self.forwarder, "_send_range", return_value=(0, [{"ok":False, "error":"timeout"}])) as send_range:
+            self.tap(second["mid"], "copyq:start:" + state["token"])
+            state["worker"].join(3)
+            self.assertEqual(state["step"], "review")
+            self.assertEqual([t["status"] for t in self.copy.tasks(self.uid)], ["review", "queued"])
+            self.assertTrue(any(p.get("message_id")==first["mid"] and "Paused" in p.get("text","") for m,p in self.calls))
+            self.message(30, text="/copy_messages")
+            self.tap(second["mid"], "copyq:start:" + second["_id"])
+            self.assertEqual(send_range.call_count, 1)
+            self.message(31, text="/cancel")
+            self.assertEqual(self.copy.tasks(self.uid), [])
+
+    def test_anime_saves_and_reopens_another_task_without_replacing_the_first(self):
+        self.message(1, text="/anime")
+        self.tap(401, "animeT:starter:none")
+        self.message(3, text="QA post")
+        state = self.anime._STATES[self.uid]
+        self.anime._anime_queue_save_task(bot.tg, self.uid, state)
+        self.assertEqual(self.anime._anime_queue_count(self.uid), 1)
+        self.tap(401, "animeT:queue:no-starters")
+        state = self.anime._STATES[self.uid]
+        self.assertEqual(self.anime._anime_process_message_id(state), 402)
+        self.assertEqual(self.anime._anime_process_message_id(self.anime._anime_queue_peek(self.uid)), 401)
+        self.assertFalse(any(m=="deleteMessage" and p.get("message_id")==401 for m,p in self.calls))
+        self.check_controls()
+
+    def test_anime_replaces_a_missing_report_but_never_on_timeout(self):
+        self.message(1, text="/anime")
+        state = self.anime._STATES[self.uid]
+        original = self.telegram
+        for description, expected in (("Read timed out", 401), ("Bad Request: message to edit not found", 402)):
+            def transport(method, payload):
+                if method == "editMessageText":
+                    return {"ok": False, "description": description}
+                return original(method, payload)
+            with patch.object(bot, "_telegram_request", side_effect=transport):
+                self.anime._anime_process_panel_edit(bot.tg, self.uid, state, "Task report")
+            self.assertEqual(self.last, expected)
+            self.assertEqual(self.anime._anime_process_message_id(state), expected)
+        self.assertNotIn("_new_task_report", self.calls[-1][1])

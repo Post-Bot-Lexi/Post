@@ -671,6 +671,19 @@ def _anime_process_panel_edit(tg, uid, state, text, reply_markup=None):
         "text": str(text),
         "reply_markup": reply_markup or {"inline_keyboard": []},
     })
+    if not result.get("ok") and "message to edit not found" in str(result.get("description") or "").lower():
+        payload = {"chat_id": int(uid), "text": str(text), "_new_task_report": True}
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        result = tg("sendMessage", payload)
+        if result.get("ok"):
+            mid = int(result["result"]["message_id"])
+            for key in ("animeT_process_message_id", "animeT_details_message_id", "animeT_status_message_id",
+                        "range_panel_id", "animeT_panel_id", "anime_posts_panel_id", "animeT_queue_panel_id"):
+                state[key] = mid
+            state["prompt_ids"] = [mid]
+            _persist_state(uid, state)
+            return True
     if not result.get("ok") and "message is not modified" not in str(result.get("description") or "").lower():
         print(f"ANIME PROCESS PANEL EDIT ERROR uid={uid} message_id={message_id}: {result}", flush=True)
         return False
@@ -1295,6 +1308,7 @@ def _send_prompt(tg, uid, state, text, done=False, done_cancel=True, done_label=
             return result
         if not result.get("ok") and "message to edit not found" in description:
             payload.pop("message_id", None)
+            payload["_new_task_report"] = True
             state.pop("anime_posts_panel_id", None)
             state.pop("animeT_panel_id", None)
             result = tg("sendMessage", payload)
@@ -1306,6 +1320,8 @@ def _send_prompt(tg, uid, state, text, done=False, done_cancel=True, done_label=
             state["anime_posts_panel_id"] = mid
             state["animeT_panel_id"] = mid
             state["animeT_process_message_id"] = mid
+            if not panel_id or mid != panel_id:
+                _persist_state(uid, state)
         if mid and mid not in state.setdefault("prompt_ids", []):
             state["prompt_ids"].append(mid)
     else:
@@ -4160,7 +4176,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     if recovered_head is None:
                         tg("sendMessage", {"chat_id": uid, "text": "MongoDB could not load the first saved /anime process. The queue is unchanged; check MongoDB and retry."})
                         return True
-                    restored_panel_id = _anime_process_message_id(recovered_head)
+                    # Reopening via a command needs a fresh reply before old IDs retire.
+                    restored_panel_id = 0
                     restored_state = {
                         "step": "queue_confirm",
                         "mode": "single",
