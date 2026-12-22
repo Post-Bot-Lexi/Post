@@ -420,7 +420,7 @@ def tg(method, payload=None):
         cid = 0
     private = cid > 0 and (cid in ADMIN_IDS or cid == getattr(TG_LOCAL, "private_uid", None))
     ui = (private and method not in {"copyMessage", "copyMessages", "forwardMessage", "forwardMessages"}
-          and not getattr(TG_LOCAL, "content", False) and not payload.get("ephemeral_message_parameters"))
+          and not getattr(TG_LOCAL, "content", False))
     task = getattr(TG_LOCAL, "task_chat", None) == cid and ui
     feature = getattr(TG_LOCAL, "panel_prompt_mode", False) and not task
     pending = getattr(TG_LOCAL, "pending_command", None)
@@ -3433,7 +3433,7 @@ def new_draft(uid):
         "embed_style": "inside", "embed_position": "bottom",
         "buttons": [[]],
         "button_items": [],
-        "buttons_mode": "inline",
+        "buttons_mode": "inline", "buttons_position": "bottom",
         "button_row_formats": [1],
         "button_row_explicit": [False],
         "button_format": None,
@@ -3555,7 +3555,7 @@ _TEMPLATE_FIELDS = (
     "embed_url", "embed_style", "embed_position", "embed_size",
     "title", "title_entities", "rich_title_format", "rich_title_content",
     "rich_title_title_html", "rich_is_rtl", "rich_media", "media_items", "media", "button_items", "buttons",
-    "button_row_formats", "button_row_explicit", "button_format", "buttons_mode",
+    "button_row_formats", "button_row_explicit", "button_format", "buttons_mode", "buttons_position",
 )
 
 
@@ -3614,7 +3614,7 @@ def _template_apply(draft, uid, template_id):
         snapshot=rows[0].get("data") or {}
         if not isinstance(snapshot,dict):
             return False
-        draft.update(embed_url="", embed_style="inside", embed_position="bottom", embed_size="large")
+        draft.update(embed_url="", embed_style="inside", embed_position="bottom", embed_size="large", buttons_position="bottom")
         for key in _TEMPLATE_FIELDS:
             if key in snapshot:
                 draft[key]=copy.deepcopy(snapshot[key])
@@ -4165,8 +4165,13 @@ def post_style_menu(chat_id,mid,d):
     return edit(chat_id,mid,text,rows)
 
 
+def _has_rich_buttons(d):
+    return d.get("buttons_mode") == "rich" and bool(_button_items_get(d))
+
+
 def _link_embed(d):
     return bool(d.get("embed_url") and d.get("embed_style") == "link"
+                and not _has_rich_buttons(d)
                 and d.get("rich_title_format") not in ("html", "markdown"))
 
 
@@ -4470,9 +4475,38 @@ def button_format_menu(chat_id,mid,d,ri=0):
     text="BUTTON ROW\n━━━━━━━━━━━━━━━━━━\n\nCurrent: "+_button_row_label(current)+". Choose the layout for row "+str(ri+1)+"."
     return edit(chat_id,mid,text,rows)
 
+def _buttons_position(d):
+    pos = d.get("buttons_position", "bottom")
+    if pos in ("top", "bottom"):
+        return pos
+    if pos in ("before", "after") and d.get("embed_url"):
+        return pos
+    if isinstance(pos, int) and not d.get("rich_title_format") and 0 < pos <= str(d.get("title") or "").count("\n"):
+        return pos
+    return "bottom"
+
+
+def _position_buttons(d, action):
+    if not _has_rich_buttons(d):
+        return False
+    if action in ("top", "bottom") or (action in ("before", "after") and d.get("embed_url")):
+        d["buttons_position"] = action
+    elif action in ("up", "down") and not d.get("rich_title_format"):
+        lines = str(d.get("title") or "").count("\n") + 1
+        pos = _buttons_position(d)
+        if pos in ("before", "after"):
+            pos = d.get("embed_position", "bottom")
+        index = pos if isinstance(pos, int) else (0 if pos == "top" else lines)
+        index = min(index, lines) + (-1 if action == "up" else 1)
+        d["buttons_position"] = "top" if index <= 0 else "bottom" if index >= lines else index
+    else:
+        return False
+    return True
+
+
 def buttons_menu(chat_id,mid,d):
     mode=str(d.get("buttons_mode") or "inline").lower()
-    if mode not in {"inline","ephemeral"}:
+    if mode not in {"inline","rich"}:
         d["buttons_mode"]="inline";d["updated_at"]=time.time();draft_save(d);mode="inline"
     _builder_preview_refresh(int(d.get("created_by") or 0),chat_id,d)
     _button_state_sync(d);items=_button_items_get(d);rows=[]
@@ -4488,16 +4522,28 @@ def buttons_menu(chat_id,mid,d):
     mode=str(d.get("buttons_mode") or "inline").lower()
     rows.insert(0,[btn("Add Button",f"p_btn_add:{d['id']}",emoji_key="5226945370684140473"),btn("Import Buttons",f"p_btn_import:{d['id']}",emoji_key="5436275698664759373")])
     rows.append([btn("Button Layout",f"p_button_format:{d['id']}",emoji_key="5436275698664759373")])
-    rows.append([btn("Ephemeral Buttons" if mode=="ephemeral" else "Inline Buttons",
-                     f"p_buttons_mode_toggle:{d['id']}",style="success" if mode=="ephemeral" else "primary")])
+    rows.append([btn("Rich Buttons" if mode=="rich" else "Inline Buttons",
+                     f"p_buttons_mode_toggle:{d['id']}",style="success" if mode=="rich" else "primary")])
+    if mode == "rich" and items:
+        pos = _buttons_position(d)
+        def place(label, action):
+            return btn(label, f"p_btn_pos:{d['id']}:{action}", style="success" if pos==action else "primary")
+        rows.append([place("Top","top"),place("Bottom","bottom")])
+        if not d.get("rich_title_format") and "\n" in str(d.get("title") or ""):
+            rows.append([place("Move Up","up"),place("Move Down","down")])
+        if d.get("embed_url"):
+            rows.append([place("Before Image","before"),place("After Image","after")])
     rows.append([btn("Style",f"p_all_color:{d['id']}",emoji_key="5925001822572908226")])
     rows.append([btn("Back",f"p_open:{d['id']}",emoji_key="5469735272017043817",style="primary")])
-    mode_label="Ephemeral" if mode=="ephemeral" else "Inline"
+    mode_label="Rich" if mode=="rich" else "Inline"
     page_text=_page_text("buttons_menu",**{"Button Rows":len(d.get("button_row_formats") or [1]),"Button Count":len(items)})+"\n\nMode: <b>"+mode_label+"</b>"
-    if mode=="ephemeral":
-        page_text+="\n\nTap a button on the post preview to see a private reply. Tap Ephemeral Buttons to switch to Inline."
+    if mode=="rich":
+        page_text+="\nTap Rich Buttons to switch to Inline."
+        if items:
+            label = {"before":"Before image","after":"After image","top":"Top","bottom":"Bottom"}.get(pos,f"After line {pos}")
+            page_text+="\nPosition: <b>"+label+"</b>"
     else:
-        page_text+="\n\nPreview buttons open links or copy text directly. Tap Inline Buttons to switch to Ephemeral."
+        page_text+="\nTap Inline Buttons to place buttons inside the post."
     return edit(chat_id,mid,page_text,rows)
 
 def button_settings_menu(chat_id,mid,d,i):
@@ -4507,15 +4553,6 @@ def button_settings_menu(chat_id,mid,d,i):
     destination=("Copy: <code>"+_html_escape(str(b.get("copy_text") or "Not set"))+"</code>" if kind=="copy" else "Link: <code>"+_html_escape(str(b.get("url") or "Not set"))+"</code>" if kind=="url" else "Type: <code>Callback</code>")
     ref=f"i:{int(i)}";text="BUTTON SETTINGS\n━━━━━━━━━━━━━━━━━━\n\nText: "+button_text+"\n"+destination+"\nStyle: <code>"+_html_escape(str(b.get("style") or "normal"))+"</code>"
     rows=[[btn("Text",f"p_btn_text:{d['id']}:{ref}",emoji_key="5334673106202010226")],[btn("Link",f"p_btn_link:{d['id']}:{ref}",emoji_key="5375129357373165375"),btn("Copy",f"p_btn_copy:{d['id']}:{ref}",emoji_key="5377844313575150051")]]
-    if str(d.get("buttons_mode") or "inline").lower()=="ephemeral":
-        response=str(b.get("response_text") or "").strip()
-        text+="\nEphemeral response: <code>"+_html_escape((response[:90] if response else "Not set"))+"</code>"
-        response_format=str(b.get("response_format") or "plain").lower()
-        rows.append([btn("Response",f"p_btn_response:{d['id']}:{ref}",emoji_key="5334673106202010226")])
-        rows.append([btn("Response Format: "+response_format.upper(),f"p_btn_response_format:{d['id']}:{ref}",emoji_key="5436275698664759373")])
-        replace_original=bool(b.get("replace_callback_query_message"))
-        text+="\nReplace original message: <b>"+("ON" if replace_original else "OFF")+"</b>"
-        rows.append([btn("Replace Original: "+("ON" if replace_original else "OFF"),f"p_btn_ephemeral_replace:{d['id']}:{ref}",emoji_key="5960714428394507968")])
     rows.extend([[btn("Style",f"p_btn_color:{d['id']}:{ref}",emoji_key="5431456208487716895")],[btn("Remove",f"p_btn_remove:{d['id']}:{ref}",style="danger",emoji_key="5465665476971471368")],[btn("Back",f"p_buttons:{d['id']}",emoji_key="5469735272017043817",style="primary")]])
     return edit(chat_id,mid,text,rows)
 
@@ -5096,7 +5133,8 @@ def _rich_buttons_html(d,preview=False):
                 attrs.extend(['type="callback_data"','data="'+_rich_attr_escape(value)+'"'])
             else:continue
             if style in {"primary","success","danger"} or (style=="link" and kind=="callback"):attrs.append('style="'+style+'"')
-            buttons.append("<tg-button "+" ".join(attrs)+">"+_html_escape(label)+"</tg-button>")
+            icons = "".join(f'<tg-emoji emoji-id="{eid}">⭐</tg-emoji>' for eid in _button_custom_emoji_ids(item))
+            buttons.append("<tg-button "+" ".join(attrs)+">"+icons+_html_escape(label)+"</tg-button>")
         for start in range(0,len(buttons),8):
             chunk=buttons[start:start+8]
             if chunk:rendered.append('<tg-button-row align="left">'+"".join(chunk)+"</tg-button-row>")
@@ -5118,7 +5156,7 @@ def _embed_block(url):
     return f'<img src="{src}"/>'
 
 
-def _embedded_title(d, middle=""):
+def _embedded_title(d, inserts=None):
     from aiogram.types import MessageEntity
     from aiogram.utils.text_decorations import html_decoration
     title = str(d.get("title") or "")
@@ -5134,10 +5172,12 @@ def _embedded_title(d, middle=""):
             if hi > lo:
                 entities.append(MessageEntity.model_validate(dict(entity, offset=lo-left, length=hi-lo)))
         return "<p>" + html_decoration.unparse(title[start:end], entities).replace("\n", "<br/>") + "</p>"
-    if middle:
-        cut = [m.start() for m in re.finditer("\n", title)][d["embed_position"] - 1]
-        return paragraph(0, cut) + middle + paragraph(cut+1, len(title))
-    return paragraph(0, len(title))
+    parts, start = [], 0
+    for line, match in enumerate(re.finditer("\n", title), 1):
+        if inserts and line in inserts:
+            parts.extend([paragraph(start, match.start()), inserts[line]])
+            start = match.end()
+    return "".join(parts) + paragraph(start, len(title))
 
 
 
@@ -5151,34 +5191,40 @@ def _rich_post_payload(d,chat_id,preview=False,count_value=None):
     position = d.get("embed_position", "bottom")
     if d.get("embed_url") and not embed:
         return None
-    if embed and fmt not in {"html","markdown"}:
-        middle = isinstance(position, int) and 0 < position <= str(d.get("title") or "").count("\n")
-        fmt, content, title, title_html = "html", _embedded_title(d, embed if middle else ""), "", ""
-        if middle:
-            embed = ""
-
-    rich_buttons=mode=="rich" and bool(_button_items_get(d))
-    if fmt not in {"html","markdown"} and not rich_buttons:return None
-    if (not content.strip() and not title and not title_html and not rich_buttons and not embed) or _media_items_get(d) or bool((d.get("edit_target") or {}).get("has_media")):return None
-    if rich_buttons:
-        embedded_buttons=_rich_buttons_html(d,preview=preview)
-        if not embedded_buttons:return None
-        keyboard=[]
-        if fmt not in {"html","markdown"}:fmt="html"
-    elif mode=="ephemeral":
-        keyboard=_build_ephemeral_keyboard([list(row or []) for row in (d.get("buttons") or [])],preview=preview)
-        if keyboard is None:return None
-    else:keyboard=build_published_keyboard([list(row or []) for row in (d.get("buttons") or [])],d.get("button_format"))
-    heading="<h1>"+title_html+"</h1>" if title_html else ("<h1>"+_html_escape(title)+"</h1>" if title else "")
-    if heading:content=heading+content
+    rich_buttons = _has_rich_buttons(d)
+    if fmt not in {"html","markdown"} and not rich_buttons and not embed:
+        return None
+    if _media_items_get(d) or (d.get("edit_target") or {}).get("has_media"):
+        return None
+    buttons = _rich_buttons_html(d,preview=preview) if rich_buttons else ""
+    if rich_buttons and not buttons:
+        return None
+    keyboard = [] if rich_buttons else build_published_keyboard(d.get("buttons") or [],d.get("button_format"))
+    if embed and d.get("embed_style") == "link":
+        embed += '<p><a href="' + html_lib.escape(d["embed_url"], quote=True) + '">Open media</a></p>'
+    slot = _buttons_position(d)
+    if slot in ("before","after"):
+        embed = buttons + embed if slot=="before" else embed + buttons
+        buttons = ""
+    if fmt not in {"html","markdown"}:
+        inserts = {}
+        if isinstance(position,int) and 0 < position <= title.count("\n"):
+            inserts[position], embed = embed, ""
+        if isinstance(slot,int):
+            inserts[slot] = inserts.get(slot,"") + buttons
+            buttons = ""
+        fmt, content = "html", _embedded_title(d, inserts)
+    else:
+        heading="<h1>"+title_html+"</h1>" if title_html else ("<h1>"+_html_escape(title)+"</h1>" if title else "")
+        content = heading + content
     count_template=_post_count_template(d)
     if count_value is None:count_value=_post_count_next_value(count_template,d.get("title_count") or 0)
     if count_value is not None:content,_=_replace_post_count(content,[],count_value)
-    if embed:
-        if d.get("embed_style") == "link":
-            embed += '<p><a href="' + html_lib.escape(d["embed_url"], quote=True) + '">Open media</a></p>'
-        content = (embed + "\n\n" + content).rstrip() if position == "top" else (content + "\n\n" + embed).lstrip()
-    if rich_buttons:content=content+"\n"+embedded_buttons
+    for block, where in ((embed, position), (buttons, slot)):
+        if block:
+            content = block+"\n\n"+content if where=="top" else content+"\n\n"+block
+    if not content.strip():
+        return None
     if len(content.encode("utf-8"))>32768 or fmt not in {"html","markdown"}:return None
     rich_message={"html":content} if fmt=="html" else {"markdown":content}
     used_media_ids=set(re.findall(r"tg://(?:photo|video|document|audio)\?id=([A-Za-z0-9_-]{1,64})",content))
@@ -5191,7 +5237,7 @@ def _rich_post_payload(d,chat_id,preview=False,count_value=None):
     if rich_media:rich_message["media"]=rich_media
     if d.get("rich_is_rtl"):rich_message["is_rtl"]=True
     payload={"chat_id":chat_id,"rich_message":rich_message}
-    if keyboard:payload["reply_markup"]=kb(keyboard) if mode=="ephemeral" else {"inline_keyboard":keyboard}
+    if keyboard:payload["reply_markup"]={"inline_keyboard":keyboard}
     return "sendRichMessage",payload
 
 def _post_count_template(d):
@@ -5305,12 +5351,7 @@ def publish_payload(d, chat_id=None, count_value=None, preview=False):
     for item in all_items[rendered_count:]:
         if isinstance(item, dict):
             render_rows.append([copy.deepcopy(item)])
-    mode=str(d.get("buttons_mode") or "inline").lower()
-    if mode=="ephemeral":
-        markup=_build_ephemeral_keyboard(render_rows,preview=preview)
-        if markup is None:return None
-    else:
-        markup=build_published_keyboard(render_rows, d.get("button_format"))
+    markup=build_published_keyboard(render_rows, d.get("button_format"))
     if media:
         layout = _media_layout(d)
         # Telegram albums support up to 10 items per group. Keep every item in
@@ -5377,167 +5418,6 @@ def publish_payload(d, chat_id=None, count_value=None, preview=False):
     if markup:
         data["reply_markup"] = kb(markup)
     return "sendMessage", data
-
-
-# Preview actions are short-lived and never persisted as published buttons.
-_EP_PREVIEWS = {}
-_EP_LOCK = threading.Lock()
-_EP_SALT = uuid.uuid4().bytes
-
-
-def _preview_action(button):
-    encoded = json.dumps(button, sort_keys=True, default=str).encode()
-    token = "preview_" + hashlib.sha256(_EP_SALT + encoded).hexdigest()[:32]
-    with _EP_LOCK:
-        _EP_PREVIEWS.pop(token, None)
-        _EP_PREVIEWS[token] = copy.deepcopy(button)
-        if len(_EP_PREVIEWS) > 2048:
-            _EP_PREVIEWS.pop(next(iter(_EP_PREVIEWS)))
-    return token
-
-
-
-def _ephemeral_button_action_store(token,button):
-    if not supabase:
-        return False
-    try:
-        saved={key:copy.deepcopy(button.get(key)) for key in ("text","kind","url","copy_text","data","response_text","response_format","replace_callback_query_message","style","custom_emoji_id","custom_emoji_ids") if key in button}
-        supabase.raw_db["b2_ephemeral_button_actions"].update_one(
-            {"_id":str(token)},
-            {"$set":{"token":str(token),"button":saved,"created_at":datetime.now(timezone.utc)}},
-            upsert=True,
-        )
-        return True
-    except Exception as exc:
-        print(f"EPHEMERAL BUTTON STORE ERROR: {type(exc).__name__}",flush=True)
-        return False
-
-
-def _ephemeral_button_action_load(token):
-    if token.startswith("preview_"):
-        with _EP_LOCK:
-            return copy.deepcopy(_EP_PREVIEWS.get(token))
-    if not supabase:
-        return None
-    try:
-        record=supabase.raw_db["b2_ephemeral_button_actions"].find_one({"_id":str(token)})
-        button=record.get("button") if isinstance(record,dict) else None
-        return copy.deepcopy(button) if isinstance(button,dict) else None
-    except Exception as exc:
-        print(f"EPHEMERAL BUTTON LOAD ERROR: {type(exc).__name__}",flush=True)
-        return None
-
-
-def _build_ephemeral_keyboard(rows,preview=False):
-    """Build public callback triggers whose replies are private ephemeral messages."""
-    out=[]
-    for row in rows or []:
-        clean=[]
-        for button in row or []:
-            if not isinstance(button,dict) or not button.get("text"):
-                continue
-            label=str(button.get("text") or "Button")[:64]
-            if preview:
-                callback_data="ep:"+_preview_action(button)
-            else:
-                token=uuid.uuid4().hex[:24]
-                if not _ephemeral_button_action_store(token,button):
-                    return None
-                callback_data="ep:"+token
-            item={"text":label,"callback_data":callback_data,"_preserve_button_content":True}
-            ids=_button_custom_emoji_ids(button)
-            if ids and str(ids[0]).isdigit():
-                item["icon_custom_emoji_id"]=str(ids[0])
-            if button.get("style") in {"success","primary","danger"}:
-                item["style"]=button["style"]
-            clean.append(item)
-        if clean:
-            out.append(clean)
-    return out
-
-
-def _handle_ephemeral_button_callback(cq):
-    callback_id=str(cq.get("id") or "")
-    token=str(cq.get("data") or "")[3:]
-    message=cq.get("message") or {}
-    chat=message.get("chat") or {}
-    chat_id=chat.get("id")
-    chat_type=str(chat.get("type") or "")
-    if chat.get("is_direct_messages") or chat_type not in {"group","supergroup","private","channel"}:
-        answer(callback_id,"Ephemeral buttons are unavailable in channel direct messages.",True)
-        return
-    button=_ephemeral_button_action_load(token)
-    if not button:
-        answer(callback_id,"This button is no longer available.",True)
-        return
-    label=str(button.get("text") or "Continue")[:64]
-    kind=str(button.get("kind") or "callback").lower()
-    custom_response=str(button.get("response_text") or "").strip()[:4096]
-    response=custom_response
-    response_format=str(button.get("response_format") or "plain").lower()
-    markup=[]
-    if kind=="url":
-        url=str(button.get("url") or "").strip()
-        if _normalise_post_url(url):
-            response=response or "Open the link below."
-            markup=[[{"text":label,"url":url[:2048]}]]
-    elif kind=="copy":
-        value=str(button.get("copy_text") or "").strip()
-        if 1<=len(value)<=256:
-            response=response or "Copy the text below."
-            markup=[[{"text":label,"copy_text":{"text":value}}]]
-    else:
-        response=response or ("You selected: "+label)
-    ephemeral_parameters={"callback_query_id":callback_id}
-    actor = (cq.get("from") or {}).get("id")
-    if chat_type == "channel" and actor and not button.get("replace_callback_query_message"):
-        ephemeral_parameters["receiver_user_id"] = int(actor)
-    if button.get("replace_callback_query_message"):
-        ephemeral_parameters["replace_callback_query_message"]=True
-    if response_format in {"html","markdown"}:
-        if custom_response:
-            rich_content=custom_response
-        elif kind=="url":
-            rich_content="<p>Open the link below.</p>" if response_format=="html" else "Open the link below."
-        elif kind=="copy":
-            rich_content="<p>Copy the text below.</p>" if response_format=="html" else "Copy the text below."
-        else:
-            rich_content="<p>You selected: "+_html_escape(label)+"</p>" if response_format=="html" else "You selected: "+label
-        payload={"chat_id":chat_id,"rich_message":{response_format:rich_content},"ephemeral_message_parameters":ephemeral_parameters}
-        method="sendRichMessage"
-    else:
-        payload={"chat_id":chat_id,"text":response or ("Open the link below." if kind=="url" else "Copy the text below." if kind=="copy" else "You selected: "+label),"ephemeral_message_parameters":ephemeral_parameters}
-        method="sendMessage"
-    if markup:
-        payload["reply_markup"]={"inline_keyboard":markup}
-    try:
-        result=_content_tg(method,payload)
-        if result.get("error_code")==400 and "receiver_user_id" in ephemeral_parameters:
-            # A forwarded post can be in a channel the bot has not joined.
-            payload=dict(payload,ephemeral_message_parameters={"callback_query_id":callback_id})
-            result=_content_tg(method,payload)
-    except Exception:
-        result={"ok":False}
-    if result.get("ok"):
-        if chat_type=="channel":
-            print("EPHEMERAL CHANNEL ACCEPTED explicit_receiver=" + str("receiver_user_id" in payload["ephemeral_message_parameters"]),flush=True)
-            # Some channel clients acknowledge the callback but hide the ephemeral bubble.
-            # Only the tapper sees this alert. Keep long or formatted actions in the bubble.
-            summary = custom_response if response_format=="plain" else ""
-            if markup and kind=="url":
-                summary = (summary + "\n" + url).strip()
-            elif markup and kind=="copy":
-                summary = (summary + "\n" + value).strip()
-            elif not custom_response:
-                summary = response
-            if not summary or len(summary.encode("utf-16-le")) > 400:
-                summary = "Private reply for " + label + ". If hidden, try Telegram mobile."
-            answer(callback_id,summary,True)
-        else:
-            answer(callback_id)
-    else:
-        answer(callback_id, "Private reply unavailable. Please try again.", True)
-        print("EPHEMERAL BUTTON SEND ERROR", flush=True)
 
 
 def build_published_keyboard(rows,button_format=None):
@@ -6249,9 +6129,6 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             i=_button_index_from_ref(d,str(s.get("row","")),str(s.get("button","")));old=_button_get(d,i) if i is not None else None
             if old is None:return panel_send(uid,chat_id,"Bᴜᴛᴛᴏɴ no longer exists.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
             parsed["kind"]=old.get("kind") or "callback";parsed["data"]=old.get("data") or ("noop:"+uuid.uuid4().hex[:8])
-            if old.get("response_text") is not None:parsed["response_text"]=str(old.get("response_text") or "")[:4096]
-            if old.get("replace_callback_query_message") is not None:parsed["replace_callback_query_message"]=bool(old.get("replace_callback_query_message"))
-            if old.get("response_format") is not None:parsed["response_format"]=str(old.get("response_format") or "plain")
             if old.get("kind")=="copy":parsed["kind"]="copy";parsed["copy_text"]=str(old.get("copy_text") or "")[:256];parsed.pop("data",None)
             elif old.get("url"):parsed["kind"]="url";parsed["url"]=old["url"]
             if old.get("style") is not None:parsed["style"]=old["style"]
@@ -6295,19 +6172,6 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         b["copy_text"]=value[:256]
         b.pop("url",None)
         b.pop("data",None)
-    elif step == "button_response":
-        i=_button_index_from_ref(d,str(s.get("row","")),str(s.get("button","")))
-        b=_button_get(d,i) if i is not None else None
-        if b is None:
-            return panel_send(uid,chat_id,"Bᴜᴛᴛᴏɴ no longer exists.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
-        value=text.strip()
-        if value.lower()=="none":
-            b.pop("response_text",None)
-        elif not value or len(value)>4096:
-            ri=s.get("row","");bi=s.get("button","")
-            return panel_send(uid,chat_id,"Response must contain 1–4096 characters, or send None to clear it.",[[btn("Back",f"p_btn_edit:{pid}:{ri}:{bi}",style="primary")]])
-        else:
-            b["response_text"]=value
     elif step == "destination":
         value = text.strip()
         dtype = s.get("target_type")
@@ -6335,9 +6199,11 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
     else:
         return False
 
+    if step in {"media","media_replace","title"} and _media_items_get(d) and d.get("buttons_mode")=="rich":
+        d["buttons_mode"]="inline"
     if step in {"title", "button_add", "button_edit"}:
         _title_emoji_panel_clear(uid, chat_id)
-    if step in {"name", "title", "media", "media_replace", "edit_cover", "button_add", "button_edit", "button_link", "button_copy", "button_response", "destination"}:
+    if step in {"name", "title", "media", "media_replace", "edit_cover", "button_add", "button_edit", "button_link", "button_copy", "destination"}:
         d["updated_at"]=time.time()
         if not draft_save(d):
             panel_send(uid,chat_id,"Dʀᴀғᴛ could not be saved.",[[btn("Back",f"p_open:{pid}",style="primary")]])
@@ -6817,27 +6683,10 @@ def _publish_new(uid,d,target,preview_chat_id=None,count_value=None,update_count
             draft_save(d)
     return result
 
-def _ephemeral_destination_error(target):
-    info=tg("getChat",{"chat_id":target})
-    if not info.get("ok"):
-        return "Could not verify the destination for Ephemeral Buttons. Use Inline mode or check the bot's group access."
-    chat_type=str((info.get("result") or {}).get("type") or "")
-    if (info.get("result") or {}).get("is_direct_messages") or chat_type not in {"group","supergroup","private","channel"}:
-        return "Ephemeral buttons are unavailable in channel direct messages."
-    return None
-
-
 def _execute_publish_confirmation(uid,chat_id,d):
     pending=_session(uid).get("confirm_pending") or {}
     targets=pending.get("targets") if isinstance(pending.get("targets"),list) else _destination_targets(d)
     targets=[x for x in targets if isinstance(x,dict) and _resolve_post_target(str(x.get("resolved") or x.get("id") or ""),"user" if x.get("type")=="user" else "chat")]
-    if str(d.get("buttons_mode") or "inline").lower()=="ephemeral":
-        for item in targets:
-            target=str(item.get("resolved") or item.get("id") or "")
-            error=_ephemeral_destination_error(target)
-            if error:
-                _clear_session(uid)
-                return panel_send(uid,chat_id,error,[[btn("Switch to Inline",f"p_buttons_mode_toggle:{d['id']}",style="primary")],[btn("Back",f"p_open:{d['id']}")]])
     if not 1<=len(targets)<=10:
         _clear_session(uid); return panel_send(uid,chat_id,"Set between 1 and 10 valid destinations before publishing.",[[btn("Back",f"p_dest:{d['id']}")]])
     if not publish_payload(d,str(targets[0].get("resolved") or targets[0].get("id") or ""),preview=True):
@@ -6898,12 +6747,16 @@ def _handle_buttons_mode_toggle(uid,chat_id,message_id,data):
     pid=parts[1];d=draft_load(pid,uid)
     if not d:return None
     mode=str(d.get("buttons_mode") or "inline").lower()
-    if data.startswith("p_buttons_set:") and len(parts)==3 and parts[2] in ("inline","ephemeral"):
-        new_mode = parts[2]
-    elif data.startswith("p_buttons_mode_toggle:"):
-        new_mode = "inline" if mode=="ephemeral" else "ephemeral"
+    if parts[0]=="p_btn_pos" and len(parts)==3:
+        if not _position_buttons(d, parts[2]):
+            return buttons_menu(chat_id,message_id,d)
+        new_mode = mode
+    elif parts[0]=="p_buttons_mode_toggle":
+        new_mode = "inline" if mode=="rich" else "rich"
     else:
         return buttons_menu(chat_id,message_id,d)
+    if new_mode=="rich" and (_media_items_get(d) or (d.get("edit_target") or {}).get("has_media")):
+        return edit(chat_id,message_id,"Rich Buttons require a text post or embedded media. Remove the attachment or use an embed URL.",[[btn("Back",f"p_buttons:{pid}")]])
     d["buttons_mode"]=new_mode;d["updated_at"]=time.time()
     if draft_save(d):
         return buttons_menu(chat_id,message_id,d)
@@ -7007,7 +6860,7 @@ def _callback_impl(cq):
     if data == "preview_noop":
         return
     if data.startswith("ep:"):
-        _handle_ephemeral_button_callback(cq)
+        # Retired callbacks from previously published keyboards are acknowledged silently.
         return
     if data.startswith("alarm_uploaded:"):
         callback_token=data.split(":",1)[1]
@@ -7680,7 +7533,7 @@ def _callback_impl(cq):
             _prompt(uid, "post_import_buttons", "source", mid=mid, pid=pid)
             edit(cid, mid, "IMPORT BUTTONS\n━━━━━━━━━━━━━━━━━━\n\nForward a post with inline buttons to import supported settings; draft text and media stay unchanged.", [[btn("Cancel", f"p_buttons:{pid}", style="danger")]])
         return
-    if data.startswith(("p_buttons_set:","p_buttons_mode_toggle:","p_buttons_rich_toggle:")):
+    if data.startswith(("p_btn_pos:","p_buttons_set:","p_buttons_mode_toggle:","p_buttons_rich_toggle:")):
         _handle_buttons_mode_toggle(uid,cid,mid,data)
         return
     if data.startswith("p_buttons:"):
@@ -7717,45 +7570,6 @@ def _callback_impl(cq):
         if d:
             i=_button_index_from_ref(d,parts[2],parts[3])
             if i is not None:button_settings_menu(cid,mid,d,i)
-        return
-    if data.startswith("p_btn_response_format:"):
-        parts=data.split(":")
-        if len(parts)!=4:return
-        pid=parts[1];d=draft_load(pid,uid)
-        if d:
-            i=_button_index_from_ref(d,parts[2],parts[3])
-            button=_button_get(d,i) if i is not None else None
-            if button is not None:
-                current=str(button.get("response_format") or "plain").lower()
-                formats=("plain","html","markdown")
-                button["response_format"]=formats[(formats.index(current) + 1) % len(formats)] if current in formats else "plain"
-                d["updated_at"]=time.time()
-                if draft_save(d):button_settings_menu(cid,mid,d,i)
-                else:edit(cid,mid,"Could not save this setting. Try again.",[[btn("Back",f"p_btn_edit:{pid}:i:{i}")]])
-        return
-    if data.startswith("p_btn_ephemeral_replace:"):
-        parts=data.split(":")
-        if len(parts)!=4:return
-        pid=parts[1];d=draft_load(pid,uid)
-        if d:
-            i=_button_index_from_ref(d,parts[2],parts[3])
-            button=_button_get(d,i) if i is not None else None
-            if button is not None:
-                button["replace_callback_query_message"]=not bool(button.get("replace_callback_query_message"))
-                d["updated_at"]=time.time()
-                if draft_save(d):button_settings_menu(cid,mid,d,i)
-                else:edit(cid,mid,"Could not save this setting. Try again.",[[btn("Back",f"p_btn_edit:{pid}:i:{i}")]])
-        return
-    if data.startswith("p_btn_response:"):
-        parts=data.split(":")
-        if len(parts)!=4:return
-        pid=parts[1];d=draft_load(pid,uid)
-        if d:
-            i=_button_index_from_ref(d,parts[2],parts[3])
-            if i is not None:
-                _prompt(uid,"post","button_response",mid=mid,pid=pid,row=parts[2],button=parts[3],button_index=i,return_cb=f"p_btn_edit:{pid}:i:{i}")
-                response_format=str(_button_get(d,i).get("response_format") or "plain").upper()
-                edit(cid,mid,"EPHEMERAL RESPONSE ("+response_format+")\n\nSend the private message shown after this button is pressed. HTML and Markdown formats are sent as Rich Messages. Send None to clear it. Maximum 4096 characters.",[[btn("Back",f"p_btn_edit:{pid}:i:{i}")]])
         return
     if data.startswith("p_btn_text:") or data.startswith("p_btn_link:") or data.startswith("p_btn_copy:"):
         kind=data.split(":",1)[0];parts=data.split(":")
@@ -7928,14 +7742,9 @@ def _callback_impl(cq):
         pid=data.split(":",1)[1]; d=draft_load(pid,uid); target=(d or {}).get("edit_target") or {}
         if not d or not target:
             send(cid,"Edit session expired. Send /edit again."); return
-        if str(d.get("buttons_mode") or "inline").lower()=="ephemeral":
-            error=_ephemeral_destination_error(target.get("chat_id"))
-            if error:
-                send(cid,error)
-                return
         built=publish_payload(d,target.get("chat_id"))
-        if str(d.get("buttons_mode") or "inline").lower()=="ephemeral" and not built:
-            send(cid,"Could not prepare Ephemeral buttons because their action store is unavailable. The original post is unchanged.")
+        if _has_rich_buttons(d) and not built:
+            send(cid,"Cannot render these Rich Buttons. The original post is unchanged.")
             return
         reply_markup=(built[1].get("reply_markup") or {}) if built and isinstance(built,tuple) else {}
         title=str(d.get("title") or "")
@@ -9885,12 +9694,6 @@ def webhook():
         uid = int((payload.get("from") or {}).get("id") or 0)
         if uid and _AIROGRAM_LOOP and _COMMAND_SCOPE_USERS.get(uid) != is_admin(uid):
             asyncio.run_coroutine_threadsafe(_register_user_command_scope(uid), _AIROGRAM_LOOP)
-        # Ephemeral replies have a 15-second eligibility window. Process these
-        # callback buttons directly instead of waiting behind the callback queue.
-        if kind=="callback_query" and str(payload.get("data") or "").startswith("ep:"):
-            _handle_ephemeral_button_callback(payload)
-            print(f"EPHEMERAL CALLBACK PROCESSED uid={uid} update_id={data.get('update_id')}",flush=True)
-            return "OK",200
         # BoundedThreadPoolExecutor signals saturation through a failed Future,
         # not by raising from submit(). Check acceptance before acknowledging the
         # webhook, otherwise Telegram updates can be silently dropped under load.

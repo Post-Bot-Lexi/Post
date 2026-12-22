@@ -183,299 +183,83 @@ def test_title_menu_uses_https_web_app_and_real_newlines(monkeypatch):
     assert "\\\\n" not in text
     assert "\n" in text
 
-def test_ephemeral_keyboard_uses_private_callback_tokens_and_live_preview(monkeypatch):
-    stored = []
-    monkeypatch.setattr(bot, "_ephemeral_button_action_store", lambda token, button: stored.append((token, button)) or True)
-    button = {"text": "Open", "kind": "url", "url": "https://example.com"}
-    rows = bot._build_ephemeral_keyboard([[button]], preview=False)
-    assert rows[0][0]["callback_data"].startswith("ep:")
-    assert len(rows[0][0]["callback_data"].encode("utf-8")) <= 64
-    assert stored[0][1]["url"] == "https://example.com"
+class RichButtonPlacementTests(unittest.TestCase):
+    def setUp(self):
+        self.d = bot.new_draft(123)
+        self.d.update(title="Alpha\nBravo\nCharlie",buttons_mode="rich",
+            button_items=[dict(text="Go",kind="url",url="https://example.com/a?x=1&y=2")])
 
-    preview = bot._build_ephemeral_keyboard([[button]], preview=True)
-    assert preview[0][0]["callback_data"].startswith("ep:preview_")
-    assert len(stored) == 1
+    def body(self):
+        result = bot.publish_payload(self.d,123)
+        self.assertEqual(result,bot.publish_payload(self.d,123,preview=True))
+        self.assertEqual(result[0],"sendRichMessage")
+        self.assertNotIn("reply_markup",result[1])
+        html=result[1]["rich_message"]["html"]
+        self.assertEqual(html.count("<tg-button-row"),1)
+        self.assertIn("x=1&amp;y=2",html)
+        return html
 
+    def test_top_and_bottom(self):
+        for action,index in (("top",0),("bottom",3)):
+            self.assertTrue(bot._position_buttons(self.d,action))
+            self.assertEqual(self.body().split("<tg-button-row")[0].count("<br/>"),2 if index else 0)
 
-def test_ephemeral_callback_sends_url_action_only_to_clicking_user(monkeypatch):
-    captured = {}
-    monkeypatch.setattr(bot, "_ephemeral_button_action_load", lambda token: {
-        "text": "Open", "kind": "url", "url": "https://example.com",
-        "response_text": "Private link",
-    })
-    monkeypatch.setattr(bot, "tg", lambda method, payload: captured.update(method=method, payload=payload) or {"ok": True})
-    cq = {
-        "id": "callback-123",
-        "data": "ep:0123456789abcdef01234567",
-        "from": {"id": 12345},
-        "message": {"chat": {"id": -1001234567890, "type": "supergroup"}},
-    }
+    def test_move_across_lines(self):
+        for action,index in (("up",2),("up",1),("down",2),("down","bottom")):
+            self.assertTrue(bot._position_buttons(self.d,action))
+            self.assertEqual(bot._buttons_position(self.d),index)
+            left=self.body().split("<tg-button-row")[0]
+            self.assertEqual(sum(word in left for word in ("Alpha","Bravo","Charlie")),3 if index=="bottom" else index)
 
-    bot._handle_ephemeral_button_callback(cq)
+    def test_relative_image_position(self):
+        self.d.update(embed_url="https://example.org/img.jpg",embed_position=1)
+        for action in ("before","after"):
+            bot._position_buttons(self.d,action)
+            html=self.body()
+            self.assertLess(html.index("Alpha"),html.index("<tg-button-row"))
+            self.assertLess(html.index("<tg-button-row"),html.index("Bravo"))
+            self.assertEqual(html.index("<img")<html.index("<tg-button-row"),action=="after")
 
-    assert captured["method"] == "sendMessage"
-    payload = captured["payload"]
-    assert payload["ephemeral_message_parameters"] == {"callback_query_id": "callback-123"}
-    assert payload["text"] == "Private link"
-    assert payload["reply_markup"]["inline_keyboard"][0][0]["url"] == "https://example.com"
+    def test_linked_image_with_rich_buttons(self):
+        self.d.update(embed_url="https://example.org/img.jpg",embed_style="link")
+        self.assertIn("Open media",self.body())
 
+    def test_separate_positions_preserve_entities(self):
+        self.d.update(embed_url="https://example.org/img.jpg",embed_position=2,buttons_position=1,
+                      title_entities=[dict(type="bold",offset=0,length=19)])
+        html=self.body()
+        self.assertEqual(html.count("<b>"),3)
+        self.assertEqual(html.count("</b>"),3)
+        self.assertLess(html.index("<tg-button-row"),html.index("<img"))
 
-def test_ephemeral_callback_rejects_channel_dm(monkeypatch):
-    answered = {}
-    monkeypatch.setattr(bot, "answer", lambda callback_id, text="", alert=False: answered.update(id=callback_id, text=text, alert=alert))
-    monkeypatch.setattr(bot, "_ephemeral_button_action_load", lambda token: {"text": "Open", "kind": "callback"})
-    bot._handle_ephemeral_button_callback({
-        "id": "callback-456",
-        "data": "ep:0123456789abcdef01234567",
-        "message": {"chat": {"id": -10012345, "type": "supergroup", "is_direct_messages": True}},
-    })
-    assert answered["id"] == "callback-456"
-    assert "channel direct messages" in answered["text"]
+    def test_virtual_editor(self):
+        self.d.update(rich_title_format="html",rich_title_content="<p>Body</p>",buttons_position="top")
+        self.assertTrue(self.body().startswith("<tg-button-row"))
 
+    def test_inline_has_no_position_controls(self):
+        self.d.update(buttons_mode="inline")
+        self.assertFalse(bot._position_buttons(self.d,"top"))
+        self.assertNotIn("rich_message",bot.publish_payload(self.d,123)[1])
 
-def test_ephemeral_rich_post_keeps_rich_content_and_uses_callback_keyboard(monkeypatch):
-    button = {"text": "Open", "kind": "url", "url": "https://example.com"}
-    monkeypatch.setattr(bot, "_button_state_sync", lambda draft: [[button]])
-    monkeypatch.setattr(bot, "_button_items_get", lambda draft: [button])
-    monkeypatch.setattr(bot, "_ephemeral_button_action_store", lambda token, item: True)
-    draft = {
-        "id": "b2_ephemeral",
-        "title": "Post title",
-        "rich_title_format": "html",
-        "rich_title_content": "<p>Body</p>",
-        "buttons_mode": "ephemeral",
-        "button_items": [button],
-        "buttons": [[button]],
-        "rich_media": [],
-    }
+    def test_only_one_toggle(self):
+        with patch.object(bot,"_builder_preview_refresh"),patch.object(bot,"edit") as edit:
+            bot.buttons_menu(123,1,self.d)
+            callbacks=[b["callback_data"].split(":")[0] for row in edit.call_args.args[3] for b in row]
+            self.assertEqual(callbacks.count("p_buttons_mode_toggle"),1)
+            self.assertIn("p_btn_pos",callbacks)
+            self.assertNotIn("p_btn_response",callbacks)
 
-    method, payload = bot._rich_post_payload(draft, "-1001234567890")
+    def test_custom_emoji_and_copy(self):
+        self.d["button_items"].append(dict(text="Copy",kind="copy",copy_text="A & B",custom_emoji_ids=["12345"]))
+        html=bot.publish_payload(self.d,123)[1]["rich_message"]["html"]
+        self.assertIn('type="copy_text" text="A &amp; B"',html)
+        self.assertIn('emoji-id="12345"',html)
 
-    assert method == "sendRichMessage"
-    assert payload["rich_message"]["html"] == "<h1>Post title</h1><p>Body</p>"
-    trigger = payload["reply_markup"]["inline_keyboard"][0][0]
-    assert trigger["callback_data"].startswith("ep:")
-    assert "url" not in trigger
-
-def test_ephemeral_standard_post_payload_uses_callback_buttons(monkeypatch):
-    button = {"text": "Copy code", "kind": "copy", "copy_text": "ABC-123"}
-    monkeypatch.setattr(bot, "_ephemeral_button_action_store", lambda token, item: True)
-    draft = {
-        "id": "b2_ephemeral_standard",
-        "title": "Post title",
-        "buttons_mode": "ephemeral",
-        "button_items": [button],
-        "buttons": [[button]],
-        "button_row_formats": [1],
-        "button_row_explicit": [True],
-    }
-
-    method, payload = bot.publish_payload(draft, "-1001234567890")
-
-    assert method == "sendMessage"
-    trigger = payload["reply_markup"]["inline_keyboard"][0][0]
-    assert trigger["callback_data"].startswith("ep:")
-    assert "copy_text" not in trigger
-
-
-def test_buttons_menu_exposes_inline_ephemeral_toggle_and_response(monkeypatch):
-    captured = {}
-    monkeypatch.setattr(bot, "_builder_preview_refresh", lambda *args, **kwargs: None)
-    monkeypatch.setattr(bot, "edit", lambda chat_id, mid, text, rows: captured.update(text=text, rows=rows) or {"ok": True})
-    button = {"text": "Open", "kind": "url", "url": "https://example.com"}
-    draft = {
-        "id": "b2_menu",
-        "created_by": 123,
-        "buttons_mode": "ephemeral",
-        "button_items": [button],
-        "buttons": [[button]],
-        "button_row_formats": [1],
-        "button_row_explicit": [True],
-    }
-
-    bot.buttons_menu(123, 456, draft)
-    labels = [item["text"] for row in captured["rows"] for item in row]
-    callbacks = [item.get("callback_data") for row in captured["rows"] for item in row]
-    assert "ᴇᴘʜᴇᴍᴇʀᴀʟ ʙᴜᴛᴛᴏɴꜱ" in labels
-    assert any(value == "p_buttons_mode_toggle:b2_menu" for value in callbacks)
-    assert "Mode: <b>Ephemeral</b>" in captured["text"]
-
-    captured.clear()
-    bot.button_settings_menu(123, 456, draft, 0)
-    callbacks = [item.get("callback_data") for row in captured["rows"] for item in row]
-    assert any(value == "p_btn_response:b2_menu:i:0" for value in callbacks)
-
-
-def test_ephemeral_destination_accepts_channels(monkeypatch):
-    monkeypatch.setattr(bot, "tg", lambda method, payload: {
-        "ok": True, "result": {"type": "channel"}
-    })
-    assert bot._ephemeral_destination_error("-1001234567890") is None
-
-class EphemeralButtonTests(unittest.TestCase):
-    def test_ephemeral_keyboard_tokens_and_live_preview(self):
-        stored = []
-        button = {"text": "Open", "kind": "url", "url": "https://example.com"}
-        with patch.object(bot, "_ephemeral_button_action_store", side_effect=lambda token, item: stored.append((token, item)) or True):
-            rows = bot._build_ephemeral_keyboard([[button]], preview=False)
-            preview = bot._build_ephemeral_keyboard([[button]], preview=True)
-        self.assertTrue(rows[0][0]["callback_data"].startswith("ep:"))
-        self.assertLessEqual(len(rows[0][0]["callback_data"].encode("utf-8")), 64)
-        self.assertEqual(stored[0][1]["url"], "https://example.com")
-        self.assertTrue(preview[0][0]["callback_data"].startswith("ep:preview_"))
-        self.assertEqual(len(stored), 1)
-
-    def test_ephemeral_callback_sends_private_url_response(self):
-        captured = {}
-        action = {"text": "Open", "kind": "url", "url": "https://example.com", "response_text": "Private link"}
-        cq = {
-            "id": "callback-123",
-            "data": "ep:0123456789abcdef01234567",
-            "from": {"id": 12345},
-            "message": {"chat": {"id": -1001234567890, "type": "supergroup"}},
-        }
-        with patch.object(bot, "_ephemeral_button_action_load", return_value=action), patch.object(
-            bot, "answer"
-        ), patch.object(
-            bot, "tg", side_effect=lambda method, payload: captured.update(method=method, payload=payload) or {"ok": True}
-        ):
-            bot._handle_ephemeral_button_callback(cq)
-        self.assertEqual(captured["method"], "sendMessage")
-        payload = captured["payload"]
-        self.assertEqual(payload["ephemeral_message_parameters"], {"callback_query_id": "callback-123"})
-        self.assertEqual(payload["text"], "Private link")
-        self.assertEqual(payload["reply_markup"]["inline_keyboard"][0][0]["url"], "https://example.com")
-
-    def test_ephemeral_rich_response_uses_send_rich_message(self):
-        captured = {}
-        action = {
-            "text": "Details", "kind": "callback", "response_format": "html",
-            "response_text": "<p><b>Private details</b></p>",
-            "replace_callback_query_message": True,
-        }
-        cq = {
-            "id": "callback-rich",
-            "data": "ep:0123456789abcdef01234567",
-            "message": {"chat": {"id": -1001234567890, "type": "supergroup"}},
-        }
-        with patch.object(bot, "_ephemeral_button_action_load", return_value=action), patch.object(
-            bot, "answer"
-        ), patch.object(
-            bot, "tg", side_effect=lambda method, payload: captured.update(method=method, payload=payload) or {"ok": True}
-        ):
-            bot._handle_ephemeral_button_callback(cq)
-        self.assertEqual(captured["method"], "sendRichMessage")
-        self.assertEqual(captured["payload"]["rich_message"]["html"], "<p><b>Private details</b></p>")
-        self.assertTrue(captured["payload"]["ephemeral_message_parameters"]["replace_callback_query_message"])
-
-    def test_ephemeral_callback_can_replace_original_for_clicker(self):
-        captured = {}
-        action = {"text": "Close", "kind": "callback", "replace_callback_query_message": True}
-        cq = {
-            "id": "callback-replace",
-            "data": "ep:0123456789abcdef01234567",
-            "message": {"chat": {"id": -1001234567890, "type": "group"}},
-        }
-        with patch.object(bot, "_ephemeral_button_action_load", return_value=action), patch.object(
-            bot, "answer"
-        ), patch.object(
-            bot, "tg", side_effect=lambda method, payload: captured.update(method=method, payload=payload) or {"ok": True}
-        ):
-            bot._handle_ephemeral_button_callback(cq)
-        self.assertTrue(captured["payload"]["ephemeral_message_parameters"]["replace_callback_query_message"])
-
-    def test_ephemeral_callback_rejects_channel_dm(self):
-        answered = {}
-        cq = {
-            "id": "callback-456",
-            "data": "ep:0123456789abcdef01234567",
-            "message": {"chat": {"id": -10012345, "type": "supergroup", "is_direct_messages": True}},
-        }
-        with patch.object(bot, "answer", side_effect=lambda callback_id, text="", alert=False: answered.update(id=callback_id, text=text, alert=alert)), patch.object(
-            bot, "_ephemeral_button_action_load", return_value={"text": "Open", "kind": "callback"}
-        ):
-            bot._handle_ephemeral_button_callback(cq)
-        self.assertEqual(answered["id"], "callback-456")
-        self.assertIn("channel direct messages", answered["text"])
-
-    def test_ephemeral_rich_and_standard_payloads_use_callback_triggers(self):
-        button = {"text": "Open", "kind": "url", "url": "https://example.com"}
-        with patch.object(bot, "_button_state_sync", return_value=[[button]]), patch.object(
-            bot, "_button_items_get", return_value=[button]
-        ), patch.object(bot, "_ephemeral_button_action_store", return_value=True):
-            draft = {
-                "id": "b2_ephemeral", "title": "Post title", "rich_title_format": "html",
-                "rich_title_content": "<p>Body</p>", "buttons_mode": "ephemeral",
-                "button_items": [button], "buttons": [[button]], "rich_media": [],
-            }
-            method, payload = bot._rich_post_payload(draft, "-1001234567890")
-            self.assertEqual(method, "sendRichMessage")
-            trigger = payload["reply_markup"]["inline_keyboard"][0][0]
-            self.assertTrue(trigger["callback_data"].startswith("ep:"))
-            self.assertNotIn("url", trigger)
-
-        copy_button = {"text": "Copy code", "kind": "copy", "copy_text": "ABC-123"}
-        with patch.object(bot, "_ephemeral_button_action_store", return_value=True):
-            method, payload = bot.publish_payload({
-                "id": "b2_ephemeral_standard", "title": "Post title", "buttons_mode": "ephemeral",
-                "button_items": [copy_button], "buttons": [[copy_button]],
-                "button_row_formats": [1], "button_row_explicit": [True],
-            }, "-1001234567890")
-        self.assertEqual(method, "sendMessage")
-        trigger = payload["reply_markup"]["inline_keyboard"][0][0]
-        self.assertTrue(trigger["callback_data"].startswith("ep:"))
-        self.assertNotIn("copy_text", trigger)
-
-    def test_buttons_menu_exposes_mode_toggle_and_ephemeral_response(self):
-        captured = {}
-        button = {"text": "Open", "kind": "url", "url": "https://example.com"}
-        draft = {
-            "id": "b2_menu", "created_by": 123, "buttons_mode": "ephemeral",
-            "button_items": [button], "buttons": [[button]],
-            "button_row_formats": [1], "button_row_explicit": [True],
-        }
-        with patch.object(bot, "_builder_preview_refresh"), patch.object(
-            bot, "edit", side_effect=lambda chat_id, mid, text, rows: captured.update(text=text, rows=rows) or {"ok": True}
-        ):
-            bot.buttons_menu(123, 456, draft)
-            labels = [item["text"] for row in captured["rows"] for item in row]
-            callbacks = [item.get("callback_data") for row in captured["rows"] for item in row]
-            self.assertIn("ᴇᴘʜᴇᴍᴇʀᴀʟ ʙᴜᴛᴛᴏɴꜱ", labels)
-            self.assertIn("p_buttons_mode_toggle:b2_menu", callbacks)
-            self.assertIn("Mode: <b>Ephemeral</b>", captured["text"])
-            captured.clear()
-            bot.button_settings_menu(123, 456, draft, 0)
-            callbacks = [item.get("callback_data") for row in captured["rows"] for item in row]
-            self.assertIn("p_btn_response:b2_menu:i:0", callbacks)
-            self.assertIn("p_btn_response_format:b2_menu:i:0", callbacks)
-            self.assertIn("p_btn_ephemeral_replace:b2_menu:i:0", callbacks)
-
-    def test_ephemeral_callback_webhook_bypasses_background_queue(self):
-        payload = {
-            "id": "callback-fast",
-            "data": "ep:0123456789abcdef01234567",
-            "from": {"id": 12345},
-            "message": {"chat": {"id": -1001234567890, "type": "supergroup"}},
-        }
-        fake_query = type("FakeQuery", (), {"model_dump": lambda self, **kwargs: payload})()
-        fake_update = type("FakeUpdate", (), {
-            "callback_query": fake_query, "message": None, "channel_post": None, "edited_channel_post": None,
-        })()
-        calls = []
-        with patch.object(bot, "REQUIRE_WEBHOOK_SECRET", False), patch.object(
-            bot, "_ensure_aiogram_transport", return_value=True
-        ), patch.object(bot.AiogramUpdate, "model_validate", return_value=fake_update), patch.object(
-            bot, "answer", side_effect=lambda callback_id: calls.append(("ack", callback_id))
-        ), patch.object(
-            bot, "_handle_ephemeral_button_callback", side_effect=lambda cq: calls.append(("ephemeral",))
-        ):
-            response = bot.app.test_client().post("/webhook", json={"update_id": 999, "callback_query": payload})
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(calls, [("ephemeral",)])
-
-    def test_ephemeral_destination_accepts_channels(self):
-        with patch.object(bot, "tg", return_value={"ok": True, "result": {"type": "channel"}}):
-            self.assertIsNone(bot._ephemeral_destination_error("-1001234567890"))
+    def test_stale_mode_defaults_to_direct_link(self):
+        self.d.update(buttons_mode="ephemeral")
+        btn=bot.publish_payload(self.d,123)[1]["reply_markup"]["inline_keyboard"][0][0]
+        self.assertIn("url",btn)
+        self.assertNotIn("callback_data",btn)
 
 
 def test_rich_markdown_buttons_preserve_markdown_format(monkeypatch):

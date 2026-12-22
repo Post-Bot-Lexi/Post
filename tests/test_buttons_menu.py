@@ -4,7 +4,7 @@ from unittest.mock import patch
 import bot
 
 
-def test_buttons_menu_only_exposes_normal_and_ephemeral(monkeypatch):
+def test_buttons_menu_only_exposes_normal_and_rich(monkeypatch):
     draft = {"id": "draft-test", "created_by": 123, "button_items": [], "button_row_formats": [1]}
     monkeypatch.setattr(bot, "_button_state_sync", lambda value: None)
     monkeypatch.setattr(bot, "_button_items_get", lambda value: [])
@@ -96,7 +96,7 @@ class ButtonModeTests(unittest.TestCase):
     def test_two_modes_and_stale_rich_callback(self):
         draft = dict(id="draft", buttons_mode="inline", created_by=123)
         with patch.object(bot, "draft_load", return_value=draft), patch.object(bot, "draft_save", return_value=True), patch.object(bot, "buttons_menu"):
-            for key, expected in (("mode","ephemeral"), ("rich","ephemeral"), ("mode","inline")):
+            for key, expected in (("mode","rich"), ("rich","rich"), ("mode","inline")):
                 bot._handle_buttons_mode_toggle(123,123,789,f"p_buttons_{key}_toggle:draft")
                 self.assertEqual(draft["buttons_mode"], expected)
 
@@ -120,35 +120,6 @@ class ButtonModeTests(unittest.TestCase):
             self.assertIn("<video ",bot.publish_payload(draft,123)[1]["rich_message"]["html"])
             self.assertFalse(bot._embed_block('javascript:alert(1)'))
 
-    def test_channel_private_alert(self):
-        cq={"id":"q","data":"ep:x","from":{"id":45},"message":{"chat":{"id":-100123,"type":"channel"}}}
-        action=dict(text="Open",kind="url",url="https://example.com/qa")
-        with patch.object(bot,"_ephemeral_button_action_load",return_value=action), patch.object(bot,"answer") as ack, patch.object(bot,"_content_tg",return_value=dict(ok=True)) as send:
-            bot._handle_ephemeral_button_callback(cq)
-            ack.assert_called_once_with("q",action["url"],True)
-            self.assertEqual(send.call_args.args[1]["ephemeral_message_parameters"]["receiver_user_id"],45)
-
-    def test_channel_ephemeral_recipient(self):
-        cq=dict(id="query",data="ep:token",message={"chat":{"id":-100123,"type":"channel"}})
-        cq["from"]={"id":42}
-        with patch.object(bot,"_ephemeral_button_action_load",return_value=dict(text="Test")), patch.object(bot,"answer"), patch.object(bot,"_content_tg",side_effect=[dict(ok=False,error_code=400),dict(ok=True)]) as send:
-            bot._handle_ephemeral_button_callback(cq)
-            first,second=[c.args[1]["ephemeral_message_parameters"] for c in send.call_args_list]
-            self.assertEqual(first,dict(receiver_user_id=42,callback_query_id="query"))
-            self.assertEqual(second,dict(callback_query_id="query"))
-
-    def test_preview_tap_returns_private_action(self):
-        draft = bot.new_draft(123)
-        draft.update(title="Test", buttons_mode="ephemeral", button_items=[dict(kind="callback", text="Tap", response_text="Hello")])
-        first = bot._builder_preview_payload(draft,123)
-        self.assertEqual(first,bot._builder_preview_payload(draft,123))
-        token = first[1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
-        with patch.object(bot, "_content_tg", return_value={"ok":True}) as send, patch.object(bot, "answer") as ack:
-            bot._handle_ephemeral_button_callback(dict(data=token,id="query",message={"chat":{"id":123,"type":"private"}}))
-            self.assertEqual(send.call_args.args[1]["text"],"Hello")
-            self.assertEqual(send.call_args.args[1]["ephemeral_message_parameters"],{"callback_query_id":"query"})
-            ack.assert_called_once_with("query")
-
     def test_preview_switch_retires_old_album(self):
         with patch.object(bot, "BUILDER_PREVIEWS", {(123,"old"):dict(chat_id=123,message_id=10,message_ids=[10,11])}), \
              patch.object(bot, "_draft_panel_refs_load",return_value={}), patch.object(bot,"_draft_panel_refs_save"), \
@@ -156,26 +127,6 @@ class ButtonModeTests(unittest.TestCase):
              patch.object(bot,"_delete_builder_preview_messages") as delete:
             bot._builder_preview_refresh(123,123,dict(id="new",title="New"))
             delete.assert_called_once_with(123,[10,11],123)
-
-    def test_published_ephemeral_action_survives_worker_change(self):
-        from types import SimpleNamespace
-        from core.mongo_storage import _MemoryCollection
-        db = {"b2_ephemeral_button_actions": _MemoryCollection()}
-        draft = bot.new_draft(123)
-        draft.update(title="Show", buttons_mode="ephemeral", embed_url="https://example.org/a.png",
-                     button_items=[dict(kind="copy",text="Get",copy_text="Hidden")])
-        with patch.object(bot, "supabase", SimpleNamespace(raw_db=db)):
-            method, payload = bot.publish_payload(draft,-1001)
-        self.assertEqual(method, "sendRichMessage")
-        self.assertNotIn("Hidden", str(payload))
-        token = payload["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
-        with patch.object(bot, "supabase", SimpleNamespace(raw_db=db)), patch.object(bot, "answer") as ack, \
-             patch.object(bot, "_content_tg",return_value={"ok":True}) as send:
-            bot._handle_ephemeral_button_callback(dict(data=token,id="query",message={"chat":{"id":-1001,"type":"channel"}}))
-            body = send.call_args.args[1]
-            self.assertEqual(body["reply_markup"]["inline_keyboard"][0][0]["copy_text"]["text"],"Hidden")
-            self.assertEqual(body["ephemeral_message_parameters"],{"callback_query_id":"query"})
-            ack.assert_called_once_with("query","Hidden",True)
 
     def test_embed_positions_and_link_preview(self):
         draft = dict(title="😀 A\nB\nC",embed_url="https://example.org/photo.jpg",
@@ -205,19 +156,17 @@ class ButtonModeTests(unittest.TestCase):
                      button_items=[dict(text="Open",kind="url",url="https://example.org")])
         old = bot._builder_preview_payload(draft,123)
         with patch.object(bot,"draft_load",return_value=draft), patch.object(bot,"draft_save",return_value=True), patch.object(bot,"buttons_menu"):
-            for mode in ("ephemeral","inline"):
-                bot._handle_buttons_mode_toggle(123,123,10,"p_buttons_set:"+draft["id"]+":"+mode)
+            for mode in ("rich","inline"):
+                bot._handle_buttons_mode_toggle(123,123,10,"p_buttons_mode_toggle:"+draft["id"])
                 new = bot._builder_preview_payload(draft,123)
                 method, data = bot.preview_ui._edit(old,new,11)
-                self.assertEqual(method,"editMessageReplyMarkup")
-                button = data["reply_markup"]["inline_keyboard"][0][0]
-                if mode=="ephemeral":
-                    self.assertEqual(button["text"], "Open")
-                    self.assertTrue(button["callback_data"].startswith("ep:"))
-                    self.assertEqual(button["text"], "Open")
-                    self.assertNotIn("url",button)
+                self.assertEqual(method,"editMessageText")
+                self.assertEqual("<tg-button-row" in data["rich_message"]["html"],mode=="rich")
+                if mode=="rich":
+                    self.assertEqual(data["reply_markup"]["inline_keyboard"],[])
                 else:
-                    self.assertEqual(button["url"],"https://example.org")
+                    self.assertEqual(data["reply_markup"]["inline_keyboard"][0][0]["url"],"https://example.org")
+                old = new
                 old = new
 
     def test_embed_controls_only_after_url(self):
