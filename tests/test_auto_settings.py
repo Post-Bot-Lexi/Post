@@ -395,7 +395,7 @@ class SettingsUI(ChatHarness):
         self.assertIsNone(cfg.load(auto._SETTINGS)["settings"]["video_cover"])
         self.press("group")
         self.press("root")
-        self.press("group:Stickers")
+        self.press("group:Post Extras")
         self.press("field:season_sticker")
         self.press("input:edit")
         self.message(520, sticker={"file_id": "sticker"})

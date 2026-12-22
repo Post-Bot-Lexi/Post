@@ -4,7 +4,7 @@ from unittest.mock import patch
 import bot
 
 
-def test_buttons_menu_has_no_duplicate_format_and_exposes_rich_buttons(monkeypatch):
+def test_buttons_menu_only_exposes_normal_and_ephemeral(monkeypatch):
     draft = {"id": "draft-test", "created_by": 123, "button_items": [], "button_row_formats": [1]}
     monkeypatch.setattr(bot, "_button_state_sync", lambda value: None)
     monkeypatch.setattr(bot, "_button_items_get", lambda value: [])
@@ -19,8 +19,8 @@ def test_buttons_menu_has_no_duplicate_format_and_exposes_rich_buttons(monkeypat
     labels = [button.get("text", "") for row in captured["rows"] for button in row]
     assert not any(value.startswith("p_btn_style:") for value in callbacks)
     assert not any("ғᴏʀᴍᴀᴛ" in value for value in labels)
-    assert any(value.startswith("p_buttons_rich_toggle:") for value in callbacks)
-    assert "ʀɪᴄʜ ʙᴜᴛᴛᴏɴꜱ" in labels
+    assert not any(value.startswith("p_buttons_rich_toggle:") for value in callbacks)
+    assert "p_buttons_mode_toggle:draft-test" in callbacks
     assert any(value.startswith("p_button_format:") for value in callbacks)
 
 
@@ -91,40 +91,50 @@ def test_post_button_link_input_accepts_bare_domains_and_normalizes():
     assert bot._extract_post_url("t.me/LexiAnimeFinderBot/hindiofficialanimes") == "https://t.me/LexiAnimeFinderBot/hindiofficialanimes"
 
 
-def test_button_mode_toggles_preserve_three_independent_modes(monkeypatch):
-    draft = {"id": "draft-toggle", "buttons_mode": "inline", "created_by": 123}
-    saved, shown = [], []
-    monkeypatch.setattr(bot, "draft_load", lambda pid, uid: draft)
-    monkeypatch.setattr(bot, "draft_save", lambda value: saved.append(value["buttons_mode"]) or True)
-    monkeypatch.setattr(bot, "_builder_preview_refresh", lambda *args, **kwargs: None)
-    monkeypatch.setattr(bot, "buttons_menu", lambda chat_id, mid, value: shown.append(value["buttons_mode"]))
-    bot._handle_buttons_mode_toggle(123,456,789,"p_buttons_rich_toggle:draft-toggle")
-    assert draft["buttons_mode"]=="rich"
-    bot._handle_buttons_mode_toggle(123,456,789,"p_buttons_mode_toggle:draft-toggle")
-    assert draft["buttons_mode"]=="ephemeral"
-    bot._handle_buttons_mode_toggle(123,456,789,"p_buttons_rich_toggle:draft-toggle")
-    assert draft["buttons_mode"]=="rich"
-    bot._handle_buttons_mode_toggle(123,456,789,"p_buttons_rich_toggle:draft-toggle")
-    assert draft["buttons_mode"]=="inline"
-    assert saved==["rich","ephemeral","rich","inline"]
-    assert shown==saved
+class ButtonModeTests(unittest.TestCase):
+    def test_two_modes_and_stale_rich_callback(self):
+        draft = dict(id="draft", buttons_mode="inline", created_by=123)
+        with patch.object(bot, "draft_load", return_value=draft), patch.object(bot, "draft_save", return_value=True), patch.object(bot, "buttons_menu"):
+            for key, expected in (("mode","ephemeral"), ("rich","ephemeral"), ("mode","inline")):
+                bot._handle_buttons_mode_toggle(123,123,789,f"p_buttons_{key}_toggle:draft")
+                self.assertEqual(draft["buttons_mode"], expected)
 
+    def test_media_input_and_embed_replacement(self):
+        draft = bot.new_draft(123)
+        draft.update(title="Show & Tell", title_entities=[dict(type="bold",offset=0,length=4)])
+        state = dict(flow="post", step="media", pid=draft["id"])
+        with patch.object(bot, "_session", return_value=state), patch.object(bot, "draft_load", return_value=draft), \
+             patch.object(bot, "draft_save", return_value=True), patch.object(bot, "log_activity"), \
+             patch.object(bot, "_post_return"), patch.object(bot, "_delete_admin_input_async"):
+            bot._handle_admin_text_unlocked(123,123,{"text":"https://example.org/p.jpg?a=1&b=2"})
+            for preview in (True,False):
+                method, body = bot.publish_payload(draft, 123, preview=preview)
+                self.assertEqual(method,"sendRichMessage")
+                self.assertIn('<img src="https://example.org/p.jpg?a=1&amp;b=2"/>',body["rich_message"]["html"])
+                self.assertIn("<b>Show</b> &amp; Tell",body["rich_message"]["html"])
+            bot._handle_admin_text_unlocked(123,123,{"photo":[{"file_id":"photo"}]})
+            self.assertEqual(bot.publish_payload(draft,123)[0],"sendPhoto")
+            state["step"]="media_replace"
+            bot._handle_admin_text_unlocked(123,123,{"text":"https://example.org/file.mp4"})
+            self.assertIn("<video ",bot.publish_payload(draft,123)[1]["rich_message"]["html"])
+            self.assertFalse(bot._embed_block('javascript:alert(1)'))
 
-class RichButtonModeToggleTests(unittest.TestCase):
-    def test_three_modes_toggle_without_resetting_rich_to_ephemeral(self):
-        draft = {"id": "draft-toggle-ci", "buttons_mode": "inline", "created_by": 123}
-        saved = []
-        with patch.object(bot, "draft_load", return_value=draft), \
-             patch.object(bot, "draft_save", side_effect=lambda value: saved.append(value["buttons_mode"]) or True), \
-             patch.object(bot, "_builder_preview_refresh"), \
-             patch.object(bot, "buttons_menu"):
-            bot._handle_buttons_mode_toggle(123, 456, 789, "p_buttons_rich_toggle:draft-toggle-ci")
-            self.assertEqual(draft["buttons_mode"], "rich")
-            bot._handle_buttons_mode_toggle(123, 456, 789, "p_buttons_mode_toggle:draft-toggle-ci")
-            self.assertEqual(draft["buttons_mode"], "ephemeral")
-            bot._handle_buttons_mode_toggle(123, 456, 789, "p_buttons_rich_toggle:draft-toggle-ci")
-            self.assertEqual(draft["buttons_mode"], "rich")
-            bot._handle_buttons_mode_toggle(123, 456, 789, "p_buttons_rich_toggle:draft-toggle-ci")
-            self.assertEqual(draft["buttons_mode"], "inline")
-        self.assertEqual(saved, ["rich", "ephemeral", "rich", "inline"])
+    def test_preview_tap_returns_private_action(self):
+        draft = bot.new_draft(123)
+        draft.update(title="Test", buttons_mode="ephemeral", button_items=[dict(kind="callback", text="Tap", response_text="Hello")])
+        first = bot._builder_preview_payload(draft,123)
+        self.assertEqual(first,bot._builder_preview_payload(draft,123))
+        token = first[1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        with patch.object(bot, "_content_tg", return_value={"ok":True}) as send, patch.object(bot, "answer") as ack:
+            bot._handle_ephemeral_button_callback(dict(data=token,id="query",message={"chat":{"id":123,"type":"private"}}))
+            self.assertEqual(send.call_args.args[1]["text"],"Hello")
+            self.assertEqual(send.call_args.args[1]["ephemeral_message_parameters"],{"callback_query_id":"query"})
+            ack.assert_called_once_with("query")
 
+    def test_preview_switch_retires_old_album(self):
+        with patch.object(bot, "BUILDER_PREVIEWS", {(123,"old"):dict(chat_id=123,message_id=10,message_ids=[10,11])}), \
+             patch.object(bot, "_draft_panel_refs_load",return_value={}), patch.object(bot,"_draft_panel_refs_save"), \
+             patch.object(bot,"_content_tg",return_value={"ok":True,"result":{"message_id":12}}), \
+             patch.object(bot,"_delete_builder_preview_messages") as delete:
+            bot._builder_preview_refresh(123,123,dict(id="new",title="New"))
+            delete.assert_called_once_with(123,[10,11],123)
