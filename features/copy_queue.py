@@ -39,15 +39,17 @@ def controls(tg, uid, state, saved):
     if any(t["status"] != "queued" for t in saved):
         return _edit(tg, uid, mid, "Copy interrupted. Check the last delivery. Use /cancel to clear the queue without replaying posts.")
     token = task["_id"]
+    message_label = "message" if task["count"] == 1 else "messages"
+    dest_label = "destination" if len(task["destinations"]) == 1 else "destinations"
     return _edit(tg, uid, mid,
-                 f"COPY MESSAGES · TASK {task['sequence']}\n✨ Saved {task['count']} message(s) for "
-                 f"{len(task['destinations'])} destination(s).\nSend another source for the same destinations, "
+                 f"COPY MESSAGES · TASK {task['sequence']}\n✨ Saved {task['count']} {message_label} for "
+                 f"{len(task['destinations'])} {dest_label}.\nSend another source for the same destinations, "
                  "choose Add Task to change them, or tap Start.",
                  [[{"text": "Add Task", "callback_data": "copyq:add:" + token},
                    {"text": "Start", "callback_data": "copyq:start:" + token}]])
 
 
-def save(tg, uid, state, last=None):
+def save(tg, uid, state, last=None, done_id=None):
     mid = state.get("progress_message_id")
     if not mid:
         return tg("sendMessage", {"chat_id": uid, "text": "The task message is missing. Restart /copy_messages."})
@@ -61,7 +63,7 @@ def save(tg, uid, state, last=None):
         first = int(state.get("source_first_id") or 0)
         task = {"uid": uid, "_id": state.setdefault("task_id", secrets.token_hex(12)),
                 "status": "queued", "sequence": (saved[-1]["sequence"] + 1 if saved else 1),
-                "destinations": state["destinations"], "mid": mid,
+                "destinations": state["destinations"], "mid": mid, "done_id": done_id,
                 "source": uid if entries else state["source_chat_id"],
                 "first": entries or first, "last": last,
                 "source_title": state.get("source_title") or "Direct messages",
@@ -91,7 +93,10 @@ def restore(tg, uid, state):
         task["mid"] = result["result"]["message_id"]
         _items().update_one({"_id": task["_id"], "uid": uid}, {"$set": {"mid": task["mid"]}})
     state["progress_message_id"] = saved[-1]["mid"]
-    controls(tg, uid, state, saved)
+    if controls(tg, uid, state, saved).get("ok"):
+        for task in saved:
+            if task.get("done_id"):
+                tg("deleteMessage", {"chat_id": uid, "message_id": task["done_id"]})
     return True
 
 

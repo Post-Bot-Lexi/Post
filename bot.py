@@ -1301,6 +1301,15 @@ def _command_panel_ids_load(chat_id):
 
     key = COMMAND_PANEL_KEY_PREFIX + str(chat_id)
     value = _setting(key, [])
+    # bot_settings is memory-backed. Only tracked owner DM IDs belong in the
+    # durable per-user record, so a worker restart need not orphan reports.
+    if supabase and chat_id in ADMIN_IDS:
+        try:
+            record = supabase.db[PROCESS_CANCEL_FENCES_COLLECTION].find_one({"uid": chat_id})
+            if record and "panel_ids" in record:
+                value = record["panel_ids"]
+        except Exception as exc:
+            print(f"PANEL IDS LOAD ERROR chat={chat_id} type={type(exc).__name__}", flush=True)
     if not isinstance(value, list):
         value = []
 
@@ -1338,6 +1347,15 @@ def _command_panel_ids_save(chat_id, ids):
     with COMMAND_PANEL_IDS_MEMORY_LOCK:
         COMMAND_PANEL_IDS_MEMORY[chat_id] = list(clean)
 
+    if supabase and chat_id in ADMIN_IDS:
+        try:
+            supabase.db[PROCESS_CANCEL_FENCES_COLLECTION].update_one(
+                {"uid": chat_id}, {"$set": {"panel_ids": [mid for cid, mid in clean if cid == chat_id]}},
+                upsert=True,
+            )
+            return True
+        except Exception as exc:
+            print(f"PANEL IDS SAVE ERROR chat={chat_id} type={type(exc).__name__}", flush=True)
     key = COMMAND_PANEL_KEY_PREFIX + str(chat_id)
     return _save_setting(
         key,
@@ -8305,7 +8323,9 @@ def _process_message_impl(msg):
             return
         try: tg("deleteMessage",{"chat_id":cid,"message_id":int(msg.get("message_id") or 0)})
         except Exception: pass
-        _clear_session(uid); _builder_preview_refresh(uid,cid,d); builder(cid,None,d); return
+        _clear_session(uid)
+        builder(cid, None, d)  # The builder refreshes the preview once, after the panel.
+        return
     state=_session(uid)
     picker=state.get("destination_picker") or {}
     picker_requests=state.get("destination_picker_requests") or {}
@@ -9882,6 +9902,11 @@ def _initialize_background_services():
     except Exception as exc:
         print(f"CHANGE QUEUE RECOVERY ERROR: {type(exc).__name__}: {exc}", flush=True)
         traceback.print_exc()
+    try:
+        if _forward_feature and hasattr(_forward_feature, "recover_pending"):
+            _feature_panel_call(_forward_feature, "recover_pending", tg, is_admin, ADMIN_IDS, _command_panel_ids_load)
+    except Exception as exc:
+        print(f"COPY QUEUE RECOVERY ERROR: {type(exc).__name__}", flush=True)
     try:
         if _auto_feature and hasattr(_auto_feature, "recover_pending"):
             _feature_panel_call(_auto_feature, "recover_pending", tg, is_admin, ADMIN_IDS)

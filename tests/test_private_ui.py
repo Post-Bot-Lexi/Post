@@ -500,3 +500,39 @@ class TaskMessages(ChatHarness):
         self.assertEqual(jobs[0]["panel_message_id"], 401)
         self.assertEqual(self.last, 401)
         self.check_controls()
+
+    def test_restart_reattaches_copy_controls_without_replaying_or_reviving_stale_tasks(self):
+        from types import SimpleNamespace
+        from core.mongo_storage import _MemoryDatabase
+        store = SimpleNamespace(db=_MemoryDatabase())
+        state = self._destination()
+        with patch.object(bot, "supabase", store):
+            self.message(9, text="input")
+            self.message(10, text="/done")
+            bot._command_panel_ids_save(self.uid, [(self.uid, state["progress_message_id"])])
+            self.forwarder._STATES.clear()
+            bot.COMMAND_PANEL_IDS_MEMORY.clear()
+            self.calls.clear()
+            bot._feature_panel_call(self.forwarder, "recover_pending", bot.tg, bot.is_admin,
+                                    {self.uid}, bot._command_panel_ids_load)
+            self.assertEqual(self.forwarder._STATES[self.uid]["progress_message_id"], 401)
+            self.assertEqual(self.calls[0][0], "editMessageText")
+            self.assertTrue(any(m=="deleteMessage" and p["message_id"]==10 for m,p in self.calls))
+            self.assertFalse(any(m in ("copyMessage","sendMessage") for m,p in self.calls))
+            self.forwarder._STATES.clear()
+            bot._command_panel_ids_save(self.uid, [(self.uid, 555)])
+            bot.COMMAND_PANEL_IDS_MEMORY.clear()
+            self.forwarder.recover_pending(bot.tg, bot.is_admin, {self.uid}, bot._command_panel_ids_load)
+            self.assertNotIn(self.uid, self.forwarder._STATES)
+
+    def test_edit_import_sends_one_preview_after_reusing_the_prompt(self):
+        with patch.object(bot, "_edit_source_permission", return_value=(True, "")), \
+             patch.object(bot, "_lookup_source_keyboard", return_value=None), \
+             patch.object(bot, "has_access", return_value=True), patch.object(bot, "touch_user"), \
+             patch.object(bot, "EDIT_DRAFTS", {}):
+            self.message(1, text="/edit")
+            self.forward(2, 123, text=None, caption="QA", photo=[{"file_id":"photo","width":100,"height":100}])
+        self.assertEqual([m for m,p in self.calls if m in ("sendMessage","editMessageText","sendPhoto")],
+                         ["sendMessage","editMessageText","sendPhoto"])
+        self.assertEqual(next(p["message_id"] for m,p in self.calls if m=="editMessageText"), 401)
+        self.assertFalse(any(m.startswith("edit") and p["chat_id"] < 0 for m,p in self.calls))

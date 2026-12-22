@@ -958,7 +958,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
 
         if state.get("step") == "messages" and state.get("queue_mode"):
             if command == "/done":
-                copy_queue.save(tg, uid, state)
+                copy_queue.save(tg, uid, state, done_id=mid)
                 _delete(tg, cid, mid)
                 return True
             entries = state["source_message_ids"]
@@ -967,7 +967,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 entries.append({"message_id": mid, "copy_chat_id": uid,
                                 "markup_chat_id": chat_id or uid, "markup_message_id": source_mid or mid,
                                 "reply_markup": msg.get("reply_markup")})
-            _prompt(tg, uid, state, f"{len(entries)} messages selected. Send more or use /done to save this task.")
+            label = "message" if len(entries) == 1 else "messages"
+            _prompt(tg, uid, state, f"{len(entries)} {label} selected. Send more or use /done to save this task.")
             return True
 
         if state.get("step") == "messages" and command == "/done":
@@ -1107,3 +1108,25 @@ def handle_callback(cq, tg, is_admin, admin_ids):
             copy_queue.next_task(tg, uid, state, True)
             _destination_prompt(tg, uid, state, "Select destinations for the next task, then tap Confirm.")
         return True
+
+def recover_pending(tg, is_admin, admin_ids, tracked_ids):
+    """Reattach saved controls only to the currently open copy conversation."""
+    for uid in admin_ids:
+        if not is_admin(uid):
+            continue
+        with _LOCK:
+            if uid in _STATES:
+                continue
+            tracked = tracked_ids(uid)
+            if not tracked:
+                continue
+            saved = copy_queue.tasks(uid)
+            if not saved or tracked[-1] != (uid, saved[-1]["mid"]):
+                continue
+            state = {"queue_mode": True, "progress_message_id": saved[-1]["mid"], "bot_messages": []}
+            result = copy_queue.controls(tg, uid, state, saved)
+            if result.get("ok"):
+                _STATES[uid] = state
+                for task in saved:
+                    if task.get("done_id"):
+                        _delete(tg, uid, task["done_id"])
