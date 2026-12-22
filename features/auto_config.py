@@ -282,7 +282,8 @@ def validate(cfg, *, allow_empty_destination=False):
             type(ids) is list
             and len(ids) <= (max(8, len(base[key])) if key != "links_channel" else 1)
             and (ids or (key == "delivery" and allow_empty_destination))
-            and all(type(i) is int and -(2**52) < i < 0 for i in ids)
+            # PyMongo returns Telegram's long chat IDs as bson.int64.Int64.
+            and all(isinstance(i, int) and not isinstance(i, bool) and -(2**52) < i < 0 for i in ids)
             and len(ids) == len(set(ids)),
             f"Choose distinct channel or group IDs for {key}.",
         )

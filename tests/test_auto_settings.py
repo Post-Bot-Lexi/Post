@@ -5,6 +5,8 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch, Mock
 
+from bson import BSON
+
 import bot
 from core.mongo_storage import _MemoryCollection
 from features import (
@@ -37,6 +39,16 @@ class SettingsStore(TestCase):
             cfg.load(None)
         with patch.object(self.db, "find_one", side_effect=TimeoutError), self.assertRaises(TimeoutError):
             cfg.load(self.db)
+
+    def test_large_channel_ids_survive_mongo_bson_and_json_round_trips(self):
+        doc = cfg.load(self.db)
+        doc["settings"]["delivery"] = [-1001234567890]
+        restored = BSON.encode(doc).decode()
+        self.assertEqual(cfg.load(Mock(find_one=Mock(return_value=restored)))["settings"], doc["settings"])
+        self.assertEqual(cfg.import_data(cfg.export_data(restored)), doc["settings"])
+        for invalid in (False, True, 0, 1, -100100.0, "-100100", -(2**52)):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                cfg.validate(dict(restored["settings"], processing=[invalid]))
 
     def test_concurrent_writers_and_bounded_history(self):
         def write(n):
