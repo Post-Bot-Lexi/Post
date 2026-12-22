@@ -3552,7 +3552,7 @@ def draft_save(draft):
 
 TEMPLATE_TABLE = "b2_post_templates"
 _TEMPLATE_FIELDS = (
-    "embed_url", "embed_style", "embed_position",
+    "embed_url", "embed_style", "embed_position", "embed_size",
     "title", "title_entities", "rich_title_format", "rich_title_content",
     "rich_title_title_html", "rich_is_rtl", "rich_media", "media_items", "media", "button_items", "buttons",
     "button_row_formats", "button_row_explicit", "button_format", "buttons_mode",
@@ -3614,7 +3614,7 @@ def _template_apply(draft, uid, template_id):
         snapshot=rows[0].get("data") or {}
         if not isinstance(snapshot,dict):
             return False
-        draft.update(embed_url="", embed_style="inside", embed_position="bottom")
+        draft.update(embed_url="", embed_style="inside", embed_position="bottom", embed_size="large")
         for key in _TEMPLATE_FIELDS:
             if key in snapshot:
                 draft[key]=copy.deepcopy(snapshot[key])
@@ -4168,7 +4168,7 @@ def _link_embed(d):
 
 def _embed_summary(d):
     position = d.get("embed_position", "bottom")
-    label = "Link Preview" if _link_embed(d) else "Embedded Media"
+    label = "Linked Embed" if d.get("embed_style")=="link" else "Normal Embed"
     return label + " · " + (f"After line {position}" if isinstance(position, int) else position.title())
 
 
@@ -4178,9 +4178,12 @@ def _embed_controls(d, rows):
         return btn(("✓ " if selected else "") + label, f"p_embed:{pid}:{action}",
                    style="success" if selected else "primary")
     pos = d.get("embed_position", "bottom")
+    linked = d.get("embed_style") == "link"
+    rows.insert(0, [option("Linked Embed", "link", linked), option("Normal Embed", "inside", not linked)])
+    if _link_embed(d):
+        small = d.get("embed_size") == "small"
+        rows.insert(1, [option("Small", "small", small), option("Large", "large", not small)])
     if d.get("rich_title_format") not in ("html", "markdown"):
-        rows.insert(0, [option("With Link", "link", _link_embed(d)),
-                        option("Without Link", "inside", not _link_embed(d))])
         if not _link_embed(d) and "\n" in d.get("title", ""):
             rows.insert(1, [option("Move Up", "up"), option("Move Down", "down")])
     rows.insert(1, [option("Above Text", "top", pos == "top"), option("Below Text", "bottom", pos == "bottom")])
@@ -4194,7 +4197,9 @@ def _set_embed_option(d, action):
     rich = d.get("rich_title_format") in ("html", "markdown")
     if action in ("top", "bottom"):
         d["embed_position"] = action
-    elif action in ("link", "inside") and not rich:
+    elif action in ("small", "large") and _link_embed(d):
+        d["embed_size"] = action
+    elif action in ("link", "inside"):
         d["embed_style"] = action
         if action == "link" and isinstance(pos, int):
             d["embed_position"] = "bottom"
@@ -4207,11 +4212,24 @@ def _set_embed_option(d, action):
     return True
 
 
-def _open_media_prompt(uid,chat_id,mid,d):
+def _choose_post_media(uid, cid, mid, d):
+    pid = d["id"]
+    if d.get("embed_url"):
+        return _open_media_prompt(uid, cid, mid, d)
+    if (d.get("edit_target") or {}).get("has_media"):
+        return _open_media_prompt(uid, cid, mid, d, "normal")
+    rows = [[btn("Normal", f"p_pickmedia:{pid}:normal"), btn("Embed", f"p_pickmedia:{pid}:embed")]]
+    if _media_items_get(d):
+        rows.append([btn("Remove Media", f"p_media_remove:{pid}")])
+    rows.append([btn("Back", f"p_open:{pid}")])
+    return edit(cid, mid, "MEDIA\n\nNormal attaches a file. Embed places an image or video from a URL in your post.", rows)
+
+
+def _open_media_prompt(uid,chat_id,mid,d,choice=None):
     pid = d["id"]
     items = _media_items_get(d)
     step = "media_replace" if items else "media"
-    _prompt(uid,"post",step,mid=mid,pid=pid,return_cb=f"p_open:{pid}", **({"media_index":0} if items else {}))
+    _prompt(uid,"post",step,mid=mid,pid=pid,return_cb=f"p_open:{pid}", **({"media_choice":choice} if choice else {}), **({"media_index":0} if items else {}))
     rows = [[btn("Back", f"p_open:{pid}")]]
     if items or d.get("embed_url"):
         rows.insert(0, [btn("Remove Media", f"p_media_remove:{pid}")])
@@ -4220,6 +4238,10 @@ def _open_media_prompt(uid,chat_id,mid,d):
         hint = "Send replacement media. Existing media posts cannot be converted to embedded text in place."
     elif d.get("rich_title_content"):
         hint = "Paste a direct image or video URL to embed it in this rich post."
+    if choice == "normal":
+        hint = "Upload a photo, video or file."
+    elif choice == "embed":
+        hint = "Paste a public HTTP(S) image or video URL."
     if d.get("embed_url"):
         _embed_controls(d, rows)
         hint = _embed_summary(d) + "\n\n" + hint
@@ -5147,6 +5169,8 @@ def _rich_post_payload(d,chat_id,preview=False,count_value=None):
     if count_value is None:count_value=_post_count_next_value(count_template,d.get("title_count") or 0)
     if count_value is not None:content,_=_replace_post_count(content,[],count_value)
     if embed:
+        if d.get("embed_style") == "link":
+            embed += '<p><a href="' + html_lib.escape(d["embed_url"], quote=True) + '">Open media</a></p>'
         content = (embed + "\n\n" + content).rstrip() if position == "top" else (content + "\n\n" + embed).lstrip()
     if rich_buttons:content=content+"\n"+embedded_buttons
     if len(content.encode("utf-8"))>32768 or fmt not in {"html","markdown"}:return None
@@ -5342,7 +5366,7 @@ def publish_payload(d, chat_id=None, count_value=None, preview=False):
     if valid:
         data["entities"] = valid
     if _link_embed(d):
-        data["link_preview_options"] = {"url": d["embed_url"], "prefer_large_media": True,
+        data["link_preview_options"] = {"url": d["embed_url"], ("prefer_small_media" if d.get("embed_size")=="small" else "prefer_large_media"): True,
                                         "show_above_text": d.get("embed_position") == "top"}
     if markup:
         data["reply_markup"] = kb(markup)
@@ -6071,6 +6095,12 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         post_menu(chat_id)
         return True
 
+    if step in {"media","media_replace"}:
+        choice = s.get("media_choice")
+        if (choice=="normal" and msg.get("text")) or (choice=="embed" and not msg.get("text")):
+            panel_send(uid, chat_id, "Upload a file." if choice=="normal" else "Send a direct media URL.",
+                       [[btn("Back",f"p_media:{pid}")]])
+            return True
     if step == "name":
         name_text,name_entities=_prepare_post_name_content(msg,100)
         value = name_text
@@ -6128,6 +6158,8 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         if not _embed_block(url) or (d.get("edit_target") or {}).get("has_media"):
             panel_send(uid,chat_id,"Send a direct HTTP(S) media URL or upload a file. Existing media posts require a file.",[[btn("Back",f"p_open:{pid}")]])
             return True
+        if not d.get("embed_url"):
+            d.update(embed_style="inside", embed_position="bottom", embed_size="large")
         d.update(embed_url=url, media_items=[], media=None)
         d.pop("cover_file_id", None)
         d.pop("edit_cover_file_id", None)
@@ -7460,6 +7492,14 @@ def _callback_impl(cq):
             draft_save(d)
             _post_return(uid,cid,d,fallback=f"p_open:{pid}")
         return
+    if data.startswith("p_pickmedia:"):
+        _,pid,choice=data.split(":",2)
+        d=draft_load(pid,uid)
+        if d and choice in ("normal","embed"):
+            if choice=="normal" and d.get("rich_title_content"):
+                return edit(cid,mid,"Use a normal title before attaching a separate file.",[[btn("Back",f"p_media:{pid}")]])
+            _open_media_prompt(uid,cid,mid,d,choice)
+        return
     if data.startswith("p_embed:"):
         _, pid, action = data.split(":", 2)
         d = draft_load(pid, uid)
@@ -7477,7 +7517,7 @@ def _callback_impl(cq):
         if d:
             answer(cq.get("id"), "")
             _clear_session(uid)
-            _open_media_prompt(uid,cid,mid,d)
+            _choose_post_media(uid,cid,mid,d)
         return
     if data.startswith("p_edit_cover:"):
         pid=data.split(":",1)[1]; d=draft_load(pid,uid)
@@ -9227,7 +9267,7 @@ def post_editor_load():
     if _media_items_get(d) or bool((d.get("edit_target") or {}).get("has_media")):
         return jsonify(ok=False,error="Remove the separate Media attachment before using the Visual Rich Editor."),409
     media_preview={str(item.get("id")):_post_editor_media_preview_url(uid,pid,str(item.get("id"))) for item in (d.get("rich_media") or []) if isinstance(item,dict) and item.get("id")}
-    return jsonify(ok=True,name=str(d.get("name") or "Post"),title=str(d.get("title") or ""),title_html=str(d.get("rich_title_title_html") or ""),html=str(d.get("rich_title_content") or ""),is_rtl=bool(d.get("rich_is_rtl")),media_preview=media_preview)
+    return jsonify(ok=True,embed_url=d.get("embed_url") or "",embed_style=d.get("embed_style","inside"),embed_position=d.get("embed_position","bottom"),name=str(d.get("name") or "Post"),title=str(d.get("title") or ""),title_html=str(d.get("rich_title_title_html") or ""),html=str(d.get("rich_title_content") or ""),is_rtl=bool(d.get("rich_is_rtl")),media_preview=media_preview)
 
 
 def _post_editor_media_preview_url(uid, pid, media_id):
@@ -9372,11 +9412,17 @@ def post_editor_save():
         return jsonify(ok=False,error="Post draft was not found or access is denied."),404
     if _media_items_get(d) or bool((d.get("edit_target") or {}).get("has_media")):
         return jsonify(ok=False,error="Remove the separate Media attachment and reopen the Rich Editor."),409
+    if "embed_url" in body:
+        url = str(body.get("embed_url") or "").strip()
+        if url and not _embed_block(url):
+            return jsonify(ok=False,error="Invalid embed URL."),400
+        d.update(embed_url=url, embed_style="link" if body.get("embed_style")=="link" else "inside",
+                 embed_position="top" if body.get("embed_position")=="top" else "bottom")
     rich_html=str(body.get("html") or "")
     title_text=str(body.get("title") or "")[:256]
     title_html=str(body.get("title_html") or "")[:4096]
     title_markup=title_html or (_html_escape(title_text) if title_text else "")
-    if not rich_html.strip() and not title_markup:
+    if not rich_html.strip() and not title_markup and not d.get("embed_url"):
         return jsonify(ok=False,error="Post content is empty."),400
     if len(("<h1>"+title_markup+"</h1>"+rich_html if title_markup else rich_html).encode("utf-8"))>32768:
         return jsonify(ok=False,error="Rich content exceeds the 32,768-byte limit."),400
