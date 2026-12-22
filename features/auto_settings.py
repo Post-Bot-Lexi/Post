@@ -16,7 +16,7 @@ GROUPS = {
     "Post Templates": (*config.TEMPLATES, "audio", "branding"),
     "Media": (*config.PHOTOS, "caption_above", "allow_video_documents"),
     "Quality": ("qualities", "button_columns"),
-    "Stickers": config.STICKERS,
+    "Post Extras": config.STICKERS,
     "Destinations": config.DESTINATIONS,
     "File Bots": ("helpers", "metadata_batch", "prompt_timeout", "count_timeout", "forward_delay_ms"),
     "Processing": ("scan_batch", "scan_workers", "media_workers", "scan_progress", "episode_progress"),

@@ -183,7 +183,7 @@ def test_title_menu_uses_https_web_app_and_real_newlines(monkeypatch):
     assert "\\\\n" not in text
     assert "\n" in text
 
-def test_ephemeral_keyboard_uses_private_callback_tokens_and_preview_noop(monkeypatch):
+def test_ephemeral_keyboard_uses_private_callback_tokens_and_live_preview(monkeypatch):
     stored = []
     monkeypatch.setattr(bot, "_ephemeral_button_action_store", lambda token, button: stored.append((token, button)) or True)
     button = {"text": "Open", "kind": "url", "url": "https://example.com"}
@@ -193,7 +193,7 @@ def test_ephemeral_keyboard_uses_private_callback_tokens_and_preview_noop(monkey
     assert stored[0][1]["url"] == "https://example.com"
 
     preview = bot._build_ephemeral_keyboard([[button]], preview=True)
-    assert preview[0][0]["callback_data"] == "preview_noop"
+    assert preview[0][0]["callback_data"].startswith("ep:preview_")
     assert len(stored) == 1
 
 
@@ -296,7 +296,7 @@ def test_buttons_menu_exposes_inline_ephemeral_toggle_and_response(monkeypatch):
     bot.buttons_menu(123, 456, draft)
     labels = [item["text"] for row in captured["rows"] for item in row]
     callbacks = [item.get("callback_data") for row in captured["rows"] for item in row]
-    assert "ɪɴʟɪɴᴇ ʙᴜᴛᴛᴏɴꜱ" in labels
+    assert "ɴᴏʀᴍᴀʟ ʙᴜᴛᴛᴏɴꜱ" in labels
     assert any(value == "p_buttons_mode_toggle:b2_menu" for value in callbacks)
     assert "Mode: <b>Ephemeral</b>" in captured["text"]
 
@@ -313,7 +313,7 @@ def test_ephemeral_destination_accepts_channels(monkeypatch):
     assert bot._ephemeral_destination_error("-1001234567890") is None
 
 class EphemeralButtonTests(unittest.TestCase):
-    def test_ephemeral_keyboard_tokens_and_preview_noop(self):
+    def test_ephemeral_keyboard_tokens_and_live_preview(self):
         stored = []
         button = {"text": "Open", "kind": "url", "url": "https://example.com"}
         with patch.object(bot, "_ephemeral_button_action_store", side_effect=lambda token, item: stored.append((token, item)) or True):
@@ -322,7 +322,7 @@ class EphemeralButtonTests(unittest.TestCase):
         self.assertTrue(rows[0][0]["callback_data"].startswith("ep:"))
         self.assertLessEqual(len(rows[0][0]["callback_data"].encode("utf-8")), 64)
         self.assertEqual(stored[0][1]["url"], "https://example.com")
-        self.assertEqual(preview[0][0]["callback_data"], "preview_noop")
+        self.assertTrue(preview[0][0]["callback_data"].startswith("ep:preview_"))
         self.assertEqual(len(stored), 1)
 
     def test_ephemeral_callback_sends_private_url_response(self):
@@ -440,7 +440,7 @@ class EphemeralButtonTests(unittest.TestCase):
             bot.buttons_menu(123, 456, draft)
             labels = [item["text"] for row in captured["rows"] for item in row]
             callbacks = [item.get("callback_data") for row in captured["rows"] for item in row]
-            self.assertIn("ɪɴʟɪɴᴇ ʙᴜᴛᴛᴏɴꜱ", labels)
+            self.assertIn("ɴᴏʀᴍᴀʟ ʙᴜᴛᴛᴏɴꜱ", labels)
             self.assertIn("p_buttons_mode_toggle:b2_menu", callbacks)
             self.assertIn("Mode: <b>Ephemeral</b>", captured["text"])
             captured.clear()
