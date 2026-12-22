@@ -461,7 +461,7 @@ def _anime_queue_prompt(tg, uid, state, message, allow_actions=True, recovery=Fa
     payload = {"chat_id": int(uid), "text": message + "\nUse /cancel to cancel the queue.", "reply_markup": markup}
     if panel_id:
         result = tg("editMessageText", dict(payload, message_id=panel_id))
-        if not result.get("ok"):
+        if not result.get("ok") and "message to edit not found" in str(result.get("description", "")).lower():
             print(f"ANIME QUEUE PANEL EDIT ERROR uid={uid} message_id={panel_id}: {result}", flush=True)
             result = tg("sendMessage", payload)
     else:
@@ -526,6 +526,15 @@ def _anime_queue_offer_recovery(tg, uid, state, message):
             _persist_state(uid, state)
     return True
 
+def _next_process_panel(tg, uid, state):
+    mid = int(state.get("queue_control_panel_id") or 0)
+    if mid and state.get("saved_report"):
+        tg("editMessageReplyMarkup", {"chat_id": uid, "message_id": mid,
+                                      "reply_markup": {"inline_keyboard": []}})
+        return 0
+    return mid
+
+
 def _animeT_starters_prompt(tg, uid, state, notice=None):
     state["step"] = "animeT_starters"
     starters = state.setdefault("animeT_starter_messages", [])
@@ -541,10 +550,8 @@ def _animeT_starters_prompt(tg, uid, state, notice=None):
     }
     if panel_id:
         result = tg("editMessageText", dict(payload, message_id=panel_id))
-        if not result.get("ok"):
+        if not result.get("ok") and "message to edit not found" in str(result.get("description", "")).lower():
             result = tg("sendMessage", payload)
-            if result.get("ok"):
-                _delete(tg, uid, panel_id)
     else:
         result = tg("sendMessage", payload)
     if result.get("ok"):
@@ -704,10 +711,15 @@ def _anime_queue_save_task(tg, uid, state):
     if not _anime_queue_append(uid, task):
         tg("sendMessage", {"chat_id": uid, "text": "Queue storage failed. This process was not queued; check MongoDB and retry."})
         return True
-    result = tg("editMessageText", {
-        "chat_id": int(uid), "message_id": report_mid, "text": details,
-        "reply_markup": {"inline_keyboard": []},
-    })
+    queue_state = {
+        "queue_mode": True, "animeT_process": True, "saved_report": True,
+        "queue_control_panel_id": report_mid, "animeT_panel_id": report_mid,
+        "destinations": copy.deepcopy(state.get("destinations") or []),
+        "destination_ids": list(state.get("destination_ids") or []),
+        "destination_id": state.get("destination_id"),
+    }
+    result = _anime_queue_prompt(tg, uid, queue_state, details +
+        "\n\nSend the next starter, choose No Starters or tap Start to run the queue.")
     if not result.get("ok"):
         print(f"ANIME QUEUE PROCESS PANEL EDIT ERROR uid={uid} message_id={report_mid}: {result}", flush=True)
         if not _anime_queue_pop(uid, task["animeT_task_id"]):
@@ -716,20 +728,8 @@ def _anime_queue_save_task(tg, uid, state):
             tg("sendMessage", {"chat_id": uid, "text": "The process panel could not be saved as its report, so this process was not queued. Please retry."})
         return True
     _cleanup_prompt(tg, uid, state)
-    queue_state = {
-        "step": "queue_confirm",
-        "queue_mode": True,
-        "animeT_process": True,
-        "prompt_ids": [],
-        "destinations": copy.deepcopy(state.get("destinations") or []),
-        "destination_ids": list(state.get("destination_ids") or []),
-        "destination_id": state.get("destination_id"),
-    }
     _STATES[uid] = queue_state
-    _anime_queue_prompt(
-        tg, uid, queue_state,
-        "Process {} saved. Its setup panel is now its status/report. Send the next process starter message, or tap Start to run saved processes sequentially.".format(count + 1),
-    )
+    _persist_state(uid, queue_state)
     return True
 
 
@@ -794,16 +794,6 @@ def _anime_queue_run_next(tg, uid):
         _ANIME_QUEUE_TOTALS.pop(int(uid), None)
         _STATES.pop(int(uid), None)
         _anime_queue_clear(uid)
-        text = "All queued /anime processes completed in the configured order."
-        if panel_id:
-            result = tg("editMessageText", {
-                "chat_id": int(uid), "message_id": panel_id, "text": text,
-                "reply_markup": {"inline_keyboard": []},
-            })
-            if not result.get("ok"):
-                print(f"ANIME QUEUE FINAL PANEL EDIT ERROR uid={uid} message_id={panel_id}: {result}", flush=True)
-        else:
-            tg("sendMessage", {"chat_id": int(uid), "text": text})
         return
     task = _anime_queue_peek(uid)
     if task is None:
@@ -991,7 +981,7 @@ def _anime_queue_start(tg, uid, state):
     if not _anime_queue_set_status(uid, running=True, active_task_id="", total_count=queue_count):
         tg("sendMessage", {"chat_id": int(uid), "text": "Could not mark the /anime queue as running in MongoDB. No process was started; check the database and retry."})
         return True
-    if panel_id and not state.get("queue_recovery_prompt_in_task_panel"):
+    if panel_id and not state.get("saved_report") and not state.get("queue_recovery_prompt_in_task_panel"):
         _delete(tg, uid, panel_id)
     _cleanup_prompt(tg, uid, state)
     _STATES.pop(int(uid), None)
@@ -3697,6 +3687,9 @@ def handle_callback(cq, tg, is_admin, admin_ids):
         state = _get_state(uid)
         if uid not in admin_ids or not is_admin(uid) or str(chat.get("type") or "") != "private" or not state:
             return True
+        expected = int(state.get("queue_control_panel_id") or _anime_process_message_id(state) or 0)
+        if state.get("animeT_process") and expected and mid and mid != expected:
+            return True
         if data == "animeT:queue:continue" and state.get("queue_recovery_pending"):
             state.pop("queue_recovery_pending", None)
             if not _persist_state(uid, state):
@@ -3760,7 +3753,7 @@ def handle_callback(cq, tg, is_admin, admin_ids):
         if state.get("queue_recovery_pending"):
             return True
         if data == "animeT:queue:no-starters" and state.get("step") == "queue_confirm":
-            panel_id = int(state.get("queue_control_panel_id") or mid)
+            panel_id = _next_process_panel(tg, uid, state)
             fresh = {
                 "step": "animeT_starters", "mode": "single",
                 "prompt_ids": [panel_id] if panel_id else [],
@@ -4284,7 +4277,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 return True
             if choice in {"start", "done"}:
                 _anime_queue_start(tg, uid, state)
-                _delete(tg, uid, mid)
+                if mid != state.get("queue_control_panel_id"):
+                    _delete(tg, uid, mid)
                 return True
             if command:
                 return False
@@ -4296,10 +4290,11 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _anime_queue_prompt(tg, uid, state, "Maximum 100 Anime processes saved. Tap Start to run the queue.")
                 _delete(tg, uid, mid)
                 return True
+            panel_id = _next_process_panel(tg, uid, state)
             fresh = {
                 "step": "animeT_starters", "mode": "single", "prompt_ids": [], "posts": [], "count": 0,
-                "animeT_panel_id": int(state.get("queue_control_panel_id") or mid),
-                "animeT_process_message_id": int(state.get("queue_control_panel_id") or mid),
+                "animeT_panel_id": panel_id,
+                "animeT_process_message_id": panel_id,
                 "destinations": copy.deepcopy(state.get("destinations") or []),
                 "destination_ids": list(state.get("destination_ids") or []),
                 "destination_id": state.get("destination_id"),

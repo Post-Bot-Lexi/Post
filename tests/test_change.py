@@ -1682,8 +1682,8 @@ class ChangeTaskQueueTests(unittest.TestCase):
         self.assertEqual(task["caption"], "caption")
         self.assertEqual(task["change_report_message_id"], 800)
         self.assertEqual(change._STATES[uid]["step"], "queue_confirm")
-        self.assertEqual(change._STATES[uid]["progress_message_id"], 901)
-        self.assertNotEqual(change._STATES[uid]["progress_message_id"], task["change_report_message_id"])
+        self.assertFalse(any(m == "sendMessage" for m, _ in calls))
+        self.assertEqual(change._STATES[uid]["progress_message_id"], task["change_report_message_id"])
         keyboards = [p.get("reply_markup", {}).get("inline_keyboard") for m, p in calls if m in {"sendMessage", "editMessageText"}]
         self.assertIn([[
             {"text": "Start", "callback_data": "change:queue:start"},

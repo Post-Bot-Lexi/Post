@@ -502,7 +502,7 @@ def _show_picker(tg, uid, state, settings):
                 button["text"] = _small_caps(button["text"])
     anchor = tg("sendMessage", {
         "chat_id": int(uid),
-        "text": "<i>Select Option Below.</i>",
+        "text": "<i>Select Option Below.👇</i>",
         "parse_mode": "HTML",
         "reply_markup": reply_keyboard,
     })

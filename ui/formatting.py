@@ -110,3 +110,8 @@ def is_notice(value):
     plain = TAG.sub("", str(value)).strip().translate(SMALL).lower()
     return bool(re.match(r"^(?:❌|⚠|failed|invalid|could not|error|save failed|nothing to |no buttons|the (?:template|post) could not)", plain)
                 or "could not be saved" in plain or "final save failed" in plain)
+
+
+def is_cancel(button):
+    label = button.get("text", "") if isinstance(button, dict) else str(button)
+    return bool(re.match(r"^[^a-z]*cancel\b", label.translate(SMALL).lower()))

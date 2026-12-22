@@ -75,9 +75,13 @@ def start(ui, uid, mid=None):
     state = Batch()
     _STATES[uid] = state
     title = "REPLACE MEDIA\n\nSend one photo, video, live photo, animation, audio file or document."
-    rows = [[ui.btn("Cancel", "rm:cancel", style="danger")]]
-    result = (ui.edit(uid, mid, title, rows, uid=uid) if mid
-              else ui.command_panel_send(uid, uid, title, rows))
+    rows = [[ui.btn("Back", "root")]] if mid and ui.PAGE_PARENTS.get(uid) else None
+    if mid and not rows:
+        result = ui.tg("editMessageText", {"chat_id": uid, "message_id": mid,
+                     "text": title, "reply_markup": {"inline_keyboard": []}})
+    else:
+        result = (ui.edit(uid, mid, title, rows, uid=uid) if mid
+                  else ui.command_panel_send(uid, uid, title, rows))
     if not result.get("ok"):
         clear(uid)
 

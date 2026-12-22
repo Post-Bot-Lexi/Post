@@ -1251,11 +1251,8 @@ class AnimeTQueueTests(unittest.TestCase):
             if method == "editMessageText" and "Process 1 · Saved" in payload.get("text", "")
         )
         self.assertEqual(report_edit["message_id"], 98)
-        self.assertEqual(report_edit["reply_markup"], {"inline_keyboard": []})
-        queue_control = next(
-            payload for method, payload in calls
-            if method == "sendMessage" and "Start" in str(payload.get("reply_markup", ""))
-        )
+        self.assertFalse(any(method == "sendMessage" for method, payload in calls))
+        queue_control = report_edit
         self.assertEqual(
             queue_control["reply_markup"]["inline_keyboard"],
             [[

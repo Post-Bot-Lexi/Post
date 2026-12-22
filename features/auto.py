@@ -126,6 +126,53 @@ def _save_job(job, **changes):
         return False
 
 
+def _active_jobs(uid):
+    jobs, _ = _collections()
+    if jobs is None:
+        raise RuntimeError("Temporary job storage is unavailable.")
+    return sorted(jobs.find({"uid": int(uid), "status": "active"}),
+                  key=lambda j: (int(j.get("queue_index") or 0), str(j.get("_id"))))
+
+
+def _current_job(uid):
+    saved = _active_jobs(uid)
+    return next((j for j in saved if j.get("step") != "queued"), saved[-1] if saved else None)
+
+
+def _queue_controls(tg, job):
+    label = str(job.get("anime_name") or "Season")[:100]
+    count = len(_active_jobs(job["uid"]))
+    return _panel(tg, job, f"AUTO · TASK {job.get('queue_index', count)}\n"
+                  f"✨ {label} saved. {count} queued.\n"
+                  "Forward the next FIRST video to add a task, or tap Start.",
+                  [[{"text": "Start", "callback_data": "auto:start"}]])
+
+
+def _begin_queue(tg, uid):
+    saved = _active_jobs(uid)
+    if not saved or any(j["step"] != "queued" for j in saved):
+        return False
+    return _advance_queue(tg, saved[0], start=True)
+
+
+def _advance_queue(tg, job, start=False):
+    uid = int(job["uid"])
+    jobs, _ = _collections()
+    with _LOCK:
+        if uid in _CANCEL_REQUESTED or (start and uid in _RUNNING):
+            return False
+        claim = jobs.update_one({"_id": job["_id"], "uid": uid, "status": "active",
+                                 "step": "queued", "cancel_requested": {"$ne": True}},
+                                {"$set": {"step": "scanning"}})
+        if not claim.matched_count:
+            return False
+        job["step"] = "scanning"
+        _STATES[uid] = job["job_id"]
+        if start:
+            return _start_worker(tg, job)
+        return True
+
+
 def _load_job(uid):
     jobs, _ = _collections()
     if jobs is None:
@@ -136,7 +183,7 @@ def _load_job(uid):
             job = jobs.find_one({"_id": str(job_id), "uid": int(uid)})
             if job:
                 return job
-        job = jobs.find_one({"uid": int(uid), "status": "active"})
+        job = _current_job(uid)
         if job:
             _STATES[int(uid)] = str(job.get("job_id") or job.get("_id"))
             return job
@@ -220,7 +267,8 @@ def _cleanup_job(uid, job_id):
     with _LOCK:
         if _STATES.get(int(uid)) == str(job_id):
             _STATES.pop(int(uid), None)
-        _CANCEL_REQUESTED.discard(int(uid))
+        if int(uid) not in _RUNNING:
+            _CANCEL_REQUESTED.discard(int(uid))
     return True
 
 
@@ -583,9 +631,9 @@ def _panel(tg, job, text, rows=None):
     uid = int(job["uid"])
     if not rows and not text.startswith("AUTO · "):
         return tg("sendMessage", {"chat_id": uid, "text": str(text)[:3900]})
-    if not rows:
-        rows = [[{"text": "Cancel", "callback_data": "auto:cancel"}]]
-    rows = copy.deepcopy(rows)
+    rows = [[button for button in row if button.get("callback_data") != "auto:cancel"]
+            for row in copy.deepcopy(rows or [])]
+    rows = [row for row in rows if row]
     for row in rows:
         for button in row:
             button["callback_data"] += ":" + job["job_id"]
@@ -609,6 +657,8 @@ def _panel(tg, job, text, rows=None):
             return result
         if "message to edit not found" not in error:
             return result
+    if not rows:
+        payload.pop("reply_markup", None)
     result = tg("sendMessage", payload)
     if result.get("ok"):
         new_id = int((result.get("result") or {}).get("message_id") or 0)
@@ -619,13 +669,8 @@ def _panel(tg, job, text, rows=None):
 
 
 def _finish_panel(tg, job, notice):
-    # Retire job-specific callback tokens and keep a usable navigation button.
-    uid, mid = int(job["uid"]), int(job.get("panel_message_id") or 0)
-    if mid:
-        tg("editMessageText", {"chat_id": uid, "message_id": mid,
-            "text": "AUTO\n\nSend /auto to start another job.",
-            "reply_markup": {"inline_keyboard": [[{"text": "Back", "callback_data": "ui:exit"}]]}})
-    tg("sendMessage", {"chat_id": uid, "text": notice})
+    label = str(job.get("anime_name") or "Auto")[:120]
+    return _panel(tg, job, f"AUTO · TASK {job.get('queue_index', 1)}\n{label}\n{notice}")
 
 
 def _delete_input(tg, uid, message_id):
@@ -1331,10 +1376,21 @@ def _run_job(tg, job):
                 raise RuntimeError("File Bot generation is marked as already started; automatic replay is unsafe.")
             if step == "delivery":
                 _run_delivery(tg, job)
-                _finish_panel(tg, job, "✨ All episodes were processed and posted in order.")
+                _check_cancel(uid)
+                report = _finish_panel(tg, job, "✨ Posted episodes {}–{} in order.".format(
+                    job.get("first_episode", "?"), job.get("last_episode", "?")))
+                if not report.get("ok"):
+                    raise RuntimeError("Could not update the delivery report.")
                 _delete_input(tg, uid, job.get("details_message_id"))
-                _cleanup_job(uid, job["job_id"])
-                return
+                if not _cleanup_job(uid, job["job_id"]):
+                    return
+                remaining = _active_jobs(uid)
+                if not remaining or remaining[0].get("step") != "queued":
+                    return
+                job = remaining[0]
+                if not _advance_queue(tg, job):
+                    return
+                continue
             return
     except _AutoCancelled:
         _finish_panel(tg, job, "Operation cancelled. Temporary job data is being deleted.")
@@ -1364,6 +1420,7 @@ def _run_job(tg, job):
     finally:
         with _LOCK:
             _RUNNING.discard(uid)
+            _CANCEL_REQUESTED.discard(uid)
 
 
 def _start_worker(tg, job):
@@ -1388,6 +1445,9 @@ def _cancel(tg, uid, job):
     with _LOCK:
         running = uid in _RUNNING
         _CANCEL_REQUESTED.add(uid)
+    for waiting in _active_jobs(uid):
+        if waiting["job_id"] != job_id and waiting.get("step") == "queued":
+            _cleanup_job(uid, waiting["job_id"])
     if running:
         jobs, _ = _collections()
         if jobs is not None:
@@ -1413,6 +1473,13 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return True
         existing = _load_job(uid)
         if existing:
+            # Reopening by slash command starts a fresh view. Prior reports are
+            # retired only after Telegram accepts the replacement.
+            existing["panel_message_id"] = 0
+            if existing.get("step") == "queued":
+                _queue_controls(tg, existing)
+                _delete_input(tg, cid, mid)
+                return True
             _panel(
                 tg, existing,
                 "An /auto job is already active at stage: {}.\nResume it or cancel its temporary data before starting another job.".format(existing.get("step")),
@@ -1432,6 +1499,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
         job = {
             "job_id": job_id,
             "uid": int(uid),
+            "queue_index": 1,
             "status": "active",
             "step": "first",
             "created_at": datetime.now(timezone.utc),
@@ -1459,6 +1527,29 @@ def handle_message(msg, tg, is_admin, admin_ids):
         return True
     if command:
         return False
+
+    if job.get("step") == "queued":
+        if text.casefold() == "start":
+            _begin_queue(tg, uid)
+            _delete_input(tg, cid, mid)
+            return True
+        if len(_active_jobs(uid)) >= 100:
+            _queue_controls(tg, job)
+            return True
+        source_chat, source_id = change._forwarded_source_message(msg, tg)
+        if not source_chat or not source_id:
+            _panel(tg, job, "Forward the next FIRST video or tap Start on the saved task.")
+            return True
+        previous = job
+        job = {"job_id": secrets.token_hex(12), "uid": uid, "status": "active",
+               "step": "first", "queue_index": int(previous.get("queue_index", 1)) + 1,
+               "created_at": datetime.now(timezone.utc), "panel_message_id": 0}
+        if not _save_job(job):
+            _panel(tg, previous, "Could not register the new task. The saved queue is unchanged.")
+            return True
+        _STATES[uid] = job["job_id"]
+        tg("editMessageReplyMarkup", {"chat_id": uid, "message_id": previous["panel_message_id"],
+                                      "reply_markup": {"inline_keyboard": []}})
 
     if job.get("step") == "first":
         source_chat, source_id = change._forwarded_source_message(msg, tg)
@@ -1536,11 +1627,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return True
         job["anime_name"] = str(parsed.get("title") or "").strip()
         job["parsed_details"] = parsed
-        job["step"] = "scanning"
-        _save_job(job)
         try:
             job["configuration"] = _validate_configuration(tg)
-            _save_job(job)
         except Exception as exc:
             job["step"] = "configuration_failed"
             job["last_error"] = str(exc)
@@ -1548,7 +1636,10 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _panel(tg, job, "AUTO · CONFIGURATION BLOCKED\n\n" + str(exc)[:2200],
                    [[{"text": "CANCEL", "callback_data": "auto:cancel"}]])
             return True
-        _start_worker(tg, job)
+        if not _save_job(job, step="queued"):
+            _panel(tg, job, "Could not save this task. Send the details again.")
+            return True
+        _queue_controls(tg, job)
         return True
 
     if job.get("step") == "missing_input":
@@ -1597,6 +1688,9 @@ def handle_callback(cq, tg, is_admin, admin_ids):
     if (job_id != job.get("job_id") or int(chat.get("id") or 0) != uid
             or int((cq.get("message") or {}).get("message_id") or 0) != int(job.get("panel_message_id") or 0)):
         return True
+    if data == "auto:start" and job.get("step") == "queued":
+        _begin_queue(tg, uid)
+        return True
     if data == "auto:cancel":
         _cancel(tg, uid, job)
         return True
@@ -1632,7 +1726,7 @@ def recover_pending(tg, is_admin, admin_ids):
         try:
             for stale in jobs.find({"uid": uid, "status": "cleanup_pending"}):
                 _cleanup_job(uid, stale["_id"])
-            job = jobs.find_one({"uid": int(uid), "status": "active"})
+            job = _current_job(uid)
             if job and job.get("cancel_requested"):
                 _cleanup_job(uid, job["_id"])
                 continue
@@ -1642,6 +1736,9 @@ def recover_pending(tg, is_admin, admin_ids):
         if not job:
             continue
         _STATES[int(uid)] = str(job.get("job_id") or job.get("_id"))
+        if job.get("step") == "queued":
+            _queue_controls(tg, job)
+            continue
         if job.get("step") in {"change_uncertain", "filebots_started", "filebots_interrupted", "delivery_uncertain"}:
             rows = [[{"text": "CANCEL TEMPORARY JOB", "callback_data": "auto:cancel"}]]
             note = (

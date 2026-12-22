@@ -21,7 +21,7 @@ class Timer:
         self.cancelled = True
 
 
-class OwnerChat(unittest.TestCase):
+class ChatHarness(unittest.TestCase):
     uid = 783456
 
     def setUp(self):
@@ -32,7 +32,7 @@ class OwnerChat(unittest.TestCase):
         self.chat = {"type": "private", "id": self.uid}
         for key in ("ACTIVE_PANELS", "ACTIVE_CHAT_PANELS", "PRIVATE_TRANSIENT_MESSAGES",
                     "COMMAND_PANEL_IDS_MEMORY", "SESSIONS", "PAGE_PARENTS", "DIRECT_PAGES",
-                    "BUILDER_PREVIEWS"):
+                    "BUILDER_PREVIEWS", "PICKER_ANCHORS"):
             self.stack.enter_context(patch.object(bot, key, {}))
         self.stack.enter_context(patch.object(replace_media, "_STATES", {}))
         self.stack.enter_context(patch.object(replace_media.threading, "Timer", Timer))
@@ -65,6 +65,7 @@ class OwnerChat(unittest.TestCase):
         return [b["callback_data"] for row in payload["reply_markup"]["inline_keyboard"]
                 for b in row if formatting.is_back(b)]
 
+class OwnerChat(ChatHarness):
     def test_direct_post_and_menu_post_use_one_page_with_contextual_back(self):
         self.message(17, text="/post")
         first = self.calls[0][1]
@@ -106,9 +107,9 @@ class OwnerChat(unittest.TestCase):
         self.calls.clear()
         self.message(6, text="/caption")
         self.assertEqual(self.calls[0][0], "sendMessage")
-        self.assertIn("inline_keyboard", self.calls[0][1]["reply_markup"])
-        self.assertEqual(self.calls[-1][0], "sendMessage")
-        self.assertNotIn("reply_markup", self.calls[-1][1])
+        self.assertEqual(sum(m == "sendMessage" for m,p in self.calls), 1)
+        self.assertNotIn("reply_markup", self.calls[0][1])
+        self.assertIn("Format 1", self.calls[0][1]["text"])
         deleted = {n for m, p in self.calls if m == "deleteMessages" for n in p["message_ids"]}
         self.assertTrue({401, 402, 6}.issubset(deleted))
         self.assertNotIn(403, deleted)
@@ -197,16 +198,19 @@ class OwnerChat(unittest.TestCase):
             self.assertIn(5, self.calls[-1][1]["message_ids"])
 
     def test_native_picker_reuses_panel_and_has_one_keyboard_anchor(self):
-        with patch.object(bot._forward_feature, "_STATES", {}):
+        from features import copy_queue
+        from core.mongo_storage import _MemoryCollection
+        with patch.object(bot._forward_feature, "_STATES", {}), patch.object(copy_queue, "_ITEMS", _MemoryCollection()):
             self.message(1, text="/copy_messages")
             sent = [p for m,p in self.calls if m == "sendMessage"]
             self.assertEqual(len(sent), 2)
             self.assertIn("keyboard", sent[1]["reply_markup"])
-            picker = next(p for m,p in self.calls if m == "editMessageText")
-            self.assertEqual(picker["message_id"], 401)
+            self.assertEqual(sent[1]["text"], "<i>Select Option Below.👇</i>")
+            picker = sent[0]
+            self.assertNotIn("reply_markup", picker)
             self.assertIn("DESTINATION SELECTION", picker["text"])
             self.assertNotIn("_ui_picker", picker)
-            self.assertFalse(self.back(picker))
+            self.assertEqual(bot._forward_feature._STATES[self.uid]["progress_message_id"], 401)
 
     def test_settings_entry_remembers_where_navigation_started(self):
         self.message(1, text="/settings")
@@ -277,3 +281,122 @@ class CommandMenus(unittest.IsolatedAsyncioTestCase):
             self.assertIn("replace_media", owner)
             self.assertFalse({"admin", "owner"} & set(owner))
             self.assertEqual(calls[1].kwargs["scope"].chat_id, 42)
+
+class TaskMessages(ChatHarness):
+    def setUp(self):
+        super().setUp()
+        from features import anime, auto, change, copy_queue, forward, addadmin
+        from core.mongo_storage import _MemoryCollection
+        self.auto, self.change, self.anime = auto, change, anime
+        self.copy, self.forwarder = copy_queue, forward
+        for feature in (anime, auto, change, forward):
+            self.stack.enter_context(patch.object(feature, "_STATES", {}))
+        for mod, names in [(anime, ("_DB_COLLECTION", "_QUEUE_COLLECTION", "_QUEUE_ITEMS_COLLECTION")),
+                           (change, ("_QUEUE_COLLECTION", "_QUEUE_ITEMS_COLLECTION")),
+                           (auto, ("_JOBS", "_ITEMS")), (addadmin, ("_COLLECTION",)),
+                           (copy_queue, ("_ITEMS",))]:
+            for name in names:
+                self.stack.enter_context(patch.object(mod, name, _MemoryCollection()))
+        self.stack.enter_context(patch.object(change, "_bot_admin_check", return_value=(True, "")))
+        self.stack.enter_context(patch.object(forward, "_bot_admin_check", return_value=(True, "")))
+        self.stack.enter_context(patch.object(auto, "_validate_configuration", return_value={}))
+        self.stack.enter_context(patch.object(auto, "_CAPTION_PARSE", return_value=({"season": "01", "title": "Sample"}, None)))
+        self.stack.enter_context(patch.object(auto, "_CAPTION_BUILD", return_value=[]))
+
+    def check_controls(self):
+        for method, body in self.calls:
+            for row in (body.get("reply_markup") or {}).get("inline_keyboard", []):
+                self.assertFalse(any(formatting.is_cancel(b) for b in row), body)
+            if method == "editMessageText":
+                self.assertNotIn("keyboard", body.get("reply_markup") or {})
+
+    def test_auto_two_tasks_and_no_start_until_confirmation(self):
+        auto = self.auto
+        self.message(10, text="/auto")
+        for i in (11, 21):
+            self.forward(i, i)
+            self.forward(i+1, i+1)
+            self.message(i+2, photo=[{"file_id": "media"}], caption="Season Details")
+        saved = auto._active_jobs(self.uid)
+        self.assertEqual([(j["step"], j["panel_message_id"]) for j in saved], [("queued",401),("queued",402)])
+        self.assertFalse(any(m == "copyMessage" for m,p in self.calls))
+        self.check_controls()
+        auto._STATES.clear()
+        auto.recover_pending(bot.tg, lambda uid: True, {self.uid})
+        self.assertEqual(auto._load_job(self.uid)["job_id"], saved[-1]["job_id"])
+        completed = []
+        def run(tg, job):
+            job.update(step="delivery", first_episode=1, last_episode=2)
+            return True
+        with patch.object(auto,"_scan_range",side_effect=run), patch.object(auto,"_run_delivery",side_effect=lambda t,j: completed.append(j["panel_message_id"])), patch.object(auto,"_start_worker",side_effect=auto._run_job):
+            self.tap(401, "auto:start:" + saved[0]["job_id"])
+            self.assertFalse(completed)
+            self.tap(402, "auto:start:" + saved[1]["job_id"])
+            self.tap(402, "auto:start:" + saved[1]["job_id"])
+        self.assertEqual(completed, [401,402])
+        self.assertEqual(auto._active_jobs(self.uid), [])
+        self.assertEqual([p["message_id"] for m,p in self.calls if "Posted episodes" in p.get("text","")],completed)
+        self.assertEqual(self.last,402)
+
+    def test_change_two_tasks_are_distinct_and_cancel_clears(self):
+        self.message(1, text="/change")
+        for i in (10,20):
+            self.message(i, photo=[{"file_id": "image"}], caption="Cover")
+            self.forward(i+1, i)
+            self.forward(i+2, i+1)
+        tasks = list(self.change._queue_items_collection().find({"uid": self.uid}).sort("sequence"))
+        self.assertEqual([t["task"]["change_report_message_id"] for t in tasks], [401,402])
+        self.assertEqual(self.last, 402)
+        self.check_controls()
+        with patch.object(self.change, "_run_change_task_queue") as run:
+            self.tap(401, "change:queue:start")
+            run.assert_not_called()
+        self.message(30,text="/cancel")
+        self.assertEqual(self.change._queue_count(self.uid),0)
+        self.assertIn("cancelled",next(p for m,p in reversed(self.calls) if m == "sendMessage")["text"])
+
+    def test_anime_starters_and_posts_use_same_id(self):
+        self.message(1,text="/anime")
+        self.tap(401,"animeT:starter:none")
+        self.message(3,text="Private test message")
+        self.assertEqual(self.last,401)
+        self.assertTrue(any(m=="editMessageText" and p["message_id"]==401 for m,p in self.calls))
+        self.check_controls()
+
+    def _destination(self):
+        self.message(1,text="/copy_messages")
+        self.forward(2,20)
+        self.message(3,text="Confirm")
+        state=self.forwarder._STATES[self.uid]
+        self.assertEqual(state["step"],"source")
+        return state
+
+    def test_copy_queue_mixed_input_preserves_messages_until_start(self):
+        state=self._destination()
+        self.forward(4,100)
+        self.forward(5,101)
+        self.assertEqual(state["step"],"queue_confirm")
+        first_token=state["token"]
+        self.message(6,text="private QA")
+        self.message(7,text="/done")
+        tasks=self.copy.tasks(self.uid)
+        self.assertEqual([t["count"] for t in tasks],[2,1])
+        self.assertNotEqual(tasks[0]["mid"],tasks[1]["mid"])
+        self.assertEqual(tasks[0]["mid"],401)
+        self.assertFalse(any(m=="copyMessage" for m,p in self.calls))
+        self.tap(401,"copyq:start:"+first_token)
+        self.assertEqual(state["step"],"queue_confirm")
+        last=state["progress_message_id"]
+        sent=[]
+        def send_range(tg,src,start,last,dest,*args,**kwargs):
+            sent.append((src,start,last,dest))
+            return (1 if isinstance(start,list) else 2), []
+        with patch.object(self.forwarder,"_send_range",side_effect=send_range):
+            token = state["token"]
+            self.tap(last,"copyq:start:"+token)
+            state["worker"].join(3)
+            self.tap(last,"copyq:start:"+token)
+        self.assertEqual([t[0] for t in sent],[-10019,self.uid])
+        self.assertEqual(self.copy.tasks(self.uid),[])
+        self.assertEqual([p["message_id"] for m,p in self.calls if "✨ Complete" in p.get("text","")], [401,last])
+        self.check_controls()

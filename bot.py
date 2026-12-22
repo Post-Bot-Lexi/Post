@@ -234,7 +234,7 @@ def _prepare_queued_update(update):
     command_name = text_value.split(maxsplit=1)[0].split("@", 1)[0].lower() if text_value.startswith("/") else ""
     # /done is a harmless legacy input for automatic one-by-one workflows;
     # it must not invalidate an in-flight message processor.
-    is_new_command = (is_private_admin and command_name in OWNER_COMMANDS
+    is_new_command = (is_private_admin and command_name in OWNER_COMMANDS | {"/copy_message"}
                       and command_name != "/done" and not _forwarded(message))
     is_channel_update = bool(update.get("channel_post") or update.get("edited_channel_post"))
     # Channel message IDs belong to their own chat and must not be compared
@@ -358,6 +358,47 @@ def _content_tg(method, payload):
         TG_LOCAL.content = previous
 
 
+TASK_FEATURES = {"change", "anime", "auto", "forward"}
+PICKER_TEXT = "<i>Select Option Below.👇</i>"
+PICKER_ANCHORS = {}
+
+
+def _picker_markup(markup):
+    return isinstance(markup, dict) and any(
+        isinstance(b, dict) and ("request_chat" in b or "request_users" in b)
+        for row in markup.get("keyboard", []) for b in row)
+
+
+def _retire_after_reply(uid, reply_id, pending, panel):
+    """Commit a prompt-first command only when Telegram has returned its real message ID."""
+    TG_LOCAL.pending_command = None
+    if pending.get("continuation"):
+        _delete_command_panel_ids([(uid, m) for m in pending["deferred"] if m != reply_id], uid)
+        return
+    old_ids = _command_panel_ids_load(uid)
+    old = _forget_panel(uid)
+    if old:
+        old_ids.append(old)
+    if panel:
+        _remember_panel(uid, uid, reply_id)
+    PAGE_PARENTS.pop(uid, None)
+    DIRECT_PAGES.pop(uid, None)
+    if pending.get("dismiss_keyboard") and PICKER_ANCHORS.get(uid) != reply_id:
+        _dismiss_native_reply_keyboard(uid)
+    _builder_preview_clear(uid)
+    old_ids.extend((uid, m) for m in pending["deferred"])
+    failed = _delete_command_panel_ids([pair for pair in old_ids if pair != (uid, reply_id)], uid)
+    _command_panel_ids_save(uid, failed + [(uid, reply_id)])
+    _cleanup_private_transient_messages(uid, uid, keep_ids=[reply_id])
+
+
+def _retire_picker(cid, except_id=0):
+    old = PICKER_ANCHORS.get(cid)
+    if old and old != except_id:
+        PICKER_ANCHORS.pop(cid, None)
+        tg("deleteMessage", {"chat_id": cid, "message_id": old})
+
+
 def tg(method, payload=None):
     active_uid = getattr(TG_LOCAL, "process_uid", None)
     active_generation = getattr(TG_LOCAL, "process_generation", None)
@@ -374,13 +415,15 @@ def tg(method, payload=None):
     private = cid > 0 and (cid in ADMIN_IDS or cid == getattr(TG_LOCAL, "private_uid", None))
     ui = (private and method not in {"copyMessage", "copyMessages", "forwardMessage", "forwardMessages"}
           and not getattr(TG_LOCAL, "content", False) and not payload.get("ephemeral_message_parameters"))
-    feature = getattr(TG_LOCAL, "panel_prompt_mode", False)
+    task = getattr(TG_LOCAL, "task_chat", None) == cid and ui
+    feature = getattr(TG_LOCAL, "panel_prompt_mode", False) and not task
     pending = getattr(TG_LOCAL, "pending_command", None)
-    active = _active_panel_for_chat(cid) if private else None
+    fresh = bool(pending and pending["uid"] == cid and pending.get("prompt_first"))
+    active = _active_panel_for_chat(cid) if private and not fresh else None
     panel_id = active[1] if active else 0
     mid = int(payload.get("message_id") or 0)
     if pending and pending["uid"] == cid and method == "sendMessage" and (
-            payload.get("reply_markup") or {}).get("remove_keyboard"):
+            payload.get("reply_markup") or {}).get("remove_keyboard") and payload.get("text") in {"", "\u2063", "Keyboard dismissed."}:
         pending["dismiss_keyboard"] = True
         return {"ok": True, "result": {}}
     if private and method in {"deleteMessage", "deleteMessages"}:
@@ -394,8 +437,29 @@ def tg(method, payload=None):
                 return {"ok": True, "result": True}
             payload["message_ids"] = ids
 
-    if payload.pop("_ui_picker", False) and ui and feature:
-        payload["reply_markup"] = kb([[btn("Cancel", "ui:exit", style="danger")]])
+    payload.pop("_ui_picker", None)
+    picker = ui and method == "sendMessage" and _picker_markup(payload.get("reply_markup"))
+    if picker:
+        payload.update(text=PICKER_TEXT, parse_mode="HTML")
+        payload.pop("entities", None)
+    if task and method in {"editMessageText", "sendMessage", "editMessageReplyMarkup"}:
+        controls = payload.get("reply_markup") or {}
+        for kind in ("inline_keyboard", "keyboard"):
+            if kind in controls:
+                controls = copy.deepcopy(controls)
+                rows = [[b for b in row if not ui_format.is_cancel(b)] for row in controls[kind]]
+                controls[kind] = [row for row in rows if row]
+                payload["reply_markup"] = controls
+        if method == "editMessageText" and not controls.get("inline_keyboard"):
+            payload["reply_markup"] = {"inline_keyboard": []}
+        if method == "sendMessage" and (controls.get("inline_keyboard") == [] or controls.get("keyboard") == []):
+            payload.pop("reply_markup", None)
+        if method == "sendMessage" and getattr(TG_LOCAL, "menu_task_mid", None) and not picker:
+            method = "editMessageText"
+            mid = payload["message_id"] = TG_LOCAL.menu_task_mid
+            TG_LOCAL.menu_task_mid = None
+            if not controls.get("inline_keyboard"):
+                payload["reply_markup"] = {"inline_keyboard": []}
     markup = payload.get("reply_markup")
     inline = markup.get("inline_keyboard") if isinstance(markup, dict) else None
     is_page = bool(inline)
@@ -447,7 +511,7 @@ def tg(method, payload=None):
                             item["text"] = ui_format.button_label(item["text"], _fontpost_small_caps_label)
         payload["reply_markup"] = markup
     # Only a successful page transition retires the previous page's messages.
-    switching = ui and method == "editMessageText" and is_page and mid == panel_id
+    switching = ui and not task and method == "editMessageText" and is_page and mid == panel_id
     if switching:
         with PRIVATE_TRANSIENT_MESSAGES_LOCK:
             previous = set(PRIVATE_TRANSIENT_MESSAGES.get(cid, []))
@@ -458,10 +522,25 @@ def tg(method, payload=None):
         with PRIVATE_TRANSIENT_MESSAGES_LOCK:
             new_ids = set(PRIVATE_TRANSIENT_MESSAGES.get(cid, [])) - previous
         _schedule_private_transient_cleanup(cid, cid, keep_ids=[mid, *new_ids])
-    if ui and method == "sendMessage" and result.get("ok"):
-        sent = int((result.get("result") or {}).get("message_id") or 0)
+    if task and method.startswith("editMessage") and "message is not modified" in str(result.get("description", "")).lower():
+        return {"ok": True, "result": {"message_id": mid}}
+    if ui and method in {"sendMessage", "sendDocument", "editMessageText"} and result.get("ok"):
+        sent = int((result.get("result") or {}).get("message_id") or mid or 0)
+        if sent and fresh and (method.startswith("send") or pending.get("continuation")):
+            _retire_after_reply(cid, sent, pending, is_page and not task)
+        if sent and picker:
+            _retire_picker(cid, sent)
+            PICKER_ANCHORS[cid] = sent
+        elif (markup or {}).get("remove_keyboard"):
+            _retire_picker(cid)
+        if method != "sendMessage":
+            return result
+        if sent and task and not picker and payload.get("text") != "\u2063":
+            ids = _command_panel_ids_load(cid)
+            if (cid, sent) not in ids:
+                _command_panel_ids_save(cid, ids + [(cid, sent)])
         _track_transient(cid, sent)
-        if sent and is_page and feature and not panel_id:
+        if sent and is_page and feature and not panel_id and not fresh:
             _remember_panel(cid, cid, sent)
             _command_panel_ids_save(cid, [(cid, sent)])
     return result
@@ -1386,9 +1465,24 @@ def _feature_panel_call(feature, method_name, *args):
 
     def panel_tg(method, payload=None):
         prior_title = getattr(TG_LOCAL, "feature_title", None)
+        prior_task = getattr(TG_LOCAL, "task_chat", None)
         if owner and generation != _process_generation(owner) and (payload or {}).get("chat_id") == owner:
             return {"ok": False, "description": "Workflow superseded"}
-        TG_LOCAL.feature_title = title
+        if title == "ANIME" and (payload or {}).get("chat_id") in ADMIN_IDS:
+            uid = int(payload["chat_id"])
+            state = feature._STATES.get(uid) or {}
+            report_id = feature._anime_process_message_id(state)
+            if report_id and (state.get("animeT_process") or state.get("queue_task_active")):
+                if method == "deleteMessage" and payload.get("message_id") == report_id:
+                    return {"ok": True, "result": True}
+                markup = payload.get("reply_markup") or {}
+                if (method == "sendMessage" and not markup.get("keyboard")
+                        and payload.get("text") not in {"", "\u2063"}):
+                    method = "editMessageText"
+                    payload = dict(payload, message_id=report_id)
+        TG_LOCAL.feature_title = {"FORWARD": "COPY MESSAGES"}.get(title, title)
+        if title.lower() in TASK_FEATURES:
+            TG_LOCAL.task_chat = owner or (payload or {}).get("chat_id")
         prior = getattr(TG_LOCAL, "panel_prompt_mode", False)
         TG_LOCAL.panel_prompt_mode = True
         try:
@@ -1396,6 +1490,7 @@ def _feature_panel_call(feature, method_name, *args):
         finally:
             TG_LOCAL.panel_prompt_mode = prior
             TG_LOCAL.feature_title = prior_title
+            TG_LOCAL.task_chat = prior_task
 
     # Pass the scoped transport into modules too, so background worker threads
     # keep editing the same panel after the initial handler has returned.
@@ -4559,7 +4654,8 @@ def destination_menu(chat_id,mid,d,show_picker=True,notice=""):
     prompt_text=("Destination added: "+str(notice)+"\n\n" if notice else "")+"Select a destination below, or forward a message from the channel/group you want to use."
     old_prompt_id=int(previous_prompt.get("message_id") or 0) if same_draft else 0
     if old_prompt_id:
-        prompt=tg("editMessageText",{"chat_id":int(previous_prompt.get("chat_id") or chat_id),"message_id":old_prompt_id,"text":prompt_text})
+        prompt_text=PICKER_TEXT
+        prompt=tg("editMessageText",{"chat_id":int(previous_prompt.get("chat_id") or chat_id),"message_id":old_prompt_id,"text":prompt_text,"parse_mode":"HTML"})
         if not prompt.get("ok") and "message is not modified" not in str(prompt.get("description") or "").lower():
             print(f"DESTINATION PICKER PROMPT EDIT ERROR uid={uid} mid={old_prompt_id}: {prompt}",flush=True)
             prompt=tg("sendMessage",{"chat_id":chat_id,"text":prompt_text,"reply_markup":keyboard})
@@ -6478,12 +6574,15 @@ def callback(cq):
         return _callback_impl(cq)
     mid = int(message.get("message_id") or 0)
     active = _active_panel_for_chat(cid)
-    if active and mid and active[1] != mid:
+    if active and mid and active[1] != mid and not data.startswith(("anime:", "animeT:", "auto:", "change:", "copyq:")):
         answer(cq.get("id"), "This page has expired.", True)
         return
     old = getattr(TG_LOCAL, "private_uid", None)
     TG_LOCAL.private_uid = uid
     try:
+        if data.startswith("copyq:"):
+            _feature_panel_call(_forward_feature, "handle_callback", cq, tg, is_admin, ADMIN_IDS)
+            return
         if data.startswith("rm:"):
             if is_admin(uid) and chat.get("type") == "private":
                 replace_media.callback(sys.modules[__name__], uid, mid, data)
@@ -6504,6 +6603,7 @@ def callback(cq):
             PAGE_PARENTS[cid] = parent
         return _callback_impl(cq)
     finally:
+        TG_LOCAL.menu_task_mid = None
         TG_LOCAL.private_uid = old
 
 
@@ -6722,7 +6822,7 @@ def _callback_impl(cq):
             _open_edit(uid, cid, mid)
             return
         if feature_name == "details":
-            _open_feature(uid, cid, "/details", mid)
+
             _set_session(uid, {"flow": "details", "step": "select"})
             tg("sendMessage", {"chat_id": cid, "text": "Choose a type, then select a Telegram user, bot, channel or group.", "reply_markup": _details_keyboard()})
             return
@@ -6731,7 +6831,8 @@ def _callback_impl(cq):
         # Keep the active panel message ID and edit it in place. Feature-specific
         # prompts are transient; the root panel is not replaced by a callback.
         _clear_session(uid)
-        _open_feature(uid, cid, command_for_feature, mid)
+        if command_for_feature in {"/change", "/anime", "/copy_messages"}:
+            TG_LOCAL.menu_task_mid = mid
         fake_message = {
             "message_id": 0,
             "date": int(time.time()),
@@ -7685,7 +7786,7 @@ if _scan_feature:
         print(f"SCAN FEATURE STORAGE/RETRY SETUP ERROR: {_scan_keyboard_error}", flush=True)
 
 
-def _cancel_user_feature_workflows(uid, chat_id=None, notify=False, skip_auto=False):
+def _cancel_user_feature_workflows(uid, chat_id=None, notify=False, skip_auto=False, explicit=False):
     """Clear every feature's transient state before a different command starts."""
     uid = int(uid or 0)
     synthetic = {
@@ -7693,7 +7794,7 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False, skip_auto=Fa
         "from": {"id": uid},
         "chat": {"id": int(chat_id or uid), "type": "private"},
         "text": "/cancel",
-        "superseding_workflow": not notify,
+        "superseding_workflow": not (notify or explicit),
     }
 
     def quiet_tg(method, payload=None):
@@ -7702,7 +7803,11 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False, skip_auto=Fa
         if method == "sendMessage" and isinstance(payload, dict):
             markup = payload.get("reply_markup") or {}
             if isinstance(markup, dict) and markup.get("remove_keyboard"):
-                return tg(method, payload)
+                pending = getattr(TG_LOCAL, "pending_command", None)
+                if pending:
+                    pending["dismiss_keyboard"] = True
+                else:
+                    _dismiss_native_reply_keyboard(uid)
         return {"ok": True, "description": "Superseded workflow cleanup"}
 
     replace_media.clear(uid)
@@ -7726,29 +7831,20 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False, skip_auto=Fa
             EDIT_DRAFTS.pop(key, None)
 
 
-FEATURE_TITLES = {
-    "/caption": "CAPTION", "/copy_messages": "COPY MESSAGES", "/allpromo": "ALL PROMO",
-    "/extract": "EXTRACT", "/change": "CHANGE", "/auto": "AUTO", "/add_admin": "ADD ADMIN",
-    "/replace_links": "REPLACE LINKS", "/details": "DETAILS", "/anime": "ANIME",
-    "/fake_buttons": "FAKE BUTTONS", "/ongoing": "ONGOING", "/set_ongoing": "ONGOING SETTINGS",
-    "/export": "EXPORT", "/done": "SELECTION",
+PROMPT_COMMANDS = {
+    "/caption", "/copy_messages", "/allpromo", "/extract", "/change", "/auto",
+    "/add_admin", "/replace_links", "/details", "/anime", "/fake_buttons",
+    "/ongoing", "/set_ongoing", "/export", "/done", "/cancel", "/stop", "/reset",
 }
-
-
-def _open_feature(uid, cid, command, mid=None):
-    title = FEATURE_TITLES[command]
-    rows = [[btn("Cancel", "ui:exit", style="danger")]]
-    if mid:
-        return edit(cid, mid, title, rows, uid=uid)
-    return command_panel_send(uid, cid, title, rows)
 
 
 def _open_edit(uid, cid, mid=None):
     _set_session(uid, {"flow": "edit", "step": "source"})
     text = ("EDIT POST\n\nForward the original post directly from its source channel. "
             "The bot needs Edit Messages permission in that channel.")
-    rows = [[btn("Cancel Edit", "root", style="danger")]]
-    return edit(cid, mid, text, rows, uid=uid) if mid else command_panel_send(uid, cid, text, rows)
+    if mid:
+        return edit(cid, mid, text, [[btn("Back", "root")]], uid=uid)
+    return command_panel_send(uid, cid, text)
 
 
 def _forwarded(msg):
@@ -7771,6 +7867,9 @@ def process_message(msg):
         return _process_message_impl(msg)
     text = str(msg.get("text") or "").strip()
     command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text.startswith("/") and not _forwarded(msg) else ""
+    if command == "/copy_message":
+        command = "/copy_messages"
+        msg = dict(msg, text=command)
     if command in {"/admin", "/owner"} or (command and not is_admin(uid) and command != "/start"):
         return
     if command and command not in OWNER_COMMANDS:
@@ -7782,7 +7881,9 @@ def process_message(msg):
     try:
         TG_LOCAL.opening_feature = bool(command and command != "/done")
         if command:
-            TG_LOCAL.pending_command = {"uid": uid, "deferred": {mid} if mid else set()}
+            TG_LOCAL.pending_command = {"uid": uid, "deferred": {mid} if mid else set(),
+                                        "prompt_first": command in PROMPT_COMMANDS,
+                                        "continuation": command == "/done"}
         elif mid and _in_workflow(uid) and not any(
                 uid in getattr(mod, "_STATES", {}) for mod in
                 (_auto_feature, _anime_feature, _ongoing_feature, _forward_feature, _allpromo_feature)):
@@ -7853,6 +7954,8 @@ def _process_message_impl(msg):
     core_panel_commands = {"/start", "/commands", "/settings", "/post", "/font_changer", "/edit", "/alarms", "/reminders", "/export"}
     current_state = _session(uid)
     if is_private_admin_input and is_slash_command:
+        if cid in PICKER_ANCHORS and incoming_command != "/done":
+            _dismiss_native_reply_keyboard(cid)
         # Dismiss Details' native request keyboard before cancellation clears its
         # session; otherwise the later check no longer knows it was active.
         if current_state.get("flow") == "details" and incoming_command != "/details":
@@ -7866,6 +7969,7 @@ def _process_message_impl(msg):
                 uid, cid,
                 notify=False,
                 skip_auto=(incoming_command == "/auto"),
+                explicit=incoming_command in {"/cancel", "/stop", "/reset"},
             )
             current_state = {}
     if is_private_admin_input:
@@ -7873,13 +7977,8 @@ def _process_message_impl(msg):
             replace_media.start(sys.modules[__name__], uid)
             return
         if incoming_command in {"/cancel", "/stop", "/reset"}:
-            response = command_panel_send(uid, cid, _page_text("admin_root"), root_menu_rows(True))
-            if response.get("ok"):
-                send(cid, "✨ Process reset." if incoming_command == "/reset" else "Process cancelled.")
+            send(cid, "✨ Process reset." if incoming_command == "/reset" else "✨ Process cancelled.")
             return
-        if incoming_command in FEATURE_TITLES:
-            if not _open_feature(uid, cid, incoming_command).get("ok") and incoming_command != "/done":
-                return
     # /caption is an isolated formatter; route it before other message consumers.
     if is_private_admin_input and (incoming_command == "/caption" or current_state.get("flow") == "caption"):
         try:
@@ -8504,6 +8603,10 @@ def _export_database_data(uid, chat_id):
             result = response.json()
             if not result.get("ok"):
                 raise RuntimeError(str(result.get("description") or "Telegram document upload failed"))
+            exported = int((result.get("result") or {}).get("message_id") or 0)
+            pending = getattr(TG_LOCAL, "pending_command", None)
+            if exported and pending and pending.get("prompt_first"):
+                _retire_after_reply(uid, exported, pending, False)
             print(f"DATABASE EXPORT SUCCESS uid={uid} drafts={len(drafts)} reminders={len(reminders)} bytes={len(content.encode('utf-8'))}", flush=True)
             return True
         finally:
@@ -9767,19 +9870,19 @@ def _initialize_background_services():
         traceback.print_exc()
     try:
         if _anime_feature and hasattr(_anime_feature, "recover_queued_tasks"):
-            _anime_feature.recover_queued_tasks(tg, is_admin, ADMIN_IDS)
+            _feature_panel_call(_anime_feature, "recover_queued_tasks", tg, is_admin, ADMIN_IDS)
     except Exception as exc:
         print(f"ANIME QUEUE RECOVERY ERROR: {type(exc).__name__}: {exc}", flush=True)
         traceback.print_exc()
     try:
         if _change_feature and hasattr(_change_feature, "recover_queued_tasks"):
-            _change_feature.recover_queued_tasks(tg, is_admin, ADMIN_IDS)
+            _feature_panel_call(_change_feature, "recover_queued_tasks", tg, is_admin, ADMIN_IDS)
     except Exception as exc:
         print(f"CHANGE QUEUE RECOVERY ERROR: {type(exc).__name__}: {exc}", flush=True)
         traceback.print_exc()
     try:
         if _auto_feature and hasattr(_auto_feature, "recover_pending"):
-            _auto_feature.recover_pending(tg, is_admin, ADMIN_IDS)
+            _feature_panel_call(_auto_feature, "recover_pending", tg, is_admin, ADMIN_IDS)
     except Exception as exc:
         print(f"AUTO QUEUE RECOVERY ERROR: {type(exc).__name__}: {exc}", flush=True)
         traceback.print_exc()

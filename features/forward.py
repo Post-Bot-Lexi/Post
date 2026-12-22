@@ -5,6 +5,7 @@ exact forwarded source message, while range copies the original source IDs.
 This module never parses or substitutes post text/count variables.
 Messages whose source IDs are hidden by Telegram cannot define a range.
 """
+from features import copy_queue
 import html
 import copy
 import re
@@ -213,10 +214,12 @@ def _prompt(tg, uid, state, text, reply_markup=None):
         edit_payload = dict(payload, message_id=progress_mid)
         result = tg("editMessageText", edit_payload)
         if result.get("ok") or "message is not modified" in str(result.get("description") or "").lower():
-            if reply_markup is None or reply_markup == {"remove_keyboard": True}:
+            if not state.get("queue_mode") and (reply_markup is None or reply_markup == {"remove_keyboard": True}):
                 _dismiss_reply_keyboard(tg, uid)
             return result if result.get("ok") else {"ok": True, "result": {"message_id": progress_mid}}
         print(f"FORWARD PANEL EDIT FAILED uid={uid} message_id={progress_mid}: {result}", flush=True)
+        if state.get("queue_mode") and "message to edit not found" not in str(result.get("description", "")).lower():
+            return result
         # Remove the stale panel before replacing it and update the tracked ID.
         _delete(tg, uid, progress_mid)
         state["progress_message_id"] = 0
@@ -519,6 +522,8 @@ def _send_range(tg, source_chat_id, first_id, last_id, destination_id, cancel_ev
                 break
         else:
             source_markup = _cached_source_markup(markup_chat_id, markup_message_id)
+            if isinstance(source_item, dict):
+                source_markup = source_markup or source_item.get("reply_markup")
 
         copy_payload = {
             "chat_id": int(destination_id),
@@ -674,7 +679,6 @@ def handle_message(msg, tg, is_admin, admin_ids):
     cid = int(chat.get("id") or 0)
     mid = int(msg.get("message_id") or 0)
     text = str(msg.get("text") or "").strip()
-    cleanup_transients(tg, uid, preserve_state=True)
     command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text.startswith("/") else ""
 
     with _LOCK:
@@ -696,8 +700,10 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     cancel_event.set()
                 _cleanup(tg, uid, state)
             _delete(tg, cid, mid)
-            state = {"step": "destination", "bot_messages": [], "destinations": [], "destination_ids": []}
+            state = {"step": "destination", "queue_mode": True, "bot_messages": [], "destinations": [], "destination_ids": []}
             _STATES[uid] = state
+            if copy_queue.restore(tg, uid, state):
+                return True
             _destination_prompt(
                 tg, uid, state,
                 "Select CHANNEL or GROUP destinations. The bot must be an admin with Post Messages permission in each destination.",
@@ -715,6 +721,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
             cancel_event = state.get("cancel_event")
             if cancel_event is not None:
                 cancel_event.set()
+            if state.get("queue_mode") and not msg.get("superseding_workflow"):
+                copy_queue.clear(uid)
             _cleanup(tg, uid, state, mid)
             # _cleanup intentionally preserves the active progress panel; cancel
             # the destination picker completely instead of leaving that panel behind.
@@ -731,6 +739,15 @@ def handle_message(msg, tg, is_admin, admin_ids):
             )
             tg("sendMessage", {"chat_id": cid, "text": message, "reply_markup": {"remove_keyboard": True}})
             return True
+        if state.get("step") == "finished":
+            _STATES.pop(uid, None)
+            return False
+        if state.get("step") == "queue_confirm" and not command:
+            if text.casefold() == "start":
+                copy_queue.start(tg, uid, state, _send_range)
+                _delete(tg, cid, mid)
+                return True
+            copy_queue.next_task(tg, uid, state, False)
         if command and not (command == "/done" and state.get("step") == "messages"):
             if state.get("step") == "destination":
                 _exit_destination_picker(tg, uid, state, mid)
@@ -758,7 +775,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 state["step"] = "source"
                 _prompt(
                     tg, uid, state,
-                    "Send the first source message. Forward a channel/group post with source details to start Range mode (then forward the last post); send a message directly to start One By One mode.",
+                    "Send the first source message. Forward the FIRST and LAST posts for a range, or send messages directly and use /done to save. Tap Start to deliver the queue.",
                     {"remove_keyboard": True},
                 )
                 return True
@@ -840,6 +857,9 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _prompt(tg, uid, state, "First message saved. Now forward the LAST message from the same source channel.")
                 return True
 
+            if state.get("queue_mode"):
+                state.update(step="messages", selection_mode="direct", source_message_ids=[])
+                return handle_message(msg, tg, is_admin, admin_ids)
             # A directly sent message (not a Telegram forward) selects the
             # immediate one-by-one copy mode. Process this very first message
             # below instead of making the admin send it a second time.
@@ -918,6 +938,10 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _delete(tg, cid, mid)
                 _prompt(tg, uid, state, "Last message ID is earlier than the first. Forward the correct LAST message.")
                 return True
+            if state.get("queue_mode"):
+                copy_queue.save(tg, uid, state, source_message_id)
+                _delete(tg, uid, mid)
+                return True
             _cleanup(tg, uid, state, mid)
             state["step"] = "copying"
             state["cancel_event"] = threading.Event()
@@ -930,6 +954,20 @@ def handle_message(msg, tg, is_admin, admin_ids):
             )
             state["worker"] = worker
             worker.start()
+            return True
+
+        if state.get("step") == "messages" and state.get("queue_mode"):
+            if command == "/done":
+                copy_queue.save(tg, uid, state)
+                _delete(tg, cid, mid)
+                return True
+            entries = state["source_message_ids"]
+            if mid and not any(e["message_id"] == mid for e in entries):
+                chat_id, source_mid = _source_channel_message(msg)
+                entries.append({"message_id": mid, "copy_chat_id": uid,
+                                "markup_chat_id": chat_id or uid, "markup_message_id": source_mid or mid,
+                                "reply_markup": msg.get("reply_markup")})
+            _prompt(tg, uid, state, f"{len(entries)} messages selected. Send more or use /done to save this task.")
             return True
 
         if state.get("step") == "messages" and command == "/done":
@@ -1050,3 +1088,22 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return True
 
         return False
+
+def handle_callback(cq, tg, is_admin, admin_ids):
+    uid = int((cq.get("from") or {}).get("id") or 0)
+    message = cq.get("message") or {}
+    chat = message.get("chat") or {}
+    if uid not in admin_ids or not is_admin(uid) or chat.get("id") != uid or chat.get("type") != "private":
+        return False
+    with _LOCK:
+        state = _STATES.get(uid) or {}
+        data = cq.get("data", "")
+        if (state.get("step") != "queue_confirm" or not state.get("token")
+                or message.get("message_id") != state.get("progress_message_id")):
+            return False
+        if data == "copyq:start:" + state["token"]:
+            copy_queue.start(tg, uid, state, _send_range)
+        elif data == "copyq:add:" + state["token"]:
+            copy_queue.next_task(tg, uid, state, True)
+            _destination_prompt(tg, uid, state, "Select destinations for the next task, then tap Confirm.")
+        return True

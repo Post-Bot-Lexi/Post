@@ -87,7 +87,7 @@ def show(tg, uid, state, notice=None, destinations=None, prompt_id_key="destinat
     tracked = state.setdefault(tracked_ids_key, [])
     message_id = int(state.get(prompt_id_key) or 0)
     if message_id:
-        result = tg("editMessageText", {"chat_id": int(uid), "message_id": message_id, "text": text, "parse_mode": "HTML", "_ui_picker": True})
+        result = tg("editMessageText", {"chat_id": int(uid), "message_id": message_id, "text": text, "parse_mode": "HTML"})
         description = str(result.get("description") or "").lower()
         if result.get("ok") or "message is not modified" in description:
             state["progress_message_id"] = message_id
@@ -107,7 +107,7 @@ def show(tg, uid, state, notice=None, destinations=None, prompt_id_key="destinat
     else:
         panel_result = None
     if not message_id:
-        result = tg("sendMessage", {"chat_id": int(uid), "text": text, "parse_mode": "HTML", "_ui_picker": True})
+        result = tg("sendMessage", {"chat_id": int(uid), "text": text, "parse_mode": "HTML"})
         if result.get("ok"):
             message_id = int((result.get("result") or {}).get("message_id") or 0)
             if message_id:
@@ -121,7 +121,7 @@ def show(tg, uid, state, notice=None, destinations=None, prompt_id_key="destinat
             print(f"DESTINATION PANEL SEND FAILED uid={uid}: {result}", flush=True)
             panel_result = result
     if not int(state.get("destination_keyboard_message_id") or 0):
-        keyboard_result = tg("sendMessage", {"chat_id": int(uid), "text": "<i>Select Option Below. 👇</i>", "parse_mode": "HTML", "reply_markup": keyboard(state)})
+        keyboard_result = tg("sendMessage", {"chat_id": int(uid), "text": "<i>Select Option Below.👇</i>", "parse_mode": "HTML", "reply_markup": keyboard(state)})
         if keyboard_result.get("ok"):
             keyboard_mid = int((keyboard_result.get("result") or {}).get("message_id") or 0)
             if keyboard_mid:

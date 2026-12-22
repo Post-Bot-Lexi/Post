@@ -371,7 +371,9 @@ def _progress_prompt(tg, uid, state, text, reply_markup=None):
         result = tg("editMessageText", payload)
         if result.get("ok") or "message is not modified" in str(result.get("description") or "").lower():
             return result if result.get("ok") else {"ok": True, "result": {"message_id": progress_mid}}
-        print(f"CHANGE PANEL EDIT FAILED admin={uid} message_id={progress_mid}: {result}", flush=True)
+        if not any(e in str(result.get("description", "")).lower() for e in ("message to edit not found", "message can't be edited")):
+            return result
+        state["progress_message_id"] = 0
     return _prompt(tg, uid, state, text, reply_markup)
 
 
@@ -395,6 +397,8 @@ def _complete_change_task_report(tg, uid, state, text):
 
 def _prompt(tg, uid, state, text, reply_markup=None):
     raw = str(text or "")
+    if state.get("task_number") and state.get("step") == "cover":
+        raw = f"Task {state['task_number']} of 100\n" + raw
     if "<b>" not in raw and "<i>" not in raw:
         raw = "<i>" + html.escape(raw) + "</i>"
     progress_mid = int(state.get("progress_message_id") or 0)
@@ -407,7 +411,8 @@ def _prompt(tg, uid, state, text, reply_markup=None):
         result = tg("editMessageText", payload)
         if result.get("ok") or "message is not modified" in str(result.get("description") or "").lower():
             return result if result.get("ok") else {"ok": True, "result": {"message_id": progress_mid}}
-        print(f"CHANGE PANEL EDIT FAILED admin={uid} message_id={progress_mid}: {result}; sending fresh prompt", flush=True)
+        if not any(e in str(result.get("description", "")).lower() for e in ("message to edit not found", "message can't be edited")):
+            return result
         # Stale, deleted, or non-editable panel IDs must not block workflow
         # transitions. Fall through to send a new prompt and replace the ID.
         state["progress_message_id"] = 0
@@ -1363,7 +1368,6 @@ def _run_change_task_queue(uid, tg, is_admin, admin_ids):
                 break
             if not remaining:
                 _queue_clear(uid)
-                tg("sendMessage", {"chat_id": int(uid), "text": "All {} /change tasks finished in the saved order.".format(total), "reply_markup": {"remove_keyboard": True}})
                 break
             saved = _queue_peek(uid)
             if saved is None:
@@ -1419,12 +1423,12 @@ def _run_change_task_queue(uid, tg, is_admin, admin_ids):
             report = {"text": "Task {} of {} processing...".format(index, total), "message_id": report_mid}
             def task_tg(method, payload=None):
                 payload = dict(payload or {})
-                if method in {"sendMessage", "editMessageText"} and payload.get("text") and report.get("message_id") and not (payload.get("reply_markup") or {}).get("remove_keyboard"):
+                if method in {"sendMessage", "editMessageText"} and payload.get("chat_id") == uid and payload.get("text") and report.get("message_id"):
                     report["text"] = str(payload.get("text"))
                     # The queue wrapper turns all setup/progress/report sends into
                     # edits of this task's single persistent panel.
                     edit_payload = dict(payload)
-                    edit_payload.pop("reply_markup", None)
+                    edit_payload["reply_markup"] = {"inline_keyboard": []}
                     edit_payload["chat_id"] = int(uid)
                     edit_payload["message_id"] = int(report["message_id"])
                     return tg("editMessageText", edit_payload)
@@ -1758,7 +1762,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             if choice in {"start", "done"}:
                 progress_mid = int(state.get("progress_message_id") or 0)
                 _cleanup(tg, uid, state, mid if mid != progress_mid else None)
-                if progress_mid and mid != progress_mid:
+                if progress_mid and mid != progress_mid and not state.get("saved_report"):
                     _delete(tg, uid, progress_mid)
                 _STATES.pop(uid, None)
                 _run_change_task_queue(uid, tg, is_admin, admin_ids)
@@ -1780,6 +1784,10 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _delete(tg, cid, mid)
                 return True
             progress_mid = int(state.get("progress_message_id") or 0)
+            if state.get("saved_report"):
+                tg("editMessageReplyMarkup", {"chat_id": uid, "message_id": progress_mid,
+                                               "reply_markup": {"inline_keyboard": []}})
+                progress_mid = 0
             fresh = {
                 "step": "caption", "count": 0,
                 "caption": None, "entities": [],
@@ -1790,7 +1798,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 "bot_messages": [],
             }
             _STATES[uid] = fresh
-            _progress_prompt(tg, uid, fresh, "Task {} of 100: Configure the caption, then forward its FIRST and LAST source messages.".format(queue_count + 1))
+            fresh["task_number"] = queue_count + 1
             return handle_message(msg, tg, is_admin, admin_ids)
 
         if state["step"] == "quality_mode":
@@ -2116,7 +2124,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             state["source_first_id"] = int(source_mid)
             state["step"] = "source_last"
             _cleanup(tg, uid, state, mid)
-            _progress_prompt(tg, uid, state, "<i>FIRST forward saved. Now forward the LAST message from the same chat; the whole range will process automatically.</i>")
+            _progress_prompt(tg, uid, state, "<i>FIRST forward saved. Now forward the LAST message from the same chat; the range will be saved for Start.</i>")
             return True
 
         if state.get("step") == "source_one_by_one":
@@ -2276,9 +2284,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     _progress_prompt(tg, uid, state, "Task was not saved because MongoDB is unavailable. Nothing was queued; check the database and retry the LAST forward.")
                     return True
                 _cleanup(tg, uid, state, mid)
-                _progress_prompt(tg, uid, state, "Task {} saved. This panel will show its processing status and final report.".format(queue_count + 1))
                 control_state = {
-                    "step": "queue_confirm",
+                    "step": "queue_confirm", "saved_report": True, "progress_message_id": report_mid,
                     "count": 0,
                     "bot_messages": [],
                     "destination_ids": list(_FIXED_DESTINATIONS),
@@ -2642,21 +2649,6 @@ def handle_callback(cq, tg, is_admin, admin_ids):
     with _LOCK:
         state = _STATES.get(uid)
         callback_mid = int(message.get("message_id") or 0)
-        # Recover the durable queue panel state when a Render restart or stale
-        # in-memory state caused a valid queue button callback to be ignored.
-        if (
-            (not state or callback_mid != int(state.get("progress_message_id") or 0))
-            and data in {"change:queue:next", "change:queue:start"}
-        ):
-            saved_count = _queue_count(uid)
-            if saved_count:
-                state = {
-                    "step": "queue_confirm", "count": 0, "bot_messages": [],
-                    "destination_ids": list(_FIXED_DESTINATIONS),
-                    "destination_id": _FIXED_DESTINATIONS[0],
-                    "queue_mode": True, "progress_message_id": callback_mid,
-                }
-                _STATES[uid] = state
         if not state or callback_mid != int(state.get("progress_message_id") or 0):
             return True
         if data == "change:queue:continue" and state.get("queue_recovery_pending"):
