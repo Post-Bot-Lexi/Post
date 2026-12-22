@@ -5489,6 +5489,9 @@ def _handle_ephemeral_button_callback(cq):
     else:
         response=response or ("You selected: "+label)
     ephemeral_parameters={"callback_query_id":callback_id}
+    actor = (cq.get("from") or {}).get("id")
+    if chat_type == "channel" and actor and not button.get("replace_callback_query_message"):
+        ephemeral_parameters["receiver_user_id"] = int(actor)
     if button.get("replace_callback_query_message"):
         ephemeral_parameters["replace_callback_query_message"]=True
     if response_format in {"html","markdown"}:
@@ -5509,9 +5512,15 @@ def _handle_ephemeral_button_callback(cq):
         payload["reply_markup"]={"inline_keyboard":markup}
     try:
         result=_content_tg(method,payload)
+        if result.get("error_code")==400 and "receiver_user_id" in ephemeral_parameters:
+            # A forwarded post can be in a channel the bot has not joined.
+            payload=dict(payload,ephemeral_message_parameters={"callback_query_id":callback_id})
+            result=_content_tg(method,payload)
     except Exception:
         result={"ok":False}
     if result.get("ok"):
+        if chat_type=="channel":
+            print("EPHEMERAL CHANNEL ACCEPTED explicit_receiver=" + str("receiver_user_id" in payload["ephemeral_message_parameters"]),flush=True)
         answer(callback_id)
     else:
         answer(callback_id, "Private reply unavailable. Please try again.", True)
