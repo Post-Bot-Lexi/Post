@@ -416,10 +416,16 @@ def keys(cfg):
     return tuple(row["key"] for row in cfg["qualities"]) if cfg else DEFAULT_KEYS
 
 
+def episode_token(job):
+    # Older queued jobs may still carry an unpadded starting episode.
+    start = job.get("first_episode_display") or job.get("first_episode", "01")
+    return "{" + str(start).zfill(2) + "count}"
+
+
 def render(template, cfg, job, quality=None):
     """Expand literals without interpreting markup. Remap original Telegram UTF-16 spans."""
     parsed = job.get("parsed_details", {})
-    token = "{" + str(job.get("first_episode_display") or job.get("first_episode", "01")) + "count}"
+    token = episode_token(job)
     fields = dict(
         title=parsed.get("title", ""),
         season=parsed.get("season_display") or parsed.get("season", ""),

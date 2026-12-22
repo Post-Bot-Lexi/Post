@@ -141,6 +141,21 @@ class SettingsStore(TestCase):
                 cfg.save(self.db, 9, 0, dict(self.base, **fields))
         self.assertEqual(cfg.load(self.db)["revision"], 0)
 
+    def test_auto_episode_minimum_two_digits(self):
+        for raw, expected in (("1", "01"), ("9", "09"), ("10", "10"), ("100", "100"), ("007", "007")):
+            self.assertEqual(auto._episode_display(f"Episode'- {raw} S¹", int(raw)), expected)
+        self.assertEqual(auto._episode_display("", 4), "04")
+        job = ui._sample(self.base)
+        job.update(first_episode=1, first_episode_display="1")
+        data = auto._caption_artifacts(job, self.base["qualities"][-1])
+        for ordinal, expected in ((1, "01"), (9, "09"), (10, "10"), (100, "100")):
+            video, _ = change._replace_count(data["change_caption"], data["change_entities"], ordinal)
+            self.assertEqual(auto._episode_display(video, ordinal), expected)
+            self.assertIn(expected, video)
+            for field in ("anime", "episode"):
+                text, _ = anime._replace_count_entities(data[field + "_text"], data[field + "_entities"], ordinal)
+                self.assertIn(expected, text)
+
     def test_custom_entities_and_shared_caption_isolation(self):
         job = ui._sample(self.base)
         job["first_episode_display"] = "0395"

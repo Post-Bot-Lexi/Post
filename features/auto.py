@@ -351,8 +351,8 @@ def _episode_display(value, episode):
         matches = list(re.finditer(pattern, text, re.I))
         values = {match.group(1) for match in matches}
         if len(values) == 1:
-            return next(iter(values))
-    return str(int(episode))
+            return next(iter(values)).zfill(2)
+    return str(int(episode)).zfill(2)
 
 
 def _quality(value, cfg=None):
@@ -630,7 +630,7 @@ def _caption_artifacts(job, quality=None):
     parsed = job.get("parsed_details") or {}
     cfg = _settings(job)
     shared = job.get("shared_html") or _shared_html(parsed, cfg)
-    token = "{{{}count}}".format(str(job.get("first_episode_display") or job.get("first_episode")))
+    token = policy.episode_token(job)
     def build(key):
         template = cfg[key]
         if template is not None:
