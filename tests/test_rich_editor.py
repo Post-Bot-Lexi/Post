@@ -296,8 +296,8 @@ def test_buttons_menu_exposes_inline_ephemeral_toggle_and_response(monkeypatch):
     bot.buttons_menu(123, 456, draft)
     labels = [item["text"] for row in captured["rows"] for item in row]
     callbacks = [item.get("callback_data") for row in captured["rows"] for item in row]
-    assert "ɴᴏʀᴍᴀʟ ʙᴜᴛᴛᴏɴꜱ" in labels
-    assert any(value == "p_buttons_mode_toggle:b2_menu" for value in callbacks)
+    assert "ɪɴʟɪɴᴇ ʙᴜᴛᴛᴏɴꜱ" in labels
+    assert any(value == "p_buttons_set:b2_menu:inline" for value in callbacks)
     assert "Mode: <b>Ephemeral</b>" in captured["text"]
 
     captured.clear()
@@ -440,8 +440,8 @@ class EphemeralButtonTests(unittest.TestCase):
             bot.buttons_menu(123, 456, draft)
             labels = [item["text"] for row in captured["rows"] for item in row]
             callbacks = [item.get("callback_data") for row in captured["rows"] for item in row]
-            self.assertIn("ɴᴏʀᴍᴀʟ ʙᴜᴛᴛᴏɴꜱ", labels)
-            self.assertIn("p_buttons_mode_toggle:b2_menu", callbacks)
+            self.assertIn("ɪɴʟɪɴᴇ ʙᴜᴛᴛᴏɴꜱ", labels)
+            self.assertIn("p_buttons_set:b2_menu:inline", callbacks)
             self.assertIn("Mode: <b>Ephemeral</b>", captured["text"])
             captured.clear()
             bot.button_settings_menu(123, 456, draft, 0)

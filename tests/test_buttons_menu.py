@@ -20,7 +20,7 @@ def test_buttons_menu_only_exposes_normal_and_ephemeral(monkeypatch):
     assert not any(value.startswith("p_btn_style:") for value in callbacks)
     assert not any("ғᴏʀᴍᴀᴛ" in value for value in labels)
     assert not any(value.startswith("p_buttons_rich_toggle:") for value in callbacks)
-    assert "p_buttons_mode_toggle:draft-test" in callbacks
+    assert "p_buttons_set:draft-test:ephemeral" in callbacks
     assert any(value.startswith("p_button_format:") for value in callbacks)
 
 
@@ -158,3 +158,44 @@ class ButtonModeTests(unittest.TestCase):
             self.assertEqual(body["reply_markup"]["inline_keyboard"][0][0]["copy_text"]["text"],"Hidden")
             self.assertEqual(body["ephemeral_message_parameters"],{"callback_query_id":"query"})
             ack.assert_called_once_with("query")
+
+    def test_embed_positions_and_link_preview(self):
+        draft = dict(title="😀 A\nB\nC",embed_url="https://example.org/photo.jpg",
+                     title_entities=[dict(type="bold",offset=0,length=8)])
+        for action, expected in [("top",0), ("down",1), ("down",2), ("up",1), ("bottom",3)]:
+            self.assertTrue(bot._set_embed_option(draft,action))
+            method, data = bot.publish_payload(draft,123,preview=True)
+            self.assertEqual(method,"sendRichMessage")
+            html = data["rich_message"]["html"]
+            self.assertEqual(html.count("<img "),1)
+            before = html.split("<img ")[0]
+            self.assertEqual(sum(c in before for c in "ABC"),expected)
+            self.assertEqual(html.count("<b>"),html.count("</b>"))
+        bot._set_embed_option(draft,"link")
+        for action in ("top","bottom"):
+            bot._set_embed_option(draft,action)
+            method, data = bot.publish_payload(draft,-100)
+            self.assertEqual(method,"sendMessage")
+            self.assertEqual(data["link_preview_options"]["show_above_text"],action=="top")
+            self.assertEqual(data["link_preview_options"]["url"],draft["embed_url"])
+        bot._set_embed_option(draft,"inside")
+        self.assertEqual(bot.publish_payload(draft,123)[0],"sendRichMessage")
+
+    def test_switch_updates_actual_rich_keyboard(self):
+        draft = bot.new_draft(123)
+        draft.update(title="QA",embed_url="https://example.org/image.jpg",
+                     button_items=[dict(text="Open",kind="url",url="https://example.org")])
+        old = bot._builder_preview_payload(draft,123)
+        with patch.object(bot,"draft_load",return_value=draft), patch.object(bot,"draft_save",return_value=True), patch.object(bot,"buttons_menu"):
+            for mode in ("ephemeral","inline"):
+                bot._handle_buttons_mode_toggle(123,123,10,"p_buttons_set:"+draft["id"]+":"+mode)
+                new = bot._builder_preview_payload(draft,123)
+                method, data = bot.preview_ui._edit(old,new,11)
+                self.assertEqual(method,"editMessageReplyMarkup")
+                button = data["reply_markup"]["inline_keyboard"][0][0]
+                if mode=="ephemeral":
+                    self.assertTrue(button["callback_data"].startswith("ep:"))
+                    self.assertNotIn("url",button)
+                else:
+                    self.assertEqual(button["url"],"https://example.org")
+                old = new

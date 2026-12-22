@@ -31,6 +31,12 @@ def _edit(old, new, mid):
     method, payload = new
     req = {"chat_id": payload["chat_id"], "message_id": mid,
            "reply_markup": payload.get("reply_markup") or {"inline_keyboard": []}}
+    # A mode switch must not re-fetch embedded media or reparse the post body.
+    if previous == method and original and method == "sendRichMessage":
+        if original.get("rich_message") == payload.get("rich_message"):
+            return "editMessageReplyMarkup", req
+    if method in TEXT and previous in TEXT and method != previous:
+        return None
     if method in TEXT:
         if previous not in TEXT:
             return None
@@ -77,6 +83,8 @@ def refresh(tg, delete, record, method, data):
                 result = tg(*change)
                 error = str(result.get("description", "")).lower().replace("_", " ")
                 if not result.get("ok") and "message is not modified" not in error and "message not modified" not in error:
+                    if method == "sendRichMessage" and (result.get("error_code") == 400 or "bad request" in error):
+                        break
                     if any(x in error for x in ("message to edit not found", "message can't be edited",
                                                 "message id invalid", "message can't be changed",
                                                 "there is no text in the message to edit")):
