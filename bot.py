@@ -3430,6 +3430,7 @@ def new_draft(uid):
         "rich_is_rtl": False,
         "media": None,
         "embed_url": "",
+        "embed_style": "inside", "embed_position": "bottom",
         "buttons": [[]],
         "button_items": [],
         "buttons_mode": "inline",
@@ -3551,7 +3552,7 @@ def draft_save(draft):
 
 TEMPLATE_TABLE = "b2_post_templates"
 _TEMPLATE_FIELDS = (
-    "embed_url",
+    "embed_url", "embed_style", "embed_position",
     "title", "title_entities", "rich_title_format", "rich_title_content",
     "rich_title_title_html", "rich_is_rtl", "rich_media", "media_items", "media", "button_items", "buttons",
     "button_row_formats", "button_row_explicit", "button_format", "buttons_mode",
@@ -3613,7 +3614,7 @@ def _template_apply(draft, uid, template_id):
         snapshot=rows[0].get("data") or {}
         if not isinstance(snapshot,dict):
             return False
-        draft["embed_url"] = ""
+        draft.update(embed_url="", embed_style="inside", embed_position="bottom")
         for key in _TEMPLATE_FIELDS:
             if key in snapshot:
                 draft[key]=copy.deepcopy(snapshot[key])
@@ -4100,7 +4101,8 @@ def builder(chat_id,mid,d):
     destination_name=_html_escape(destination_name)
     text=_page_text("post_builder",**{"Post Name":post_name,"Destination":destination_name})
     if d.get("embed_url"):
-        text += "\n\nMedia · Embedded link"
+        text += "\n\n" + _embed_summary(d)
+        rows.insert(2, [btn("Image Options", f"p_media:{pid}")])
     if edit_mode and d.get("edit_cover_file_id"):
         text += "\n\nNew cover selected. Tap Save Edit to apply."
     if active_mid:
@@ -4159,6 +4161,52 @@ def post_style_menu(chat_id,mid,d):
     return edit(chat_id,mid,text,rows)
 
 
+def _link_embed(d):
+    return bool(d.get("embed_url") and d.get("embed_style") == "link"
+                and d.get("rich_title_format") not in ("html", "markdown"))
+
+
+def _embed_summary(d):
+    position = d.get("embed_position", "bottom")
+    label = "Link Preview" if _link_embed(d) else "Embedded Media"
+    return label + " · " + (f"After line {position}" if isinstance(position, int) else position.title())
+
+
+def _embed_controls(d, rows):
+    pid = d["id"]
+    def option(label, action, selected=False):
+        return btn(("✓ " if selected else "") + label, f"p_embed:{pid}:{action}",
+                   style="success" if selected else "primary")
+    pos = d.get("embed_position", "bottom")
+    if d.get("rich_title_format") not in ("html", "markdown"):
+        rows.insert(0, [option("With Link", "link", _link_embed(d)),
+                        option("Without Link", "inside", not _link_embed(d))])
+        if not _link_embed(d) and "\n" in d.get("title", ""):
+            rows.insert(1, [option("Move Up", "up"), option("Move Down", "down")])
+    rows.insert(1, [option("Above Text", "top", pos == "top"), option("Below Text", "bottom", pos == "bottom")])
+
+
+def _set_embed_option(d, action):
+    if not _embed_block(d.get("embed_url")):
+        return False
+    lines = str(d.get("title") or "").count("\n") + 1
+    pos = d.get("embed_position", "bottom")
+    rich = d.get("rich_title_format") in ("html", "markdown")
+    if action in ("top", "bottom"):
+        d["embed_position"] = action
+    elif action in ("link", "inside") and not rich:
+        d["embed_style"] = action
+        if action == "link" and isinstance(pos, int):
+            d["embed_position"] = "bottom"
+    elif action in ("up", "down") and not rich and not _link_embed(d):
+        index = pos if isinstance(pos, int) else (0 if pos == "top" else lines)
+        index = min(lines, index) + (-1 if action == "up" else 1)
+        d["embed_position"] = "top" if index <= 0 else "bottom" if index >= lines else index
+    else:
+        return False
+    return True
+
+
 def _open_media_prompt(uid,chat_id,mid,d):
     pid = d["id"]
     items = _media_items_get(d)
@@ -4172,6 +4220,9 @@ def _open_media_prompt(uid,chat_id,mid,d):
         hint = "Send replacement media. Existing media posts cannot be converted to embedded text in place."
     elif d.get("rich_title_content"):
         hint = "Paste a direct image or video URL to embed it in this rich post."
+    if d.get("embed_url"):
+        _embed_controls(d, rows)
+        hint = _embed_summary(d) + "\n\n" + hint
     return edit(chat_id, mid, ("REPLACE MEDIA #1" if items or d.get("embed_url") else "ADD MEDIA") + "\n\n" + hint, rows)
 
 def post_emojis_menu(chat_id, mid, d, page=1):
@@ -4409,13 +4460,16 @@ def buttons_menu(chat_id,mid,d):
     mode=str(d.get("buttons_mode") or "inline").lower()
     rows.insert(0,[btn("Add Button",f"p_btn_add:{d['id']}",emoji_key="5226945370684140473"),btn("Import Buttons",f"p_btn_import:{d['id']}",emoji_key="5436275698664759373")])
     rows.append([btn("Button Layout",f"p_button_format:{d['id']}",emoji_key="5436275698664759373")])
-    toggle_label="Normal Buttons" if mode=="ephemeral" else "Ephemeral Buttons"
-    rows.append([btn(toggle_label,f"p_buttons_mode_toggle:{d['id']}",emoji_key="5960714428394507968"),btn("Style",f"p_all_color:{d['id']}",emoji_key="5925001822572908226")])
+    rows.append([btn("Inline Buttons",f"p_buttons_set:{d['id']}:inline",style="success" if mode=="inline" else "primary"),
+                 btn("Ephemeral Buttons",f"p_buttons_set:{d['id']}:ephemeral",style="success" if mode=="ephemeral" else "primary")])
+    rows.append([btn("Style",f"p_all_color:{d['id']}",emoji_key="5925001822572908226")])
     rows.append([btn("Back",f"p_open:{d['id']}",emoji_key="5469735272017043817",style="primary")])
-    mode_label="Ephemeral" if mode=="ephemeral" else "Normal"
+    mode_label="Ephemeral" if mode=="ephemeral" else "Inline"
     page_text=_page_text("buttons_menu",**{"Button Rows":len(d.get("button_row_formats") or [1]),"Button Count":len(items)})+"\n\nMode: <b>"+mode_label+"</b>"
     if mode=="ephemeral":
-        page_text+="\n\nSelect a button above and set Response, Link or Copy. Tap the button on the post preview to test your private reply."
+        page_text+="\n\n🔒 marks private replies in Preview only. Published labels stay unchanged. Select a button here to edit its response."
+    else:
+        page_text+="\n\nPreview buttons open links or copy text directly."
     return edit(chat_id,mid,page_text,rows)
 
 def button_settings_menu(chat_id,mid,d,i):
@@ -5036,14 +5090,26 @@ def _embed_block(url):
     return f'<img src="{src}"/>'
 
 
-def _embedded_title(d):
+def _embedded_title(d, middle=""):
     from aiogram.types import MessageEntity
     from aiogram.utils.text_decorations import html_decoration
     title = str(d.get("title") or "")
     if not title:
         return ""
-    entities = [MessageEntity.model_validate(x) for x in _valid_entities(title, d.get("title_entities"))]
-    return "<p>" + html_decoration.unparse(title, entities).replace("\n", "<br/>") + "</p>"
+    source = _valid_entities(title, d.get("title_entities"))
+    def paragraph(start, end):
+        # Split formatting at the insertion point using Telegram UTF-16 offsets.
+        left, right = _utf16_length(title[:start]), _utf16_length(title[:end])
+        entities = []
+        for entity in source:
+            lo, hi = max(left, entity["offset"]), min(right, entity["offset"] + entity["length"])
+            if hi > lo:
+                entities.append(MessageEntity.model_validate(dict(entity, offset=lo-left, length=hi-lo)))
+        return "<p>" + html_decoration.unparse(title[start:end], entities).replace("\n", "<br/>") + "</p>"
+    if middle:
+        cut = [m.start() for m in re.finditer("\n", title)][d["embed_position"] - 1]
+        return paragraph(0, cut) + middle + paragraph(cut+1, len(title))
+    return paragraph(0, len(title))
 
 
 
@@ -5051,11 +5117,17 @@ def _rich_post_payload(d,chat_id,preview=False,count_value=None):
     fmt=str(d.get("rich_title_format") or "").lower();content=str(d.get("rich_title_content") or "")
     title_html=str(d.get("rich_title_title_html") or "").strip();title=str(d.get("title") or "").strip()
     mode=str(d.get("buttons_mode") or "inline").lower();_button_state_sync(d)
+    if _link_embed(d):
+        return None
     embed = _embed_block(d.get("embed_url"))
+    position = d.get("embed_position", "bottom")
     if d.get("embed_url") and not embed:
         return None
     if embed and fmt not in {"html","markdown"}:
-        fmt, content, title, title_html = "html", _embedded_title(d), "", ""
+        middle = isinstance(position, int) and 0 < position <= str(d.get("title") or "").count("\n")
+        fmt, content, title, title_html = "html", _embedded_title(d, embed if middle else ""), "", ""
+        if middle:
+            embed = ""
 
     rich_buttons=mode=="rich" and bool(_button_items_get(d))
     if fmt not in {"html","markdown"} and not rich_buttons:return None
@@ -5075,7 +5147,7 @@ def _rich_post_payload(d,chat_id,preview=False,count_value=None):
     if count_value is None:count_value=_post_count_next_value(count_template,d.get("title_count") or 0)
     if count_value is not None:content,_=_replace_post_count(content,[],count_value)
     if embed:
-        content = (content + "\n\n" + embed).lstrip()
+        content = (embed + "\n\n" + content).rstrip() if position == "top" else (content + "\n\n" + embed).lstrip()
     if rich_buttons:content=content+"\n"+embedded_buttons
     if len(content.encode("utf-8"))>32768 or fmt not in {"html","markdown"}:return None
     rich_message={"html":content} if fmt=="html" else {"markdown":content}
@@ -5169,7 +5241,7 @@ def _replace_post_count(text, entities, count):
 
 def _rich_requested(d):
     fmt=str(d.get("rich_title_format") or "").lower();mode=str(d.get("buttons_mode") or "inline").lower()
-    return bool(d.get("embed_url")) or fmt in {"html","markdown"} or (mode=="rich" and bool(_button_items_get(d)))
+    return (bool(d.get("embed_url")) and not _link_embed(d)) or fmt in {"html","markdown"} or (mode=="rich" and bool(_button_items_get(d)))
 
 
 def publish_payload(d, chat_id=None, count_value=None, preview=False):
@@ -5258,6 +5330,10 @@ def publish_payload(d, chat_id=None, count_value=None, preview=False):
         if valid: data["caption_entities"] = valid
         if markup: data["reply_markup"] = kb(markup)
         return {"photo":"sendPhoto","video":"sendVideo","animation":"sendAnimation","audio":"sendAudio","voice":"sendVoice","document":"sendDocument"}[typ], {**data, "chat_id": chat_id}
+    if _link_embed(d):
+        if not _embed_block(d["embed_url"]):
+            return None
+        title = title or d["embed_url"]
     if not title:
         return None
     body = title[:4096]
@@ -5265,6 +5341,9 @@ def publish_payload(d, chat_id=None, count_value=None, preview=False):
     valid = _valid_entities(body, entities)
     if valid:
         data["entities"] = valid
+    if _link_embed(d):
+        data["link_preview_options"] = {"url": d["embed_url"], "prefer_large_media": True,
+                                        "show_above_text": d.get("embed_position") == "top"}
     if markup:
         data["reply_markup"] = kb(markup)
     return "sendMessage", data
@@ -5329,6 +5408,7 @@ def _build_ephemeral_keyboard(rows,preview=False):
                 continue
             label=str(button.get("text") or "Button")[:64]
             if preview:
+                label = ("🔒 " + label)[:64]
                 callback_data="ep:"+_preview_action(button)
             else:
                 token=uuid.uuid4().hex[:24]
@@ -6529,6 +6609,8 @@ def _edit_delivery_message(info,payload):
     chat_id=str(info.get("target") or "");message_id=int(info.get("message_id") or 0);method,data=payload;data=copy.deepcopy(data)
     if method=="sendMessage":
         req={"chat_id":chat_id,"message_id":message_id,"text":str(data.get("text") or "")}
+        if data.get("link_preview_options"):
+            req["link_preview_options"] = data["link_preview_options"]
         if data.get("entities"):req["entities"]=data["entities"]
         if data.get("reply_markup"):req["reply_markup"]=data["reply_markup"]
         return tg("editMessageText",req)
@@ -6679,7 +6761,7 @@ def _publish_new(uid,d,target,preview_chat_id=None,count_value=None,update_count
 def _ephemeral_destination_error(target):
     info=tg("getChat",{"chat_id":target})
     if not info.get("ok"):
-        return "Could not verify the destination for Ephemeral Buttons. Use Normal mode or check the bot's group access."
+        return "Could not verify the destination for Ephemeral Buttons. Use Inline mode or check the bot's group access."
     chat_type=str((info.get("result") or {}).get("type") or "")
     if (info.get("result") or {}).get("is_direct_messages") or chat_type not in {"group","supergroup","private","channel"}:
         return "Ephemeral buttons are unavailable in channel direct messages."
@@ -6696,7 +6778,7 @@ def _execute_publish_confirmation(uid,chat_id,d):
             error=_ephemeral_destination_error(target)
             if error:
                 _clear_session(uid)
-                return panel_send(uid,chat_id,error,[[btn("Switch to Normal",f"p_buttons_mode_toggle:{d['id']}",style="primary")],[btn("Back",f"p_open:{d['id']}")]])
+                return panel_send(uid,chat_id,error,[[btn("Switch to Inline",f"p_buttons_mode_toggle:{d['id']}",style="primary")],[btn("Back",f"p_open:{d['id']}")]])
     if not 1<=len(targets)<=10:
         _clear_session(uid); return panel_send(uid,chat_id,"Set between 1 and 10 valid destinations before publishing.",[[btn("Back",f"p_dest:{d['id']}")]])
     if not publish_payload(d,str(targets[0].get("resolved") or targets[0].get("id") or ""),preview=True):
@@ -6753,12 +6835,16 @@ def _execute_publish_confirmation(uid,chat_id,d):
 # Callback dispatcher: only B2 root/features exist here.
 # ---------------------------------------------------------------------------
 def _handle_buttons_mode_toggle(uid,chat_id,message_id,data):
-    pid=str(data).split(":",1)[1];d=draft_load(pid,uid)
+    parts = data.split(":")
+    pid=parts[1];d=draft_load(pid,uid)
     if not d:return None
     mode=str(d.get("buttons_mode") or "inline").lower()
-    if not data.startswith("p_buttons_mode_toggle:"):
+    if data.startswith("p_buttons_set:") and len(parts)==3 and parts[2] in ("inline","ephemeral"):
+        new_mode = parts[2]
+    elif data.startswith("p_buttons_mode_toggle:"):
+        new_mode = "inline" if mode=="ephemeral" else "ephemeral"
+    else:
         return buttons_menu(chat_id,message_id,d)
-    new_mode="inline" if mode=="ephemeral" else "ephemeral"
     d["buttons_mode"]=new_mode;d["updated_at"]=time.time()
     if draft_save(d):
         return buttons_menu(chat_id,message_id,d)
@@ -7374,6 +7460,17 @@ def _callback_impl(cq):
             draft_save(d)
             _post_return(uid,cid,d,fallback=f"p_open:{pid}")
         return
+    if data.startswith("p_embed:"):
+        _, pid, action = data.split(":", 2)
+        d = draft_load(pid, uid)
+        if d and _set_embed_option(d, action):
+            d["updated_at"] = time.time()
+            if draft_save(d):
+                _open_media_prompt(uid,cid,mid,d)
+                _builder_preview_refresh(uid,cid,d)
+            else:
+                send(cid, "Could not save the image settings.")
+        return
     if data.startswith("p_media:"):
         pid=data.split(":",1)[1]
         d=draft_load(pid, uid)
@@ -7516,7 +7613,7 @@ def _callback_impl(cq):
             _prompt(uid, "post_import_buttons", "source", mid=mid, pid=pid)
             edit(cid, mid, "IMPORT BUTTONS\n━━━━━━━━━━━━━━━━━━\n\nForward a post with inline buttons to import supported settings; draft text and media stay unchanged.", [[btn("Cancel", f"p_buttons:{pid}", style="danger")]])
         return
-    if data.startswith(("p_buttons_mode_toggle:","p_buttons_rich_toggle:")):
+    if data.startswith(("p_buttons_set:","p_buttons_mode_toggle:","p_buttons_rich_toggle:")):
         _handle_buttons_mode_toggle(uid,cid,mid,data)
         return
     if data.startswith("p_buttons:"):
@@ -7835,6 +7932,8 @@ def _callback_impl(cq):
             result=tg("editMessageCaption",payload)
         else:
             payload={"chat_id":target["chat_id"],"message_id":target["message_id"],"text":title,"entities":entities}
+            if built and built[0]=="sendMessage" and built[1].get("link_preview_options"):
+                payload.update(text=built[1]["text"],link_preview_options=built[1]["link_preview_options"])
             if reply_markup: payload["reply_markup"]=reply_markup
             result=tg("editMessageText",payload)
         description=str(result.get("description") or "")
