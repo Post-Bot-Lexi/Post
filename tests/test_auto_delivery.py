@@ -100,6 +100,28 @@ class AutoDeliveryTests(unittest.TestCase):
             auto.handle_callback(query, Mock(), lambda x: True, {44})
             self.assertTrue(auto._load_job(44))
 
+    def test_padded_plain_heading_immediately_before_poster(self):
+        self.job.update(step="delivery", panel_message_id=10, first_episode_display="1", last_episode=5)
+        for episode in range(1, 6):
+            for quality in auto._keys(self.job):
+                auto._put_item("a", f"a:link:{episode}:{quality}", {
+                    "kind": "link", "url": f"https://t.me/LexiAnimeBot?start=e{episode}q{quality}"})
+        sent = []
+
+        def telegram(method, payload):
+            if payload["chat_id"] == -1003:
+                sent.append((method, payload))
+            return {"ok": True, "result": {"message_id": payload.get("message_id") or len(sent)}}
+
+        with patch.object(anime, "_wait_destination_send_slot"):
+            self.assertTrue(auto._run_delivery(telegram, self.job))
+        posters = [i for i, (method, _) in enumerate(sent) if method == "sendPhoto"]
+        self.assertEqual(len(posters), 5)
+        for episode, i in enumerate(posters, 1):
+            method, heading = sent[i - 1]
+            self.assertEqual(method, "sendMessage")
+            self.assertEqual(heading["text"], f"Episode {episode:02d}")
+
     def test_reordered_links_preserve_exact_episode_quality_and_delivery_order(self):
         self.job.update(step="delivery", panel_message_id=10)
         metadata = {}
