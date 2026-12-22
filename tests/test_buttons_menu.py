@@ -20,7 +20,8 @@ def test_buttons_menu_only_exposes_normal_and_ephemeral(monkeypatch):
     assert not any(value.startswith("p_btn_style:") for value in callbacks)
     assert not any("ғᴏʀᴍᴀᴛ" in value for value in labels)
     assert not any(value.startswith("p_buttons_rich_toggle:") for value in callbacks)
-    assert "p_buttons_set:draft-test:ephemeral" in callbacks
+    assert callbacks.count("p_buttons_mode_toggle:draft-test") == 1
+    assert not any(value.startswith("p_buttons_set:") for value in callbacks)
     assert any(value.startswith("p_button_format:") for value in callbacks)
 
 
@@ -194,6 +195,7 @@ class ButtonModeTests(unittest.TestCase):
                 self.assertEqual(method,"editMessageReplyMarkup")
                 button = data["reply_markup"]["inline_keyboard"][0][0]
                 if mode=="ephemeral":
+                    self.assertEqual(button["text"], "Open")
                     self.assertTrue(button["callback_data"].startswith("ep:"))
                     self.assertNotIn("url",button)
                 else:

@@ -3924,6 +3924,8 @@ def _builder_preview_refresh(uid, chat_id, d):
         refs = {} if d.get("edit_target") else _draft_panel_refs_load(uid, pid)
         record = record or refs.get("preview")
         method, data = _builder_preview_payload(d, chat_id)
+        if not record and method == "sendMessage" and data.get("text","").endswith("Pᴏsᴛ Tɪᴛʟᴇ ɪs ɴᴏᴛ sᴇᴛ."):
+            return None
         data = dict(data, chat_id=chat_id)
         signature = preview_ui.signature(method, data)
         active = _active_panel_for_chat(chat_id)
@@ -4169,6 +4171,8 @@ def _link_embed(d):
 def _embed_summary(d):
     position = d.get("embed_position", "bottom")
     label = "Linked Embed" if d.get("embed_style")=="link" else "Normal Embed"
+    if _link_embed(d):
+        label += " · " + ("Small" if d.get("embed_size")=="small" else "Large") + " preferred"
     return label + " · " + (f"After line {position}" if isinstance(position, int) else position.title())
 
 
@@ -4482,16 +4486,16 @@ def buttons_menu(chat_id,mid,d):
     mode=str(d.get("buttons_mode") or "inline").lower()
     rows.insert(0,[btn("Add Button",f"p_btn_add:{d['id']}",emoji_key="5226945370684140473"),btn("Import Buttons",f"p_btn_import:{d['id']}",emoji_key="5436275698664759373")])
     rows.append([btn("Button Layout",f"p_button_format:{d['id']}",emoji_key="5436275698664759373")])
-    rows.append([btn("Inline Buttons",f"p_buttons_set:{d['id']}:inline",style="success" if mode=="inline" else "primary"),
-                 btn("Ephemeral Buttons",f"p_buttons_set:{d['id']}:ephemeral",style="success" if mode=="ephemeral" else "primary")])
+    rows.append([btn("Ephemeral Buttons" if mode=="ephemeral" else "Inline Buttons",
+                     f"p_buttons_mode_toggle:{d['id']}",style="success" if mode=="ephemeral" else "primary")])
     rows.append([btn("Style",f"p_all_color:{d['id']}",emoji_key="5925001822572908226")])
     rows.append([btn("Back",f"p_open:{d['id']}",emoji_key="5469735272017043817",style="primary")])
     mode_label="Ephemeral" if mode=="ephemeral" else "Inline"
     page_text=_page_text("buttons_menu",**{"Button Rows":len(d.get("button_row_formats") or [1]),"Button Count":len(items)})+"\n\nMode: <b>"+mode_label+"</b>"
     if mode=="ephemeral":
-        page_text+="\n\n🔒 marks private replies in Preview only. Published labels stay unchanged. Select a button here to edit its response."
+        page_text+="\n\nTap a button on the post preview to see a private reply. Tap Ephemeral Buttons to switch to Inline."
     else:
-        page_text+="\n\nPreview buttons open links or copy text directly."
+        page_text+="\n\nPreview buttons open links or copy text directly. Tap Inline Buttons to switch to Ephemeral."
     return edit(chat_id,mid,page_text,rows)
 
 def button_settings_menu(chat_id,mid,d,i):
@@ -5432,7 +5436,6 @@ def _build_ephemeral_keyboard(rows,preview=False):
                 continue
             label=str(button.get("text") or "Button")[:64]
             if preview:
-                label = ("🔒 " + label)[:64]
                 callback_data="ep:"+_preview_action(button)
             else:
                 token=uuid.uuid4().hex[:24]
@@ -6065,7 +6068,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         # Keep the existing panel ID; navigation must edit the same panel.
         # Preview refresh is separate and must not delete/recreate the panel.
         old_mid = int(s.get("panel_mid") or (_active_panel_for_chat(chat_id) or (0,0))[1] or 0)
-        _builder_preview_refresh(uid, chat_id, d)
+        _delete_admin_input_async(chat_id, msg.get("message_id"))
         builder(chat_id, old_mid or None, d)
         return True
 
@@ -6316,8 +6319,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             panel_send(uid,chat_id,"Dʀᴀғᴛ could not be saved.",[[btn("Back",f"p_open:{pid}",style="primary")]])
             return True
         log_activity(uid,"draft_updated",{"draft_id":pid,"step":str(step)})
-        if step in {"title", "media", "media_replace", "edit_cover"}:
-            _delete_admin_input_async(chat_id, int(msg.get("message_id") or 0))
+        _delete_admin_input_async(chat_id, msg.get("message_id"))
         _post_return(uid,chat_id,d,fallback=f"p_open:{pid}",return_cb=s.get("return_cb"))
         return True
     d["updated_at"] = time.time()
@@ -6325,6 +6327,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         panel_send(uid,chat_id,"Dʀᴀғᴛ could not be saved.",[[btn("Back",f"p_open:{pid}",style="primary")]])
         return True
     log_activity(uid, "draft_updated", {"draft_id": pid, "step": str(step)})
+    _delete_admin_input_async(chat_id, msg.get("message_id"))
     _post_return(uid,chat_id,d,fallback=f"p_open:{pid}",return_cb=s.get("return_cb"))
     return True
 
