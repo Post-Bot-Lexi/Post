@@ -305,7 +305,7 @@ class TaskMessages(ChatHarness):
         for mod, names in [(anime, ("_DB_COLLECTION", "_QUEUE_COLLECTION", "_QUEUE_ITEMS_COLLECTION")),
                            (change, ("_QUEUE_COLLECTION", "_QUEUE_ITEMS_COLLECTION")),
                            (auto, ("_JOBS", "_ITEMS", "_SETTINGS")), (addadmin, ("_COLLECTION",)),
-                           (copy_queue, ("_ITEMS",))]:
+                           (copy_queue, ("_ITEMS", "_PREFERENCES"))]:
             for name in names:
                 self.stack.enter_context(patch.object(mod, name, _MemoryCollection()))
         self.stack.enter_context(patch.object(change, "_bot_admin_check", return_value=(True, "")))
@@ -420,6 +420,32 @@ class TaskMessages(ChatHarness):
         self.assertEqual(self.copy.tasks(self.uid),[])
         self.assertEqual([p["message_id"] for m,p in self.calls if "✨ Complete" in p.get("text","")], [401,last])
         self.check_controls()
+        self.calls.clear()
+        self.tap(last, "copyq:same:" + token)
+        self.assertEqual(state["step"], "source")
+        self.assertEqual(state["destination_ids"], [-10019])
+        self.assertFalse(any("keyboard" in (p.get("reply_markup") or {}) for _, p in self.calls))
+
+    def test_reopen_copy_after_completion_without_picker(self):
+        self.copy.remember(self.uid, [{"id": -10019, "title": "Saved"}])
+        self.message(1, text="/copy_messages")
+        state = self.forwarder._STATES[self.uid]
+        self.assertEqual(state["step"], "choose_destination")
+        self.tap(state["progress_message_id"], "copyq:same:" + state["token"])
+        self.assertEqual(state["destination_ids"], [-10019])
+        self.assertEqual(state["step"], "source")
+        self.assertFalse(any("keyboard" in (p.get("reply_markup") or {}) for _, p in self.calls))
+
+    def test_pick_new_copy_destination(self):
+        state = self._destination()
+        self.forward(4, 100)
+        self.forward(5, 101)
+        self.calls.clear()
+        self.tap(state["progress_message_id"], "copyq:new:" + state["token"])
+        self.assertEqual(state["step"], "destination")
+        self.assertEqual(state["destinations"], [])
+        self.assertTrue(any("keyboard" in (p.get("reply_markup") or {}) for _, p in self.calls))
+
 
     def test_real_dispatch_keeps_task_ids_and_removes_picker(self):
         def update(idx, text):

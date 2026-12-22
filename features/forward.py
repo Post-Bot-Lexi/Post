@@ -700,6 +700,13 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _STATES[uid] = state
             if copy_queue.restore(tg, uid, state):
                 return True
+            previous = copy_queue.last_destinations(uid)
+            if previous:
+                import secrets
+                state.update(step="choose_destination", token=secrets.token_hex(12), destinations=previous)
+                _prompt(tg, uid, state, "Next task? Last: " + copy_queue.destination_label(previous),
+                        {"inline_keyboard": copy_queue.choices(state["token"])})
+                return True
             _destination_prompt(
                 tg, uid, state,
                 "Select CHANNEL or GROUP destinations. The bot must be an admin with Post Messages permission in each destination.",
@@ -1103,12 +1110,21 @@ def handle_callback(cq, tg, is_admin, admin_ids):
     with _LOCK:
         state = _STATES.get(uid) or {}
         data = cq.get("data", "")
-        if (state.get("step") != "queue_confirm" or not state.get("token")
+        if (state.get("step") not in ("queue_confirm", "finished", "choose_destination") or not state.get("token")
                 or message.get("message_id") != state.get("progress_message_id")):
             return False
         if data == "copyq:start:" + state["token"]:
             copy_queue.start(tg, uid, state, _send_range)
-        elif data == "copyq:add:" + state["token"]:
+        elif data == "copyq:same:" + state["token"]:
+            for destination in state["destinations"]:
+                ok, error = _bot_admin_check(tg, int(destination["id"]), require_post=True)
+                if not ok:
+                    tg("sendMessage", {"chat_id": uid, "text": "Cannot reuse destination: " + error})
+                    return True
+            copy_queue.next_task(tg, uid, state, False)
+            _prompt(tg, uid, state, "Using " + copy_queue.destination_label(state["destinations"])
+                    + "\nForward the FIRST and LAST source posts, or send messages and use /done.")
+        elif data in ("copyq:new:" + state["token"], "copyq:add:" + state["token"]):
             copy_queue.next_task(tg, uid, state, True)
             _destination_prompt(tg, uid, state, "Select destinations for the next task, then tap Confirm.")
         return True

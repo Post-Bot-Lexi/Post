@@ -24,6 +24,8 @@ GROUPS = {
     "Delivery": ("season_heading_enabled", "episode_heading_enabled"),
 }
 LABELS = {
+    "season_sticker": "After Season Details",
+    "episode_sticker": "After Each Episode",
     "processing": "Processing and backups",
     "delivery": "Final delivery",
     "links_channel": "File Bot output",
@@ -59,11 +61,7 @@ def _describe(k, v):
     if k in config.TEMPLATES:
         return "Shared /caption" if v is None else "Custom · " + v["text"]
     if k in config.STICKERS:
-        return (
-            ("Enabled" if v["enabled"] else "Disabled")
-            + " · "
-            + (f"{v['pack']} #{v['position']}" if v["pack"] else "Telegram sticker " + v["file_id"])
-        )
+        return " → ".join(f"{i}. {x['kind'].replace('_', ' ').title()}" for i, x in enumerate(v, 1)) or "Empty"
     if k in config.PHOTOS:
         return v or "Season Details cover for each task"
     if k == "qualities":
@@ -80,10 +78,8 @@ def sequence(c):
     episode = (["Episode heading"] if c["episode_heading_enabled"] else []) + [
         "Poster with " + _describe("qualities", c["qualities"]) + " buttons"
     ]
-    if c["season_sticker"]["enabled"]:
-        starter.append("Season sticker")
-    if c["episode_sticker"]["enabled"]:
-        episode.append("Episode sticker")
+    starter.extend(x["kind"].title() for x in c["season_sticker"])
+    episode.extend(x["kind"].title() for x in c["episode_sticker"])
     return (
         "Starting at episode 1\n"
         + " → ".join(starter)
@@ -200,8 +196,16 @@ def _show(ui, uid, state, page):
                 add("Use Existing Shared Template", "reset")
             add("Preview", "preview")
         elif key in config.STICKERS:
-            rows.append([("Replace sticker", "input:edit"), ("Select from pack", "input:pack")])
-            rows.append([("Disable" if value["enabled"] else "Enable", "toggle"), ("Preview", "preview")])
+            body += f"\n\n{len(value)}/5 items. Sent in order. Leave empty to skip."
+            if len(value) < 5:
+                add("Add Item", "input:edit")
+            if value:
+                add("Preview", "preview")
+            for i, item in enumerate(value):
+                row = [(f"Remove {i + 1}", f"remove:{i}")]
+                if i:
+                    row.append((f"Move {i + 1} up", f"raise:{i}"))
+                rows.append(row)
         elif key in config.PHOTOS:
             add("Replace photo", "input:edit")
             if value:
@@ -306,14 +310,13 @@ def _sample(cfg):
 def _preview(ui, uid, state):
     cfg, key = state["draft"], state["key"]
     if key in config.STICKERS:
-        temp = copy.deepcopy(cfg)
-        temp[key]["enabled"] = True
-        file_id = config.resolve_stickers(ui.tg, temp)[config.STICKERS.index(key)]
         if state.get("preview"):
             return
-        result = ui._content_tg("sendSticker", {"chat_id": uid, "sticker": file_id})
-        config.require(result.get("ok"), "Sticker preview failed.")
-        ids = [result["result"]["message_id"]]
+        for item in cfg[key]:
+            result = ui._content_tg(*config.extra_request(uid, item))
+            config.require(result.get("ok"), "Item preview failed.")
+            ui._track_transient(uid, result["result"]["message_id"])
+        ids = []
         state["preview"] = True
     else:
         method, payload = "sendPhoto", {"chat_id": uid}
@@ -365,11 +368,7 @@ def _prompt(ui, uid, state, mode):
     if k in config.PHOTOS:
         hint = "Send the replacement as a Telegram photo."
     if k in config.STICKERS:
-        hint = (
-            "Send a sticker."
-            if mode == "edit"
-            else "Send the pack name and sticker number, e.g. PackName 2."
-        )
+        hint = "Send one sticker, text, photo, video, GIF, audio, voice note, video note or file."
     if k in config.ALIASES or k == "helpers" or mode in ("q_aliases", "q_field_aliases"):
         hint = "Send a comma-separated list."
     if k in config.LIMITS:
@@ -467,16 +466,17 @@ def _act(ui, uid, state, action):
         else:
             state["draft"] = config.defaults()
         return _review(ui, uid, state, "Restore revision " + arg if arg else "Reset all settings", True)
+    if op == "raise" and k in config.STICKERS:
+        i = int(arg)
+        cfg[k].insert(i - 1, cfg[k].pop(i))
+        return _review(ui, uid, state)
     if op in {"remove", "reset", "toggle", "move"}:
         if op == "remove":
             cfg[k].pop(int(arg))
         elif op == "reset":
             cfg[k] = config.defaults()[k]
         elif op == "toggle":
-            if k in config.STICKERS:
-                cfg[k]["enabled"] = not cfg[k]["enabled"]
-            else:
-                cfg[k] = not cfg[k]
+            cfg[k] = not cfg[k]
         else:
             i = state["index"]
             cfg[k].insert(i + int(arg), cfg[k].pop(i))
@@ -570,16 +570,14 @@ def _read_input(ui, uid, state, msg):
         config.require(msg.get("photo"), "Send a Telegram photo.")
         cfg[k] = change._cover_id(msg)
     elif k in config.STICKERS:
-        if mode == "pack":
-            config.require(re.fullmatch(r"[A-Za-z0-9_]{1,64} [0-9]{1,3}", text), "Use PackName 2.")
-            pack, pos = text.rsplit(maxsplit=1)
-            cfg[k] = dict(pack=pack, position=int(pos), file_id="", enabled=True)
-            config.validate(cfg)
-            cfg[k]["file_id"] = config.resolve_stickers(ui.tg, cfg)[config.STICKERS.index(k)]
-        else:
-            sticker = msg.get("sticker") or {}
-            config.require(sticker.get("file_id"), "Send a Telegram sticker.")
-            cfg[k] = dict(pack="", position=1, file_id=sticker["file_id"], enabled=True)
+        kind = next((name for name in config.EXTRA_MEDIA if msg.get(name)), "text")
+        file_id = ""
+        if kind == "photo":
+            file_id = change._cover_id(msg)
+        elif kind != "text":
+            file_id = msg[kind]["file_id"]
+        entities = msg.get("entities" if kind == "text" else "caption_entities") or []
+        cfg[k].append(dict(kind=kind, file_id=file_id, text=raw, entities=entities))
     elif k == "qualities":
         if mode == "add_quality":
             cfg[k].append(config.quality_row(text.removesuffix("p")))

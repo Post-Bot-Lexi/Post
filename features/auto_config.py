@@ -11,7 +11,7 @@ from features import anime, anime_autolinks as helpers, change
 SCHEMA = DEFAULT_VERSION = 1
 HISTORY_LIMIT = 10
 MAX_BYTES = 98304
-PACK = "Spicy_Attitudes_8e42_by_fStikBot"
+EXTRA_MEDIA = ("sticker", "photo", "video", "animation", "audio", "voice", "video_note", "document")
 TEMPLATES = ("season_heading", "episode_heading", "video_caption", "poster_caption")
 STICKERS = ("season_sticker", "episode_sticker")
 PHOTOS = ("poster_photo", "video_cover")
@@ -54,10 +54,7 @@ def quality_row(key, label=None, field_aliases=()):
 def defaults():
     return {
         **dict.fromkeys(TEMPLATES + PHOTOS),
-        **{
-            k: {"pack": PACK, "position": i + 1, "file_id": "", "enabled": True}
-            for i, k in enumerate(STICKERS)
-        },
+        **{k: [] for k in STICKERS},
         **{k: v[2] for k, v in LIMITS.items()},
         **{k: [] for k in ALIASES},
         "qualities": [quality_row(*row) for row in QUALITY_DEFAULTS],
@@ -258,21 +255,10 @@ def validate(cfg, *, allow_empty_destination=False):
         if cfg[key] is not None:
             valid_file(cfg[key])
     for key in STICKERS:
-        spec = cfg[key]
-        require(
-            type(spec) is dict and set(spec) == set(base[key]) and type(spec["enabled"]) is bool,
-            "Invalid sticker fields.",
-        )
-        require(type(spec["position"]) is int and 1 <= spec["position"] <= 200, "Invalid sticker number.")
-        if spec["file_id"]:
-            valid_file(spec["file_id"])
-        require(
-            isinstance(spec["pack"], str)
-            and isinstance(spec["file_id"], str)
-            and (spec["file_id"] or spec["pack"])
-            and re.fullmatch(r"[A-Za-z0-9_]{0,64}", spec["pack"]),
-            "Invalid sticker pack.",
-        )
+        items = cfg[key]
+        require(type(items) is list and len(items) <= 5, "Use up to five items per list.")
+        for item in items:
+            validate_extra(item)
     for key in TEMPLATES:
         if cfg[key] is not None:
             validate_template(key, cfg[key])
@@ -359,7 +345,14 @@ def load(collection):
         doc and doc.get("schema") == SCHEMA and doc.get("defaults_version") == DEFAULT_VERSION,
         "Unsupported stored settings version.",
     )
+    legacy = any(isinstance(doc["settings"].get(k), dict) for k in STICKERS)
+    for entry in [doc, *doc["history"]]:
+        clear_legacy_stickers(entry["settings"])
     validate(doc["settings"], allow_empty_destination=doc["revision"] == 0)
+    if legacy:
+        updated = collection.update_one(dict(key, revision=doc["revision"]),
+                                        {"$set": {"settings": doc["settings"], "history": doc["history"]}})
+        require(updated.matched_count == 1, "Settings changed. Open /auto_settings again.")
     return doc
 
 
@@ -409,6 +402,7 @@ def import_data(data):
         and obj["defaults_version"] == DEFAULT_VERSION,
         "Unsupported backup version or fields.",
     )
+    clear_legacy_stickers(obj["settings"])
     return validate(obj["settings"])
 
 
@@ -486,23 +480,45 @@ def button_rows(cfg, original, links):
     return rows
 
 
-def resolve_stickers(tg, cfg):
-    packs = {}
-    result = []
-    for key in STICKERS:
-        spec = cfg[key]
-        file_id = spec["file_id"]
-        if spec["enabled"] and not file_id:
-            name = spec["pack"]
-            if name not in packs:
-                response = tg("getStickerSet", {"name": name})
-                require(response.get("ok"), "Cannot read the sticker pack.")
-                packs[name] = response["result"]["stickers"]
-            require(len(packs[name]) >= spec["position"], "Sticker position is outside the pack.")
-            file_id = packs[name][spec["position"] - 1]["file_id"]
-            valid_file(file_id)
-        result.append(file_id if spec["enabled"] else "")
-    return result
+def clear_legacy_stickers(settings):
+    # Version 1 stored one pack/file object per slot. Keep other settings intact.
+    if isinstance(settings, dict):
+        for key in STICKERS:
+            if isinstance(settings.get(key), dict):
+                settings[key] = []
+
+
+def validate_extra(item):
+    require(type(item) is dict and set(item) == {"kind", "file_id", "text", "entities"}, "Invalid item.")
+    kind, content = item["kind"], item["text"]
+    require(kind in (*EXTRA_MEDIA, "text"), "Unsupported item type.")
+    require(isinstance(content, str) and u16(content) <= (4096 if kind == "text" else 1024), "Invalid item length.")
+    if kind == "text":
+        require(item["file_id"] == "" and content.strip(), "Send non-empty text.")
+    else:
+        valid_file(item["file_id"])
+    if kind in ("sticker", "video_note"):
+        require(not content, "This media cannot have a caption.")
+    require(type(item["entities"]) is list and len(item["entities"]) <= 100, "Invalid formatting.")
+    for entity in item["entities"]:
+        require(isinstance(entity, dict) and type(entity.get("offset")) is int
+                and type(entity.get("length")) is int and entity["length"] > 0
+                and 0 <= entity["offset"] <= u16(content) - entity["length"]
+                and isinstance(entity.get("type"), str), "Invalid formatting.")
+
+
+def extra_request(chat_id, item):
+    validate_extra(item)
+    kind = item["kind"]
+    payload = {"chat_id": chat_id}
+    if kind != "text":
+        payload[kind] = item["file_id"]
+    if item["text"]:
+        payload["text" if kind == "text" else "caption"] = item["text"]
+    if item["entities"]:
+        payload["entities" if kind == "text" else "caption_entities"] = item["entities"]
+    method = "sendMessage" if kind == "text" else "send" + kind.title().replace("_", "")
+    return method, payload
 
 
 def check_resources(tg, cfg, previous=None):
@@ -518,6 +534,7 @@ def check_resources(tg, cfg, previous=None):
             require(valid, error)
         asyncio.run(helpers.check_peers(cfg))
     if any(cfg[k] != previous.get(k) for k in STICKERS + PHOTOS):
-        for file_id in resolve_stickers(tg, cfg) + [cfg[k] for k in PHOTOS]:
+        media = [item["file_id"] for k in STICKERS for item in cfg[k] if item["kind"] != "text"]
+        for file_id in media + [cfg[k] for k in PHOTOS]:
             if file_id:
                 require(tg("getFile", {"file_id": file_id}).get("ok"), "Inaccessible media reference.")

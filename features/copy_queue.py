@@ -5,6 +5,29 @@ import threading
 from features import change
 
 _ITEMS = None
+_PREFERENCES = None
+
+
+def _preferences():
+    global _PREFERENCES
+    if _PREFERENCES is None:
+        _PREFERENCES = _items().database["copy_last_destinations"]
+    return _PREFERENCES
+
+
+def last_destinations(uid):
+    try:
+        return (_preferences().find_one({"_id": uid}) or {}).get("destinations", [])
+    except Exception:
+        return []
+
+
+def remember(uid, destinations):
+    try:
+        _preferences().update_one({"_id": uid}, {"$set": {"destinations": destinations}}, upsert=True)
+    except Exception as exc:
+        print(f"Copy destination history unavailable: {type(exc).__name__}", flush=True)
+
 
 
 def _items():
@@ -31,6 +54,15 @@ def _edit(tg, uid, mid, text, rows=None):
                                   "reply_markup": {"inline_keyboard": rows or []}})
 
 
+def choices(token):
+    return [[{"text": "Use Last Destination", "callback_data": "copyq:same:" + token},
+             {"text": "Choose Another", "callback_data": "copyq:new:" + token}]]
+
+
+def destination_label(destinations):
+    return ", ".join(f"{str(d.get('title') or 'Chat')[:55]} ({d['id']})" for d in destinations)
+
+
 def controls(tg, uid, state, saved):
     task = saved[-1]
     mid = state["progress_message_id"]
@@ -43,10 +75,9 @@ def controls(tg, uid, state, saved):
     dest_label = "destination" if len(task["destinations"]) == 1 else "destinations"
     return _edit(tg, uid, mid,
                  f"COPY MESSAGES · TASK {task['sequence']}\n✨ Saved {task['count']} {message_label} for "
-                 f"{len(task['destinations'])} {dest_label}.\nSend another source for the same destinations, "
-                 "choose Add Task to change them, or tap Start.",
-                 [[{"text": "Add Task", "callback_data": "copyq:add:" + token},
-                   {"text": "Start", "callback_data": "copyq:start:" + token}]])
+                 f"{len(task['destinations'])} {dest_label}.\nLast: {destination_label(task['destinations'])}\n"
+                 "Choose where to send the next task, or tap Start to deliver the saved queue.",
+                 choices(token) + [[{"text": "Start", "callback_data": "copyq:start:" + token}]])
 
 
 def save(tg, uid, state, last=None, done_id=None):
@@ -161,14 +192,20 @@ def _run(tg, uid, state, saved, event, send_range):
                     report.append(str(errors[0].get("error", ""))[:160] if errors else "Incomplete delivery")
                     break
             status = "Paused. Check delivery before /cancel." if failed else "✨ Complete"
-            if not _edit(tg, uid, mid, "\n".join([title, status, *report])).get("ok") or failed:
+            final = task is saved[-1] and not failed
+            rows = choices(task["_id"]) if final else None
+            if final:
+                report.extend(["", "Next task? Last: " + destination_label(task["destinations"])])
+            if not _edit(tg, uid, mid, "\n".join([title, status, *report]), rows).get("ok") or failed:
                 _items().update_one(key, {"$set": {"status": "review"}})
                 return
             _items().delete_one(key)
+            remember(uid, task["destinations"])
             if direct and not unavailable:
                 for entry in task["first"]:
                     tg("deleteMessage", {"chat_id": uid, "message_id": entry["message_id"]})
-        state["step"] = "finished"
+        state.update(step="finished", token=task["_id"], progress_message_id=task["mid"],
+                     destinations=task["destinations"], destination_ids=[d["id"] for d in task["destinations"]])
     except Exception as exc:
         print(f"Copy queue stopped uid={uid} error={type(exc).__name__}", flush=True)
         if not event.is_set():

@@ -23,7 +23,6 @@ except Exception:
 from core import telegram_limits
 from features import anime, change, auto_config as policy
 
-_STICKER_SET = policy.PACK
 _EXPECTED_QUALITIES = policy.DEFAULT_KEYS
 _SETTINGS = None
 
@@ -787,12 +786,9 @@ def _validate_configuration(tg, cfg=None):
     defaults = policy.defaults()
     if any(cfg[k] != defaults[k] for k in (*policy.DESTINATIONS, "helpers")):
         asyncio.run(anime_autolinks.check_peers(cfg))
-    stickers = policy.resolve_stickers(tg, cfg)
     return {
         "change_destinations": change_destinations,
         "anime_destinations": anime_destinations,
-        "sticker_one": stickers[0],
-        "sticker_two": stickers[1],
     }
 
 
@@ -1322,7 +1318,10 @@ def _deliver_post(tg, job, destination, part, post, ordinal):
         return True
     key = _delivery_key(job["job_id"], destination, part)
     with telegram_limits.operation(lambda: _check_cancel(uid), _wait_checkpoint(job, key)):
-        result = anime._send_post_with_retry(tg, int(destination), post, int(ordinal), 0)
+        if "_extra" in post:
+            result = tg(*policy.extra_request(int(destination), post["_extra"]))
+        else:
+            result = anime._send_post_with_retry(tg, int(destination), post, int(ordinal), 0)
     if not isinstance(result, dict) or not result.get("ok"):
         raise _AutoUncertainDelivery(
             "Final /anime delivery failed at {} / destination {}: {}".format(
@@ -1374,11 +1373,17 @@ def _run_delivery(tg, job):
     if not destinations:
         raise RuntimeError("Existing /anime final destinations are unavailable.")
     season_starter = int(job["first_episode"]) == 1
-    sticker_one = str(configuration.get("sticker_one") or "")
-    sticker_two = str(configuration.get("sticker_two") or "")
     cfg = _settings(job)
-    if (not sticker_one and cfg["season_sticker"]["enabled"]) or (not sticker_two and cfg["episode_sticker"]["enabled"]):
-        raise RuntimeError("The temporary job is missing the two original Anime starter/template stickers.")
+
+    def extras(key, legacy):
+        # Older in-flight jobs retain their original receipt keys and file IDs.
+        if not job.get("auto_settings") or isinstance(cfg[key], dict):
+            file_id = configuration.get(legacy)
+            return [{"sticker": [{"file_id": file_id}]}] if file_id else []
+        return [{"_extra": item} for item in cfg[key]]
+
+    season_items = extras("season_sticker", "sticker_one")
+    episode_items = extras("episode_sticker", "sticker_two")
     button_template = (job.get("shared_html") or {}).get("buttons") or _caption_fake_buttons()
     if not button_template:
         raise RuntimeError("The current /caption quality-button template was not injected.")
@@ -1388,8 +1393,7 @@ def _run_delivery(tg, job):
     sequence = (["Episode Number"] if cfg["episode_heading_enabled"] else [])
     poster = "Custom poster" if cfg["poster_caption"] else "/caption Format 3"
     sequence.append(f"{poster} + {len(cfg['qualities'])} buttons")
-    if sticker_two:
-        sequence.append("Sticker 2")
+    sequence.extend("Extra " + str(i + 1) for i in range(len(episode_items)))
     target = ("existing /anime fixed destination" if destinations == list(anime._FIXED_DESTINATIONS)
               else "selected /auto destinations")
     _panel(tg, job, f"AUTO · FINAL ANIME DELIVERY\nPosting in ascending Episode order to the {target}…")
@@ -1406,8 +1410,9 @@ def _run_delivery(tg, job):
                     post["reply_markup"] = {"inline_keyboard": cfg["season_heading"]["buttons"]}
                 _deliver_post(tg, job, destination, "starter-season", post, 1)
             _deliver_details_copy(tg, job, destination)
-            if sticker_one:
-                _deliver_post(tg, job, destination, "starter-sticker", {"sticker": [{"file_id": sticker_one}]}, 1)
+            for i, post in enumerate(season_items):
+                part = f"season-extra-{i}" if "_extra" in post else "starter-sticker"
+                _deliver_post(tg, job, destination, part, post, 1)
         for position, episode in enumerate(range(start, end + 1), 1):
             _check_cancel(uid)
             links = {}
@@ -1439,9 +1444,9 @@ def _run_delivery(tg, job):
                     episode_post["reply_markup"] = {"inline_keyboard": cfg["episode_heading"]["buttons"]}
                 _deliver_post(tg, job, destination, f"{episode}:episode-number", episode_post, position)
             _deliver_post(tg, job, destination, f"{episode}:anime-template", details_post, position)
-            if sticker_two:
-                _deliver_post(tg, job, destination, f"{episode}:template-sticker",
-                              {"sticker": [{"file_id": sticker_two}]}, position)
+            for i, post in enumerate(episode_items):
+                part = f"{episode}:extra-{i}" if "_extra" in post else f"{episode}:template-sticker"
+                _deliver_post(tg, job, destination, part, post, position)
             if position % cfg["episode_progress"] == 0 or position == total:
                 _panel(
                     tg, job,
