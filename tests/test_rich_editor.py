@@ -246,8 +246,32 @@ class RichButtonPlacementTests(unittest.TestCase):
             bot.buttons_menu(123,1,self.d)
             callbacks=[b["callback_data"].split(":")[0] for row in edit.call_args.args[3] for b in row]
             self.assertEqual(callbacks.count("p_buttons_mode_toggle"),1)
-            self.assertIn("p_btn_pos",callbacks)
+            self.assertIn("p_rich_settings",callbacks)
+            self.assertNotIn("p_btn_pos",callbacks)
+            bot._rich_settings(123,1,self.d)
+            self.assertIn("p_btn_pos",str(edit.call_args))
+            self.d.update(buttons_mode="inline")
+            bot.buttons_menu(123,1,self.d)
+            self.assertNotIn("p_rich_settings",str(edit.call_args))
             self.assertNotIn("p_btn_response",callbacks)
+
+    def test_row_widths_preserve_layout(self):
+        self.d.update(button_items=[dict(text=x,kind="url",url="https://example.org") for x in ("First","Second")],
+                      button_row_formats=[2],button_row_explicit=[True])
+        for width,rows in (("compact",1),("full",2),("fill",1),("compact",1)):
+            self.d.update(buttons_width=width,buttons_align="center")
+            html=bot.publish_payload(self.d,123)[1]["rich_message"]["html"]
+            self.assertEqual(html.count("<tg-button-row"),rows)
+            self.assertEqual('align="center"' in html,width=="compact")
+            self.assertEqual(html.count("<tg-button "),2)
+
+    def test_width_callback_refreshes_and_stays_in_settings(self):
+        with patch.object(bot,"draft_load",return_value=self.d),patch.object(bot,"draft_save",return_value=True),patch.object(bot,"_rich_settings") as settings,patch.object(bot,"_builder_preview_refresh") as preview:
+            bot._handle_buttons_mode_toggle(123,123,10,"p_btn_pos:draft:full")
+            self.assertEqual(self.d["buttons_width"],"full")
+            settings.assert_called_once()
+            preview.assert_called_once()
+            self.assertIn("<tg-button-row>",self.body())
 
     def test_custom_emoji_and_copy(self):
         self.d["button_items"].append(dict(text="Copy",kind="copy",copy_text="A & B",custom_emoji_ids=["12345"]))

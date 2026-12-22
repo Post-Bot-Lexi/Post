@@ -416,7 +416,7 @@ class PersistentPanelTests(unittest.TestCase):
         })
         execute.assert_called_once_with(uid, uid, draft)
         confirm.assert_not_called()
-    def test_post_return_to_media_uses_existing_media_prompt(self):
+    def test_post_return_to_media_uses_media_menu_without_starting_replacement(self):
         uid = 12345
         draft = {"id": "media-return"}
         state = {"return_cb": "p_media:media-return"}
@@ -428,12 +428,14 @@ class PersistentPanelTests(unittest.TestCase):
             patch.object(bot, "_title_emoji_panel_clear"),
             patch.object(bot, "_clear_session"),
             patch.object(bot, "_active_panel_for_chat", return_value=(uid, 77)),
-            patch.object(bot, "_open_media_prompt", return_value={"ok": True}) as open_media,
+            patch.object(bot, "_choose_post_media", return_value={"ok": True}) as open_media,
+            patch.object(bot, "_open_media_prompt") as prompt,
         ):
             result = bot._post_return(uid, uid, draft)
 
         self.assertTrue(result["ok"])
         open_media.assert_called_once_with(uid, uid, 77, draft)
+        prompt.assert_not_called()
 
     def test_panel_send_recovers_persisted_panel_after_restart(self):
         keyboard = [[{"text": "Back", "callback_data": "root"}]]
