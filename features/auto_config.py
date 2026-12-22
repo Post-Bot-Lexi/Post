@@ -287,10 +287,17 @@ def validate(cfg, *, allow_empty_destination=False):
             and len(ids) == len(set(ids)),
             f"Choose distinct channel or group IDs for {key}.",
         )
+    # Existing deployments can publish to a configured backup or output chat.
+    # Preserve only those exact role pairs. Reject newly introduced collisions.
+    def overlaps(routes):
+        sources = set(routes["processing"])
+        final = set(routes["delivery"])
+        output = {routes["links_channel"]}
+        return sources & final, sources & output, final & output
+
     require(
-        not set(cfg["processing"]) & set(cfg["delivery"])
-        and cfg["links_channel"] not in cfg["processing"] + cfg["delivery"],
-        "Destinations must be separate.",
+        all(current <= original for current, original in zip(overlaps(cfg), overlaps(base))),
+        "Choose separate destinations for new routes.",
     )
     unique_strings(cfg["helpers"], 8, 32)
     require(
