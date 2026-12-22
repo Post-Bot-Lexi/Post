@@ -217,12 +217,18 @@ class SettingsStore(TestCase):
             links._verified_payloads({helper: list(meta)}, meta, output[:1] * 2, self.base)
 
     def test_sticker_resolution_and_bad_destinations(self):
-        tg = Mock(return_value={"ok": True, "result": {"stickers": [{"file_id": "a"}, {"file_id": "b"}]}})
-        self.assertEqual(cfg.resolve_stickers(tg, self.base), ["a", "b"])
-        tg.assert_called_once()
-        self.base["season_sticker"].update(file_id="stable")
-        self.base["episode_sticker"]["enabled"] = False
-        self.assertEqual(cfg.resolve_stickers(tg, self.base), ["stable", ""])
+        tg = Mock()
+        for key in cfg.STICKERS:
+            self.assertEqual(self.base[key], [])
+            self.base[key] = {"pack":"old", "enabled":True, "position":1, "file_id":"old"}
+        cfg.clear_legacy_stickers(self.base)
+        self.assertTrue(all(self.base[k] == [] for k in cfg.STICKERS))
+        self.base["season_sticker"] = [dict(kind="text", file_id="", text="Hello", entities=[])] * 5
+        cfg.validate(self.base)
+        self.base["season_sticker"].append(self.base["season_sticker"][0])
+        with self.assertRaises(ValueError):
+            cfg.validate(self.base)
+        self.base["season_sticker"] = []
         with patch.object(anime, "_validate_target", return_value=(False, "No access", {}, None)):
             with self.assertRaisesRegex(ValueError, "No access"):
                 cfg.check_resources(tg, self.base)
@@ -393,9 +399,8 @@ class SettingsUI(ChatHarness):
         self.press("field:season_sticker")
         self.press("input:edit")
         self.message(520, sticker={"file_id": "sticker"})
-        with patch.object(cfg, "resolve_stickers", return_value=["sticker", "second"]):
-            self.press("preview")
-            self.press("preview")
+        self.press("preview")
+        self.press("preview")
         self.assertEqual([p["chat_id"] for m, p in self.calls if m == "sendSticker"], [self.uid])
         self.assertEqual(cfg.load(auto._SETTINGS)["revision"], 0)
 

@@ -41,9 +41,6 @@ def simulate(cfg=None, start=1):
         cfg = cfg or auto.policy.defaults()
         job["auto_settings"] = cfg
         job["shared_html"] = auto._shared_html(job["parsed_details"], cfg)
-        for name, key in zip(auto.policy.STICKERS, ("sticker_one", "sticker_two")):
-            if not cfg[name]["enabled"]:
-                job["configuration"][key] = ""
 
     def inspect(tg, uid, src, mid):
         ep, q = divmod(mid - 1, len(keys))
@@ -107,12 +104,28 @@ def fingerprint(value):
 
 class AutoRoundTrip(unittest.TestCase):
     def test_original_payloads(self):
-        uploads, posts = simulate()
+        cfg = auto.policy.defaults()
+        for k, name in zip(auto.policy.STICKERS, ("start", "end")):
+            cfg[k] = [dict(kind="sticker", file_id=name, text="", entities=[])]
+        uploads, posts = simulate(cfg)
         self.assertEqual(len(posts), 9)
         self.assertEqual(
             fingerprint([uploads, posts]),
             "45d15ab394a63bfbbd4cb4920c9a7b80525c2b0113bf8490e1538344763438a4",
         )
+
+    def test_empty_and_mixed_extras(self):
+        _, posts = simulate()
+        self.assertEqual(len(posts), 6)
+        cfg = auto.policy.defaults()
+        for k in auto.policy.STICKERS:
+            cfg[k] = [dict(kind="text", file_id="", text=k, entities=[]),
+                      dict(kind="photo", file_id="photo", text="Caption", entities=[])]
+        _, posts = simulate(cfg)
+        self.assertEqual([m for m, _ in posts], ["sendMessage", "copyMessage", "sendMessage", "sendPhoto"]
+                         + ["sendMessage", "sendPhoto", "sendMessage", "sendPhoto"] * 2)
+        self.assertEqual(posts[2][1]["text"], "season_sticker")
+        self.assertEqual(posts[-2][1]["text"], "episode_sticker")
 
     def test_reordered_custom_media_and_quality(self):
         cfg = auto.policy.defaults()
@@ -123,7 +136,6 @@ class AutoRoundTrip(unittest.TestCase):
             caption_above=True,
             video_caption=dict(text="Episode {episode}\nQuality: {quality}", entities=[], buttons=[]),
         )
-        cfg["episode_sticker"]["enabled"] = False
         uploads, posts = simulate(cfg, start=9)
         self.assertEqual([m for m, _ in posts], ["sendMessage", "sendPhoto"] * 2)
         self.assertEqual(uploads[0]["caption"], "Episode 09\nQuality: 1440p")
