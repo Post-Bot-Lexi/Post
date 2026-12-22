@@ -3903,8 +3903,7 @@ def _builder_preview_payload(d,chat_id):
     title_template=_post_count_template(d)
     next_count=_post_count_next_value(title_template,d.get("title_count") or 0)
     payload=publish_payload(d,chat_id,count_value=next_count,preview=True)
-    if payload: return payload
-    return "sendMessage",{"chat_id":chat_id,"text":'<tg-emoji emoji-id="5228686859663585439">🔎</tg-emoji> Pʀᴇᴠɪᴇᴡ\n\nPᴏsᴛ Tɪᴛʟᴇ ɪs ɴᴏᴛ sᴇᴛ.',"parse_mode":"HTML"}
+    return payload
 
 def _retire_other_previews(uid, chat_id, pid):
     with BUILDER_PREVIEWS_LOCK:
@@ -3923,9 +3922,12 @@ def _builder_preview_refresh(uid, chat_id, d):
         record = _builder_preview_record(uid, pid)
         refs = {} if d.get("edit_target") else _draft_panel_refs_load(uid, pid)
         record = record or refs.get("preview")
-        method, data = _builder_preview_payload(d, chat_id)
-        if not record and method == "sendMessage" and data.get("text","").endswith("Pᴏsᴛ Tɪᴛʟᴇ ɪs ɴᴏᴛ sᴇᴛ."):
+        payload = _builder_preview_payload(d, chat_id)
+        if not payload:
+            if record and not any(d.get(k) for k in ("title","rich_title_content","media","media_items","embed_url")):
+                _builder_preview_clear(uid, pid)
             return None
+        method, data = payload
         data = dict(data, chat_id=chat_id)
         signature = preview_ui.signature(method, data)
         active = _active_panel_for_chat(chat_id)

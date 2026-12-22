@@ -197,6 +197,7 @@ class ButtonModeTests(unittest.TestCase):
                 if mode=="ephemeral":
                     self.assertEqual(button["text"], "Open")
                     self.assertTrue(button["callback_data"].startswith("ep:"))
+                    self.assertEqual(button["text"], "Open")
                     self.assertNotIn("url",button)
                 else:
                     self.assertEqual(button["url"],"https://example.org")
