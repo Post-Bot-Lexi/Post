@@ -2,6 +2,8 @@
 import json
 import zlib
 
+from core import telegram_limits
+
 MAX_HTML_BYTES = 32768
 
 
@@ -46,7 +48,7 @@ def read_input(msg, tg, session, token):
     path = (info.get("result") or {}).get("file_path")
     if not info.get("ok") or not path:
         raise ValueError("Could not retrieve this file from Telegram.")
-    with session.get(f"https://api.telegram.org/file/bot{token}/{path}",
+    with telegram_limits.get(session, f"https://api.telegram.org/file/bot{token}/{path}",
                      timeout=(4, 15), stream=True) as response:
         response.raise_for_status()
         data = bytearray()

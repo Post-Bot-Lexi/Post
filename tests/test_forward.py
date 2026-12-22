@@ -263,11 +263,13 @@ class ForwardRangeTests(unittest.TestCase):
         calls = []
         def fake_tg(method, payload):
             calls.append(method)
+            if len(calls) == 7:
+                return {"ok": False, "error_code": 403, "description": "Access revoked"}
             return {"ok": False, "error_code": 429, "parameters": {"retry_after": 72}}
         with patch.object(forward.time, "sleep") as sleep:
             copied, records = forward._send_range(fake_tg, -100123, 88, 88, -100456)
-        self.assertEqual(calls, ["copyMessage"] * 4)
-        self.assertEqual([call.args[0] for call in sleep.call_args_list], [72, 72, 72])
+        self.assertEqual(calls, ["copyMessage"] * 7)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [72] * 6)
         self.assertEqual(copied, 0)
         self.assertTrue(records[0]["halted"])
         forward._SOURCE_MARKUP_CACHE.clear()

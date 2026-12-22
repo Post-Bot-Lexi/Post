@@ -10,6 +10,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
 import requests
+from core import telegram_limits
+from contextvars import copy_context
 from urllib.parse import urlparse
 from PIL import Image
 
@@ -610,7 +612,7 @@ def _download_cover(token, file_id, path):
     if not info.get("ok"):
         raise RuntimeError(info.get("description", "Telegram cover lookup failed"))
     url = "https://api.telegram.org/file/bot{}/{}".format(token, info["result"]["file_path"])
-    with _HTTP.get(url, stream=True, timeout=(5, 45)) as response, open(path, "wb") as out:
+    with telegram_limits.get(_HTTP, url, stream=True, timeout=(5, 45)) as response, open(path, "wb") as out:
         response.raise_for_status()
         for chunk in response.iter_content(262144):
             if chunk:
@@ -877,13 +879,13 @@ def _telegram_http_post_with_retry(url, *args, **kwargs):
     while True:
         _check_process_cancelled()
         for item in files.values():
-            stream = item[-1] if isinstance(item, (tuple, list)) and item else item
+            stream = item[1] if isinstance(item, (tuple, list)) and len(item) > 1 else item
             try:
                 stream.seek(0)
             except (AttributeError, OSError):
                 pass
         try:
-            response = _HTTP.post(url, *args, **kwargs)
+            response = telegram_limits.post(_HTTP, url, *args, check=_check_process_cancelled, **kwargs)
             _check_process_cancelled()
             try:
                 payload = response.json()
@@ -897,7 +899,7 @@ def _telegram_http_post_with_retry(url, *args, **kwargs):
                 return response
             last_error = payload.get("description") or "Telegram upload failed"
             time.sleep(_telegram_retry_delay(payload, attempt))
-            attempt += 1
+            attempt += int(not is_flood_wait)
             continue
         except Exception as exc:
             last_error = str(exc)
@@ -938,7 +940,7 @@ def _telegram_with_retry(call, *args, **kwargs):
         if not is_flood_wait and (attempt >= 3 or (args and str(args[0]).startswith(("send", "forward", "copy")))):
             return result
         time.sleep(_telegram_retry_delay(result, attempt))
-        attempt += 1
+        attempt += int(not is_flood_wait)
 
 def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption, entities, count_start, token="", cover_id=None, metadata_chat_id=None, start_ordinal=1, source_message_override=None, quality_shift=0, quality_start=0, quality_final=3, progress_callback=None, quality_stage_override=None, round_count=False, resume_after_id=0, completed_before=0):
     """Copy in ascending message-ID order; stop at the first unavailable or failed item."""
@@ -1043,6 +1045,8 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
                 "cover": cover_id,
                 "caption": str(poster_caption or "")[:1024],
             }
+            if source_message.get("_auto_caption_above"):
+                upload["show_caption_above_media"] = "true"
             if poster_entities:
                 upload["caption_entities"] = json.dumps(poster_entities, ensure_ascii=False)
             markup = source_message.get("reply_markup")
@@ -1188,6 +1192,8 @@ def _copy_multiple_quality_rounds(tg, uid, state, source_chat, first_id, last_id
     """
     labels = ("480p", "720p", "1080p", "4K")
     first_stage = max(0, min(3, int(state.get("quality_start") or 0)))
+    if state.get("quality_label"):
+        labels = tuple(state["quality_label"] if i == first_stage else name for i, name in enumerate(labels))
     last_stage = max(first_stage, min(3, int(state.get("quality_final", 3))))
     stages = tuple(range(first_stage, last_stage + 1))
     destinations = list(dict.fromkeys(int(value) for value in destinations if value))
@@ -1247,6 +1253,12 @@ def _copy_multiple_quality_rounds(tg, uid, state, source_chat, first_id, last_id
             # before proceeding; avoid fan-out workers racing the Telegram queue.
             output_results = {}
             def _deliver_quality_output(destination):
+                factory = state.get("checkpoint_for")
+                checkpoint = factory(destination) if factory else None
+                with telegram_limits.operation(checkpoint=checkpoint):
+                    return _send_quality_output(destination)
+
+            def _send_quality_output(destination):
                 _check_process_cancelled()
                 try:
                     result = _copy_change_range(
@@ -1254,7 +1266,8 @@ def _copy_multiple_quality_rounds(tg, uid, state, source_chat, first_id, last_id
                         state.get("caption"), state.get("entities") or [], base_count,
                         token=token, cover_id=state.get("cover_id"), metadata_chat_id=uid,
                         start_ordinal=round_count,
-                        source_message_override=post,
+                        source_message_override=(dict(post, _auto_caption_above=True)
+                                                 if state.get("auto_caption_above") else post),
                         quality_stage_override=stage,
                         round_count=True,
                     )
@@ -1267,8 +1280,8 @@ def _copy_multiple_quality_rounds(tg, uid, state, source_chat, first_id, last_id
             # Parallel fan-out across destinations, but source+quality outputs
             # remain strictly sequential; the next source is not touched until
             # all destination deliveries for this output have completed.
-            with ThreadPoolExecutor(max_workers=min(8, len(destinations))) as executor:
-                futures = {executor.submit(_deliver_quality_output, dest): dest for dest in destinations}
+            with ThreadPoolExecutor(max_workers=min(state.get("media_workers", 8), len(destinations))) as executor:
+                futures = {executor.submit(copy_context().run, _deliver_quality_output, dest): dest for dest in destinations}
                 for future in as_completed(futures):
                     output_results[futures[future]] = future.result()
 

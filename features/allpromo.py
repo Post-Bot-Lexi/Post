@@ -5,6 +5,7 @@ import re
 import threading
 import time
 
+from core import telegram_limits
 from features import forward as _forward_feature
 
 _LOCK = threading.RLock()
@@ -141,23 +142,25 @@ def _copy_one(tg, uid, source_mid, destination_id, source_markup, cancel_event):
     }
     if source_markup and source_markup.get("inline_keyboard"):
         payload["reply_markup"] = _forward_feature._preserve_inline_button_labels(source_markup)
-    attempts = 0
     while True:
         if cancel_event.is_set():
             return "cancelled", "Cancelled before delivery."
-        result = tg("copyMessage", payload)
+        try:
+            with telegram_limits.cancellable(cancel_event):
+                result = tg("copyMessage", payload)
+        except telegram_limits.OperationCancelled:
+            return "cancelled", "Cancelled during Telegram flood wait."
         if result.get("ok"):
             return "ok", ""
         description = str(result.get("description") or "Telegram copy failed")
         params = result.get("parameters") or {}
         is_flood_wait = int(result.get("error_code") or 0) == 429 or params.get("retry_after") is not None
-        if not is_flood_wait or attempts >= 5:
+        if not is_flood_wait:
             return "failed", description[:240]
         try:
             delay = max(1, int(float(params.get("retry_after") or 1)))
         except (TypeError, ValueError):
             delay = 1
-        attempts += 1
         # Telegram explicitly rejected this attempt, so retrying cannot duplicate a delivery.
         if cancel_event.wait(delay):
             return "cancelled", "Cancelled during Telegram flood wait."
