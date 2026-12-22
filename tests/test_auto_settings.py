@@ -50,6 +50,22 @@ class SettingsStore(TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 cfg.validate(dict(restored["settings"], processing=[invalid]))
 
+    def test_preserve_only_existing_overlaps_between_destination_roles(self):
+        backup = change._FIXED_DESTINATIONS[1]
+        for final in (backup, links.DEFAULT_LINKS_CHANNEL):
+            with self.subTest(final=final), patch.object(anime, "_FIXED_DESTINATIONS", (final,)):
+                db = _MemoryCollection()
+                doc = BSON.encode(cfg.load(db)).decode()
+                original = doc["settings"]
+                cfg.save(db, 1, 0, dict(original, scan_workers=2))
+                self.assertEqual(cfg.load(db)["settings"]["delivery"], [final])
+                self.assertEqual(cfg.import_data(cfg.export_data(doc)), original)
+                cfg.validate(dict(original, delivery=[-100777]))
+                with self.assertRaisesRegex(ValueError, "separate"):
+                    cfg.validate(dict(original, delivery=[change._FIXED_DESTINATIONS[0]]))
+                with self.assertRaisesRegex(ValueError, "separate"):
+                    cfg.validate(dict(original, processing=[-100777], delivery=[-100777]))
+
     def test_concurrent_writers_and_bounded_history(self):
         def write(n):
             try:
