@@ -3434,6 +3434,7 @@ def new_draft(uid):
         "buttons": [[]],
         "button_items": [],
         "buttons_mode": "inline", "buttons_position": "bottom",
+        "buttons_width": "compact", "buttons_align": "left",
         "button_row_formats": [1],
         "button_row_explicit": [False],
         "button_format": None,
@@ -3556,6 +3557,7 @@ _TEMPLATE_FIELDS = (
     "title", "title_entities", "rich_title_format", "rich_title_content",
     "rich_title_title_html", "rich_is_rtl", "rich_media", "media_items", "media", "button_items", "buttons",
     "button_row_formats", "button_row_explicit", "button_format", "buttons_mode", "buttons_position",
+    "buttons_width", "buttons_align",
 )
 
 
@@ -3614,7 +3616,8 @@ def _template_apply(draft, uid, template_id):
         snapshot=rows[0].get("data") or {}
         if not isinstance(snapshot,dict):
             return False
-        draft.update(embed_url="", embed_style="inside", embed_position="bottom", embed_size="large", buttons_position="bottom")
+        draft.update(embed_url="", embed_style="inside", embed_position="bottom", embed_size="large",
+                     buttons_position="bottom", buttons_width="compact", buttons_align="left")
         for key in _TEMPLATE_FIELDS:
             if key in snapshot:
                 draft[key]=copy.deepcopy(snapshot[key])
@@ -4104,9 +4107,6 @@ def builder(chat_id,mid,d):
     post_name=("Edit Post" if edit_mode else _render_custom_entities_for_ui(d.get("name") or "—",d.get("name_entities") or []))
     destination_name=_html_escape(destination_name)
     text=_page_text("post_builder",**{"Post Name":post_name,"Destination":destination_name})
-    if d.get("embed_url"):
-        text += "\n\n" + _embed_summary(d)
-        rows.insert(2, [btn("Image Options", f"p_media:{pid}")])
     if edit_mode and d.get("edit_cover_file_id"):
         text += "\n\nNew cover selected. Tap Save Edit to apply."
     if active_mid:
@@ -4223,17 +4223,29 @@ def _set_embed_option(d, action):
     return True
 
 
-def _choose_post_media(uid, cid, mid, d):
+def _choose_post_media(uid, cid, mid, d, replacing=False):
     pid = d["id"]
-    if d.get("embed_url"):
-        return _open_media_prompt(uid, cid, mid, d)
-    if (d.get("edit_target") or {}).get("has_media"):
+    attached = bool(_media_items_get(d))
+    locked = (d.get("edit_target") or {}).get("has_media")
+    if not replacing and (d.get("embed_url") or attached):
+        rows = []
+        text = "MEDIA"
+        if d.get("embed_url"):
+            text += "\n\n" + _embed_summary(d)
+            _embed_controls(d, rows)
+        else:
+            text += "\n\nAttached file"
+        actions = [btn("Replace", f"p_replace_media:{pid}")]
+        if not locked:
+            actions.append(btn("Remove", f"p_media_remove:{pid}", style="danger"))
+        rows.extend([actions, [btn("Back", f"p_open:{pid}")]])
+        return edit(cid, mid, text, rows)
+    if locked:
         return _open_media_prompt(uid, cid, mid, d, "normal")
     rows = [[btn("Normal", f"p_pickmedia:{pid}:normal"), btn("Embed", f"p_pickmedia:{pid}:embed")]]
-    if _media_items_get(d):
-        rows.append([btn("Remove Media", f"p_media_remove:{pid}")])
-    rows.append([btn("Back", f"p_open:{pid}")])
-    return edit(cid, mid, "MEDIA\n\nNormal attaches a file. Embed places an image or video from a URL in your post.", rows)
+    rows.append([btn("Back", f"p_media:{pid}" if replacing else f"p_open:{pid}")])
+    return edit(cid, mid, ("REPLACE MEDIA" if replacing else "MEDIA") +
+                "\n\nNormal attaches a file. Embed places an image or video from a URL in your post.", rows)
 
 
 def _open_media_prompt(uid,chat_id,mid,d,choice=None):
@@ -4241,9 +4253,7 @@ def _open_media_prompt(uid,chat_id,mid,d,choice=None):
     items = _media_items_get(d)
     step = "media_replace" if items else "media"
     _prompt(uid,"post",step,mid=mid,pid=pid,return_cb=f"p_open:{pid}", **({"media_choice":choice} if choice else {}), **({"media_index":0} if items else {}))
-    rows = [[btn("Back", f"p_open:{pid}")]]
-    if items or d.get("embed_url"):
-        rows.insert(0, [btn("Remove Media", f"p_media_remove:{pid}")])
+    rows = [[btn("Back", f"p_media:{pid}")]]
     hint = "Send a file to attach it, or paste a direct image or video URL to embed it inside the post."
     if (d.get("edit_target") or {}).get("has_media"):
         hint = "Send replacement media. Existing media posts cannot be converted to embedded text in place."
@@ -4253,9 +4263,6 @@ def _open_media_prompt(uid,chat_id,mid,d,choice=None):
         hint = "Upload a photo, video or file."
     elif choice == "embed":
         hint = "Paste a public HTTP(S) image or video URL."
-    if d.get("embed_url"):
-        _embed_controls(d, rows)
-        hint = _embed_summary(d) + "\n\n" + hint
     return edit(chat_id, mid, ("REPLACE MEDIA #1" if items or d.get("embed_url") else "ADD MEDIA") + "\n\n" + hint, rows)
 
 def post_emojis_menu(chat_id, mid, d, page=1):
@@ -4487,7 +4494,7 @@ def _buttons_position(d):
 
 
 def _position_buttons(d, action):
-    if not _has_rich_buttons(d):
+    if d.get("buttons_mode") != "rich":
         return False
     if action in ("top", "bottom") or (action in ("before", "after") and d.get("embed_url")):
         d["buttons_position"] = action
@@ -4502,6 +4509,37 @@ def _position_buttons(d, action):
     else:
         return False
     return True
+
+
+_BUTTON_WIDTHS = {"compact":"Compact", "fill":"Fill Row", "full":"Full Width"}
+_BUTTON_ALIGNS = ("left", "center", "right")
+
+
+def _rich_settings(chat_id, mid, d):
+    if d.get("buttons_mode") != "rich":
+        return buttons_menu(chat_id, mid, d)
+    pid = d["id"]
+    pos = _buttons_position(d)
+    width = d.get("buttons_width", "compact")
+    align = d.get("buttons_align", "left")
+    def option(label, action, selected):
+        return btn(label, f"p_btn_pos:{pid}:{action}",style="success" if selected else "primary")
+    rows = [[option(label,key,width==key) for key,label in _BUTTON_WIDTHS.items()]]
+    if width == "compact":
+        rows.append([option(key.title(),key,key==align) for key in _BUTTON_ALIGNS])
+    rows.append([option("Top","top",pos=="top"),option("Bottom","bottom",pos=="bottom")])
+    if not d.get("rich_title_format") and "\n" in str(d.get("title") or ""):
+        rows.append([option("Move Up","up",False),option("Move Down","down",False)])
+    if d.get("embed_url"):
+        rows.append([option("Before Image","before",pos=="before"),option("After Image","after",pos=="after")])
+    rows.append([btn("Back",f"p_buttons:{pid}")])
+    label = {"before":"Before image","after":"After image","top":"Top","bottom":"Bottom"}.get(pos,f"After line {pos}")
+    size = _BUTTON_WIDTHS.get(width,"Compact")
+    if width == "compact" and align in _BUTTON_ALIGNS:
+        size += " · " + align.title()
+    text = f"RICH BUTTON SETTINGS\n\nWidth: <b>{size}</b>\nPosition: <b>{label}</b>"
+    text += "\n\nFill Row keeps your layout. Full Width puts each button on a separate row."
+    return edit(chat_id, mid, text, rows)
 
 
 def buttons_menu(chat_id,mid,d):
@@ -4524,24 +4562,14 @@ def buttons_menu(chat_id,mid,d):
     rows.append([btn("Button Layout",f"p_button_format:{d['id']}",emoji_key="5436275698664759373")])
     rows.append([btn("Rich Buttons" if mode=="rich" else "Inline Buttons",
                      f"p_buttons_mode_toggle:{d['id']}",style="success" if mode=="rich" else "primary")])
-    if mode == "rich" and items:
-        pos = _buttons_position(d)
-        def place(label, action):
-            return btn(label, f"p_btn_pos:{d['id']}:{action}", style="success" if pos==action else "primary")
-        rows.append([place("Top","top"),place("Bottom","bottom")])
-        if not d.get("rich_title_format") and "\n" in str(d.get("title") or ""):
-            rows.append([place("Move Up","up"),place("Move Down","down")])
-        if d.get("embed_url"):
-            rows.append([place("Before Image","before"),place("After Image","after")])
+    if mode == "rich":
+        rows.append([btn("Rich Button Settings",f"p_rich_settings:{d['id']}")])
     rows.append([btn("Style",f"p_all_color:{d['id']}",emoji_key="5925001822572908226")])
     rows.append([btn("Back",f"p_open:{d['id']}",emoji_key="5469735272017043817",style="primary")])
     mode_label="Rich" if mode=="rich" else "Inline"
     page_text=_page_text("buttons_menu",**{"Button Rows":len(d.get("button_row_formats") or [1]),"Button Count":len(items)})+"\n\nMode: <b>"+mode_label+"</b>"
     if mode=="rich":
         page_text+="\nTap Rich Buttons to switch to Inline."
-        if items:
-            label = {"before":"Before image","after":"After image","top":"Top","bottom":"Bottom"}.get(pos,f"After line {pos}")
-            page_text+="\nPosition: <b>"+label+"</b>"
     else:
         page_text+="\nTap Inline Buttons to place buttons inside the post."
     return edit(chat_id,mid,page_text,rows)
@@ -5135,9 +5163,16 @@ def _rich_buttons_html(d,preview=False):
             if style in {"primary","success","danger"} or (style=="link" and kind=="callback"):attrs.append('style="'+style+'"')
             icons = "".join(f'<tg-emoji emoji-id="{eid}">⭐</tg-emoji>' for eid in _button_custom_emoji_ids(item))
             buttons.append("<tg-button "+" ".join(attrs)+">"+icons+_html_escape(label)+"</tg-button>")
-        for start in range(0,len(buttons),8):
-            chunk=buttons[start:start+8]
-            if chunk:rendered.append('<tg-button-row align="left">'+"".join(chunk)+"</tg-button-row>")
+        width = d.get("buttons_width","compact")
+        align = d.get("buttons_align","left")
+        if align not in _BUTTON_ALIGNS:
+            align = "left"
+        # With no alignment Telegram distributes available space across the row.
+        attr = "" if width in ("full","fill") else f' align="{align}"'
+        per_row = 1 if width=="full" else 8
+        for start in range(0,len(buttons),per_row):
+            chunk=buttons[start:start+per_row]
+            rendered.append(f'<tg-button-row{attr}>'+"".join(chunk)+"</tg-button-row>")
     return "\n".join(rendered)
 
 def _embed_block(url):
@@ -5490,7 +5525,7 @@ def _post_return(uid, chat_id, d, fallback=None, return_cb=None):
             except (TypeError, ValueError):
                 result = button_rows_menu(chat_id, mid, d)
     elif cb.startswith("p_media:"):
-        result = _open_media_prompt(uid,chat_id,mid,d)
+        result = _choose_post_media(uid,chat_id,mid,d)
     elif cb.startswith("p_dest:"):
         result = destination_menu(chat_id,mid,d)
 
@@ -6748,8 +6783,15 @@ def _handle_buttons_mode_toggle(uid,chat_id,message_id,data):
     if not d:return None
     mode=str(d.get("buttons_mode") or "inline").lower()
     if parts[0]=="p_btn_pos" and len(parts)==3:
-        if not _position_buttons(d, parts[2]):
+        if mode!="rich":
             return buttons_menu(chat_id,message_id,d)
+        action=parts[2]
+        if action in _BUTTON_WIDTHS:
+            d["buttons_width"]=action
+        elif action in _BUTTON_ALIGNS:
+            d.update(buttons_align=action,buttons_width="compact")
+        elif not _position_buttons(d,action):
+            return _rich_settings(chat_id,message_id,d)
         new_mode = mode
     elif parts[0]=="p_buttons_mode_toggle":
         new_mode = "inline" if mode=="rich" else "rich"
@@ -6759,6 +6801,9 @@ def _handle_buttons_mode_toggle(uid,chat_id,message_id,data):
         return edit(chat_id,message_id,"Rich Buttons require a text post or embedded media. Remove the attachment or use an embed URL.",[[btn("Back",f"p_buttons:{pid}")]])
     d["buttons_mode"]=new_mode;d["updated_at"]=time.time()
     if draft_save(d):
+        if parts[0]=="p_btn_pos":
+            _rich_settings(chat_id,message_id,d)
+            return _builder_preview_refresh(uid,chat_id,d)
         return buttons_menu(chat_id,message_id,d)
     edit(chat_id,message_id,"Could not change button mode. Please try again.",[[btn("Back",f"p_buttons:{pid}")]])
     return None
@@ -7372,6 +7417,12 @@ def _callback_impl(cq):
             draft_save(d)
             _post_return(uid,cid,d,fallback=f"p_open:{pid}")
         return
+    if data.startswith("p_replace_media:"):
+        d=draft_load(data.split(":",1)[1],uid)
+        if d:
+            _clear_session(uid)
+            _choose_post_media(uid,cid,mid,d,replacing=True)
+        return
     if data.startswith("p_pickmedia:"):
         _,pid,choice=data.split(":",2)
         d=draft_load(pid,uid)
@@ -7386,7 +7437,7 @@ def _callback_impl(cq):
         if d and _set_embed_option(d, action):
             d["updated_at"] = time.time()
             if draft_save(d):
-                _open_media_prompt(uid,cid,mid,d)
+                _choose_post_media(uid,cid,mid,d)
                 _builder_preview_refresh(uid,cid,d)
             else:
                 send(cid, "Could not save the image settings.")
@@ -7532,6 +7583,11 @@ def _callback_impl(cq):
         if d:
             _prompt(uid, "post_import_buttons", "source", mid=mid, pid=pid)
             edit(cid, mid, "IMPORT BUTTONS\n━━━━━━━━━━━━━━━━━━\n\nForward a post with inline buttons to import supported settings; draft text and media stay unchanged.", [[btn("Cancel", f"p_buttons:{pid}", style="danger")]])
+        return
+    if data.startswith("p_rich_settings:"):
+        d=draft_load(data.split(":",1)[1],uid)
+        if d:
+            _rich_settings(cid,mid,d)
         return
     if data.startswith(("p_btn_pos:","p_buttons_set:","p_buttons_mode_toggle:","p_buttons_rich_toggle:")):
         _handle_buttons_mode_toggle(uid,cid,mid,data)

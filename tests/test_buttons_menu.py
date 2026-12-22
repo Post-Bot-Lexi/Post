@@ -178,6 +178,12 @@ class ButtonModeTests(unittest.TestCase):
             draft.update(embed_url="https://example.org/photo.jpg", title="QA")
             bot._choose_post_media(123,123,4,draft)
             self.assertIn("p_embed:",str(edit.call_args))
+            self.assertIn("p_media_remove:",str(edit.call_args))
+            self.assertIn("p_replace_media:",str(edit.call_args))
+            bot._choose_post_media(123,123,4,draft,replacing=True)
+            self.assertIn("p_pickmedia:",str(edit.call_args))
+            self.assertNotIn("p_embed:",str(edit.call_args))
+            self.assertEqual(draft["embed_url"],"https://example.org/photo.jpg")
             bot._set_embed_option(draft,"link")
             for size in ("small","large"):
                 self.assertTrue(bot._set_embed_option(draft,size))
