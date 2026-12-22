@@ -451,6 +451,12 @@ def tg(method, payload=None):
                 rows = [[b for b in row if not ui_format.is_cancel(b)] for row in controls[kind]]
                 controls[kind] = [row for row in rows if row]
                 payload["reply_markup"] = controls
+        # Telegram tasks must remain editable. ReplyKeyboardRemove belongs
+        # exclusively on the temporary keyboard dismissal message.
+        if (method == "sendMessage" and controls.get("remove_keyboard")
+                and payload.get("text") not in ("", "⁣", "Keyboard dismissed.")):
+            payload.pop("reply_markup", None)
+            controls = {}
         if method == "editMessageText" and not controls.get("inline_keyboard"):
             payload["reply_markup"] = {"inline_keyboard": []}
         if method == "sendMessage" and (controls.get("inline_keyboard") == [] or controls.get("keyboard") == []):

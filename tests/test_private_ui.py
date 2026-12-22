@@ -321,6 +321,8 @@ class TaskMessages(ChatHarness):
                 self.assertFalse(any(formatting.is_cancel(b) for b in row), body)
             if method == "editMessageText":
                 self.assertNotIn("keyboard", body.get("reply_markup") or {})
+            if method == "sendMessage" and body.get("text", "").strip("<i>/") != "⁣":
+                self.assertNotIn("remove_keyboard", body.get("reply_markup") or {})
 
     def test_auto_two_tasks_and_no_start_until_confirmation(self):
         auto = self.auto
@@ -567,3 +569,26 @@ class TaskMessages(ChatHarness):
         self.assertIn(6, deleted)
         self.assertFalse({100,101,102} & deleted)
         self.assertTrue(all(p["chat_id"] == self.uid for method,p in self.calls if method.startswith("delete")))
+
+    def test_second_change_task_with_text_cover_and_links_stays_editable(self):
+        locked = set()
+        telegram = self.telegram
+        def simulated_api(method, payload):
+            if method.startswith("edit") and payload.get("message_id") in locked:
+                return {"ok": False, "description": "Bad Request: message can't be edited"}
+            result = telegram(method, payload)
+            if method == "sendMessage" and (payload.get("reply_markup") or {}).get("remove_keyboard"):
+                locked.add(result["result"]["message_id"])
+            return result
+        with patch.object(bot, "_telegram_request", side_effect=simulated_api):
+            self.message(1, text="/change")
+            for i in (10,20):
+                self.message(i, text="Episode {0count}")
+                self.message(i+1, text="None")
+                self.message(i+2, text=f"https://t.me/c/1234/{i}")
+                self.message(i+3, text=f"https://t.me/c/1234/{i}")
+        self.assertEqual(self.change._queue_count(self.uid), 2)
+        self.assertEqual(self.last, 402)
+        self.assertFalse(locked)
+        self.assertEqual(self.change._STATES[self.uid]["progress_message_id"], 402)
+        self.check_controls()

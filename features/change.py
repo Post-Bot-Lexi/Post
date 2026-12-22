@@ -417,10 +417,8 @@ def _prompt(tg, uid, state, text, reply_markup=None):
         # transitions. Fall through to send a new prompt and replace the ID.
         state["progress_message_id"] = 0
     payload = {"chat_id": int(uid), "text": raw, "parse_mode": "HTML", "_bypass_active_panel_router": True}
-    if reply_markup is not None:
+    if reply_markup and not reply_markup.get("remove_keyboard"):
         payload["reply_markup"] = reply_markup
-    elif reply_markup is None:
-        payload["reply_markup"] = {"remove_keyboard": True}
     result = tg("sendMessage", payload)
     if result.get("ok"):
         mid = int((result.get("result") or {}).get("message_id") or 0)
@@ -2310,7 +2308,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 markup = {"inline_keyboard": [[
                     {"text": "Start", "callback_data": "change:queue:start"},
                 ]]}
-                _prompt(tg, uid, control_state, "Task {} saved in sequence. Send another caption to add the next task, or tap Start to run the saved queue in order.".format(queue_count + 1), markup)
+                _prompt(tg, uid, control_state, "✨ Task {} saved in sequence. Send another caption to add the next task, or tap Start to run the saved queue in order.".format(queue_count + 1), markup)
                 return True
             token = os.getenv("BOT_TOKEN", "").strip()
             if not token:

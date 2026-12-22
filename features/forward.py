@@ -224,10 +224,8 @@ def _prompt(tg, uid, state, text, reply_markup=None):
         _delete(tg, uid, progress_mid)
         state["progress_message_id"] = 0
         state["bot_messages"] = [int(mid) for mid in state.get("bot_messages") or [] if int(mid or 0) != progress_mid]
-    if reply_markup is None:
+    if not state.get("queue_mode") and (reply_markup is None or reply_markup == {"remove_keyboard": True}):
         payload["reply_markup"] = {"remove_keyboard": True}
-    elif reply_markup == {"remove_keyboard": True}:
-        payload["reply_markup"] = reply_markup
     result = tg("sendMessage", payload)
     if result.get("ok"):
         message_id = int((result.get("result") or {}).get("message_id") or 0)
