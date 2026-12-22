@@ -3504,6 +3504,9 @@ def draft_load(pid, uid):
 
 
 def draft_save(draft):
+    if draft.get("edit_target") and draft.get("edit_cover_target") and draft["edit_cover_target"] != (_edit_video_item(draft) or {}).get("file_id"):
+        for key in ("edit_cover_target", "edit_cover_document", "edit_cover_file_id"):
+            draft.pop(key, None)
     if draft.get("edit_target"):
         _button_state_sync(draft)
         key=(int(draft.get("created_by") or 0),str(draft.get("id") or ""))
@@ -3985,6 +3988,55 @@ def _destination_display_label(d):
     return " / ".join(names)[:500]
 
 
+def _edit_video_item(d):
+    items = _media_items_get(d)
+    if len(items) != 1:
+        return None
+    item = items[0]
+    mime = item.get("mime_type") or ""
+    if item["file_id"] == d.get("edit_original_media_file_id"):
+        mime = mime or d.get("edit_original_media_mime_type") or ""
+    if item["type"] == "video" or (item["type"] == "document" and mime.lower().startswith("video/")):
+        return item
+    return None
+
+
+def _edit_button_snapshot(d):
+    return {k: copy.deepcopy(v) for k, v in d.items() if k.startswith("button")}
+
+
+def _edit_video_cover(payload, item, image_document):
+    # Telegram file IDs cannot be reused across document, photo and video types.
+    if item["type"] != "document" and not image_document:
+        return tg("editMessageMedia", payload)
+    from contextlib import ExitStack
+    from features import change
+    from PIL import Image
+    try:
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            files = {}
+            media = copy.deepcopy(payload["media"])
+            if item["type"] == "document":
+                path = os.path.join(folder, "video")
+                change._download_cover(BOT_TOKEN, item["file_id"], path)
+                files["video"] = ("video.mp4", stack.enter_context(open(path, "rb")), item["mime_type"])
+                media["media"] = "attach://video"
+            if image_document:
+                path = os.path.join(folder, "image")
+                change._download_cover(BOT_TOKEN, media["cover"], path)
+                with Image.open(path) as image:
+                    image.convert("RGB").save(path + ".jpg", "JPEG", quality=95)
+                files["cover"] = ("cover.jpg", stack.enter_context(open(path + ".jpg", "rb")), "image/jpeg")
+                media["cover"] = "attach://cover"
+            data = dict(payload, media=json.dumps(media))
+            if "reply_markup" in data:
+                data["reply_markup"] = json.dumps(data["reply_markup"])
+            return change._telegram_http_post(change.API.format(BOT_TOKEN) + "/editMessageMedia",
+                                               data=data, files=files, timeout=300).json()
+    except Exception:
+        return {"ok": False, "description": "Cover upload could not be confirmed. Check the post and Telegram document size limits."}
+
+
 def builder(chat_id,mid,d):
     # Reuse the same Builder panel on every navigation/back/delivery return.
     # A fresh panel is created only when no active panel exists (e.g. /commands).
@@ -4029,15 +4081,13 @@ def builder(chat_id,mid,d):
         [btn("Delete Draft",f"p_delete:{d['id']}",emoji_key="5465665476971471368"),
          btn("Back","post_drafts",emoji_key="5469735272017043817")],
     ])
-    cover_media = d.get("media") or ((_media_items_get(d) or [{}])[0])
-    cover_type = str((cover_media or {}).get("type") or "").lower()
-    cover_mime = str((cover_media or {}).get("mime_type") or d.get("edit_original_media_mime_type") or "").lower()
-    is_video_cover_target = cover_type == "video" or (cover_type == "document" and cover_mime.startswith("video/"))
-    if (edit_mode and (str(d.get("edit_original_media_type") or "").lower() == "video" or (str(d.get("edit_original_media_type") or "").lower() == "document" and str(d.get("edit_original_media_mime_type") or "").lower().startswith("video/")))) or (not edit_mode and is_video_cover_target):
-        rows.insert(2, [btn("Cover", f"p_edit_cover:{pid}")])
+    if _edit_video_item(d):
+        rows.insert(2, [btn("Change Cover" if edit_mode else "Cover", f"p_edit_cover:{pid}")])
     post_name=("Edit Post" if edit_mode else _render_custom_entities_for_ui(d.get("name") or "—",d.get("name_entities") or []))
     destination_name=_html_escape(destination_name)
     text=_page_text("post_builder",**{"Post Name":post_name,"Destination":destination_name})
+    if edit_mode and d.get("edit_cover_file_id"):
+        text += "\n\nNew cover selected. Tap Save Edit to apply."
     if active_mid:
         result=edit(chat_id,active_mid,text,rows,uid=uid)
         new_mid=active_mid if result.get("ok") or "message is not modified" in str(result.get("description") or "").lower() else 0
@@ -5929,6 +5979,9 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             d["media_items"] = [media]
             d["media"] = copy.deepcopy(media)
     elif step == "edit_cover":
+        if not _edit_video_item(d):
+            panel_send(uid,chat_id,"Select a single video first.",[[btn("Back",f"p_open:{pid}")]])
+            return True
         cover_file_id=""
         cover_media=extract_media(msg)
         if cover_media and cover_media.get("type")=="photo":
@@ -5942,6 +5995,8 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             panel_send(uid,chat_id,"Sᴇɴᴅ a cover image as a photo or an image file/document.",[[btn("Back",f"p_open:{pid}",style="primary")]])
             return True
         d["edit_cover_file_id"]=cover_file_id
+        d["edit_cover_document"]=not bool(msg.get("photo"))
+        d["edit_cover_target"]=_edit_video_item(d)["file_id"]
     elif step == "media_replace":
         media = extract_media(msg)
         if not media:
@@ -7242,15 +7297,9 @@ def _callback_impl(cq):
     if data.startswith("p_edit_cover:"):
         pid=data.split(":",1)[1]; d=draft_load(pid,uid)
         if d:
-            items = _media_items_get(d)
-            media = (items or [{}])[0]
-            media_type = str(media.get("type") or "").lower()
-            media_mime = str(media.get("mime_type") or d.get("edit_original_media_mime_type") or "").lower()
-            edit_target_video = bool(d.get("edit_target")) and (str(d.get("edit_original_media_type") or "").lower()=="video" or (str(d.get("edit_original_media_type") or "").lower()=="document" and str(d.get("edit_original_media_mime_type") or "").lower().startswith("video/")))
-            new_post_video = not d.get("edit_target") and (media_type=="video" or (media_type=="document" and media_mime.startswith("video/")))
-            if edit_target_video or new_post_video:
+            if _edit_video_item(d):
                 _prompt(uid,"post","edit_cover",mid=mid,pid=pid,return_cb=f"p_open:{pid}")
-                edit(cid,mid,"EDIT VIDEO COVER\n\nSend the new cover image as a photo or as an image file/document. The video file will not be re-encoded.",[[btn("Back",f"p_open:{pid}")]])
+                edit(cid,mid,"CHANGE VIDEO COVER\n\nSend a photo or image file. Choose Save Edit to change just the cover without editing the caption." if d.get("edit_target") else "Send the new video cover as a photo or image file.",[[btn("Back",f"p_open:{pid}")]])
         return
     if data.startswith("p_media_add:"):
         pid=data.split(":",1)[1]; d=draft_load(pid,uid)
@@ -7657,18 +7706,10 @@ def _callback_impl(cq):
             original_file_id=str(d.get("edit_original_media_file_id") or "")
             cover_file_id=str(d.get("edit_cover_file_id") or "")
             original_cover_file_id=str(d.get("edit_original_cover_file_id") or "")
-            original_media_type=str(d.get("edit_original_media_type") or "").lower()
-            original_media_mime=str(d.get("edit_original_media_mime_type") or "").lower()
-            # Telegram's cover field belongs to InputMediaVideo. Some video posts
-            # arrive from Telegram as documents, so normalize video MIME types
-            # before building the edit payload instead of sending a document
-            # payload that silently drops the requested cover.
-            is_video_media = (
-                media_type == "video"
-                or (media_type == "document" and str(item.get("mime_type") or original_media_mime).startswith("video/"))
-                or original_media_type == "video"
-                or (original_media_type == "document" and original_media_mime.startswith("video/"))
-            )
+            is_video_media = bool(_edit_video_item(d))
+            if cover_file_id and not is_video_media:
+                send(cid, "The selected media is no longer a video. Reopen /edit.")
+                return
             cover_changed=bool(cover_file_id and cover_file_id != original_cover_file_id)
             # If the media file and cover are unchanged, edit only caption/buttons.
             # This avoids replacing media when the user only changes the caption.
@@ -7685,7 +7726,17 @@ def _callback_impl(cq):
                 if entities: media_payload["caption_entities"]=entities
                 payload={"chat_id":target["chat_id"],"message_id":target["message_id"],"media":media_payload}
                 if reply_markup: payload["reply_markup"]=reply_markup
-                result=tg("editMessageMedia",payload)
+                if cover_changed:
+                    if media_unchanged:
+                        if d.get("edit_original_above"):
+                            media_payload["show_caption_above_media"]=True
+                        if d.get("edit_original_spoiler"):
+                            media_payload["has_spoiler"]=True
+                        if d.get("edit_original_markup") and d.get("edit_button_snapshot")==_edit_button_snapshot(d):
+                            payload["reply_markup"]=d["edit_original_markup"]
+                    result=_edit_video_cover(payload, item, d.get("edit_cover_document"))
+                else:
+                    result=tg("editMessageMedia",payload)
         elif built and built[0]=="sendRichMessage":
             payload={"chat_id":target["chat_id"],"message_id":target["message_id"],"rich_message":built[1].get("rich_message")}
             if reply_markup: payload["reply_markup"]=reply_markup
@@ -8275,7 +8326,7 @@ def _process_message_impl(msg):
     edit_session=_session(uid)
     if edit_session.get("flow")=="edit" and edit_session.get("step")=="source" and not str(msg.get("text") or "").strip().lower().startswith("/"):
         incoming_content = str(msg.get("text") or msg.get("caption") or "")
-        linked_target = _parse_channel_post_link(incoming_content)
+        linked_target = None if _forwarded(msg) else _parse_channel_post_link(incoming_content)
         origin=msg.get("forward_origin") or {}
         origin_chat=origin.get("chat") or {}
         source_chat=origin_chat.get("id") or (msg.get("forward_from_chat") or {}).get("id")
@@ -8349,6 +8400,11 @@ def _process_message_impl(msg):
         d["button_row_formats"] = [max(1, min(5, len(row))) for row in (source_rows or [])] or [1]
         d["button_row_explicit"] = [True] * len(d["button_row_formats"])
         _button_state_sync(d)
+        if media and _edit_video_item(d):
+            d["edit_original_above"]=bool(msg.get("show_caption_above_media"))
+            d["edit_original_spoiler"]=bool(msg.get("has_media_spoiler"))
+            d["edit_original_markup"]=copy.deepcopy(msg.get("reply_markup"))
+            d["edit_button_snapshot"]=_edit_button_snapshot(d)
         d["edit_target"]={"chat_id":str(source_chat),"message_id":int(source_mid),"has_media":bool(media)}
         if not draft_save(d):
             _clear_session(uid); send(cid,"Could not open edit builder because draft storage is unavailable."); return

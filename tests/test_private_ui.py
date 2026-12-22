@@ -533,6 +533,34 @@ class TaskMessages(ChatHarness):
             self.forwarder.recover_pending(bot.tg, bot.is_admin, {self.uid}, bot._command_panel_ids_load)
             self.assertNotIn(self.uid, self.forwarder._STATES)
 
+    def test_edit_cover_video_only(self):
+        for kind, mime in (("photo",""), ("animation","video/mp4"), ("document","application/pdf"), ("audio","")):
+            self.assertIsNone(bot._edit_video_item({"media_items":[{"type":kind,"mime_type":mime,"file_id":"f"}]}))
+        self.assertTrue(bot._edit_video_item({"media_items":[{"type":"document","mime_type":"video/mp4","file_id":"f"}]}))
+        with patch.object(bot, "_edit_source_permission", return_value=(True, "")), \
+             patch.object(bot, "_lookup_source_keyboard", return_value=None), \
+             patch.object(bot, "has_access", return_value=True), patch.object(bot, "touch_user"), \
+             patch.object(bot, "EDIT_DRAFTS", {}):
+            self.message(1, text="/edit")
+            markup = {"inline_keyboard":[[{"text":"Site","url":"https://example.org"}]]}
+            self.forward(2, 123, text=None, caption="QA", video={"file_id":"original"},
+                         caption_entities=[{"type":"bold","offset":0,"length":2}], reply_markup=markup)
+            pid = next(iter(bot.EDIT_DRAFTS))[1]
+            self.assertIn("p_edit_cover:"+pid, str(self.calls))
+            self.tap(401, "p_edit_cover:"+pid)
+            self.message(3, photo=[{"file_id":"new","width":100,"height":100}])
+            self.assertFalse(any(m=="editMessageMedia" for m,p in self.calls if str(p.get("chat_id"))=="-10019"))
+            self.tap(401, "p_edit_save:"+pid)
+            edits = [p for m,p in self.calls if m=="editMessageMedia" and str(p["chat_id"])=="-10019"]
+            self.assertEqual(len(edits), 1)
+            edit = edits[0]
+            self.assertEqual(edit["message_id"], 123)
+            self.assertEqual(edit["media"]["media"], "original")
+            self.assertEqual(edit["media"]["cover"], "new")
+            self.assertEqual(edit["media"]["caption"], "QA")
+            self.assertEqual(edit["media"]["caption_entities"][0]["type"], "bold")
+            self.assertEqual(edit["reply_markup"], markup)
+
     def test_edit_import_sends_one_preview_after_reusing_the_prompt(self):
         with patch.object(bot, "_edit_source_permission", return_value=(True, "")), \
              patch.object(bot, "_lookup_source_keyboard", return_value=None), \
