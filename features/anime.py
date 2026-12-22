@@ -1638,6 +1638,8 @@ def _send_post(tg, destination, post, count_value, quality_stage=0):
             continue
         payload = {"chat_id": int(destination), field: str(item["file_id"])}
         if field not in {"sticker", "video_note"} and caption:
+            if post.get("show_caption_above_media") and field in {"photo", "video", "animation"}:
+                payload["show_caption_above_media"] = True
             payload["caption"] = caption[:1024]
             if caption_entities:
                 payload["caption_entities"] = caption_entities
@@ -1680,7 +1682,7 @@ def _send_destinations_parallel(tg, destinations, post, count_value, quality_sta
 def _send_post_with_retry(tg, destination, post, count_value, quality_stage=0):
     """Retry explicit flood-control rejections only, never ambiguous sends."""
     result = None
-    for attempt in range(4):  # initial attempt + 3 retries
+    while True:
         try:
             _wait_destination_send_slot(destination)
             result = _send_post(tg, destination, post, count_value, quality_stage)
@@ -1688,7 +1690,7 @@ def _send_post_with_retry(tg, destination, post, count_value, quality_stage=0):
             result = {"ok": False, "description": f"{type(exc).__name__}: {exc}"}
         if not isinstance(result, dict):
             result = {"ok": False, "description": "Telegram returned an invalid response."}
-        if result.get("ok") or attempt == 3:
+        if result.get("ok"):
             return result
         parameters = result.get("parameters") or {}
         retry_after = parameters.get("retry_after")

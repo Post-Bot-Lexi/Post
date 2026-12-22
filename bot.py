@@ -55,7 +55,7 @@ from urllib.parse import parse_qsl, urlsplit
 import requests
 from requests.adapters import HTTPAdapter
 from flask import Flask, request, jsonify, send_file, Response, stream_with_context
-from core import scheduled_task_queue as _scheduled_task_queue
+from core import scheduled_task_queue as _scheduled_task_queue, telegram_limits
 from features import alarm_clock as _alarm_clock
 
 try:
@@ -121,6 +121,10 @@ if MongoStorage and MONGODB_URI and MONGODB_DATABASE:
     try:
         supabase = MongoStorage(MONGODB_URI, MONGODB_DATABASE)
         supabase.client.admin.command("ping")
+        try:
+            telegram_limits.configure(supabase.raw_db["telegram_rate_limits"])
+        except Exception as exc:
+            print(f"TELEGRAM COOLDOWN RESTORE FAILED: {type(exc).__name__}", flush=True)
         print(f"MONGODB READY database={MONGODB_DATABASE}", flush=True)
     except Exception as exc:
         supabase = None
@@ -553,6 +557,11 @@ def tg(method, payload=None):
     return result
 
 
+def _check_current_update():
+    if not _current_process_is_valid():
+        raise _ProcessCancelled()
+
+
 def _telegram_request(method, payload):
 
     # The admin input deletion worker owns this exact message ID. Avoid blocking
@@ -614,16 +623,20 @@ def _telegram_request(method, payload):
                 request_timeout = (3.0, 12.0)
             else:
                 request_timeout = TG_TIMEOUT
-            r = _tg_session().post(
+            r = telegram_limits.post(_tg_session(),
                 f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
                 json=payload,
-                timeout=request_timeout,
+                timeout=request_timeout, check=_check_current_update,
             )
             elapsed = time.monotonic() - started
             try:
                 data = r.json()
             except Exception:
                 data = {"ok": False, "description": r.text[:500]}
+            if (method.startswith("get") and attempt + 1 < attempts
+                    and isinstance(getattr(r, "status_code", None), int) and r.status_code >= 500):
+                time.sleep(0.35 * (2 ** attempt))
+                continue
             if not data.get("ok"):
                 # Already absent IDs are expected during inclusive range cleanup.
                 # Suppress noisy ERROR logs for these normal delete outcomes.
@@ -686,7 +699,7 @@ def _telegram_request(method, payload):
             last_error = exc
             print(
                 f"TELEGRAM {method} NETWORK ERROR attempt={attempt + 1}/{attempts} "
-                f"elapsed_or_timeout={type(exc).__name__}: {exc}",
+                f"elapsed_or_timeout={type(exc).__name__}",
                 flush=True,
             )
             if attempt + 1 < attempts:
@@ -694,7 +707,7 @@ def _telegram_request(method, payload):
                 time.sleep(0.35 * (attempt + 1))
     if owner_action and owner_action_state:
         _owner_processing_set_action("typing")
-    return {"ok": False, "description": str(last_error or "Telegram request failed")}
+    return {"ok": False, "description": type(last_error).__name__ if last_error else "Telegram request failed"}
 
 
 def answer(cq_id, text="", alert=False):
@@ -1113,6 +1126,7 @@ def _private_transient_cleanup_snapshot(chat_id, uid=None, keep_ids=None):
     if chat_id <= 0 or chat_id != int(uid or chat_id):
         return chat_id, []
     protected = set(int(x) for x in (keep_ids or []) if int(x or 0))
+    protected.update(_auto_panels(chat_id))
     active = _active_panel_for_chat(chat_id)
     if active and int(active[0]) == int(uid or active[0]):
         protected.add(int(active[1]))
@@ -1368,19 +1382,32 @@ def _command_panel_ids_save(chat_id, ids):
         [{"chat_id": cid, "message_id": mid} for cid, mid in clean],
     )
 
+def _auto_panels(uid):
+    if not _auto_feature or uid not in _auto_feature._STATES:
+        return set()
+    try:
+        jobs, _ = _auto_feature._collections()
+        panels = jobs.find({"uid": int(uid), "status": "active"}, {"panel_message_id": 1})
+        return {int(job["panel_message_id"]) for job in panels if job.get("panel_message_id")}
+    except Exception:
+        # Never retire a potentially live task report when its state is unavailable.
+        return {mid for cid, mid in _command_panel_ids_load(uid) if cid == uid}
+
+
 def _delete_command_panel_ids(ids, uid):
     """Delete tracked old command panels in as few Telegram calls as possible."""
     grouped = {}
+    protected = _auto_panels(uid)
     for chat_id, message_id in ids:
         try:
             cid = int(chat_id)
             mid = int(message_id)
-            if cid and mid:
+            if cid and mid and (cid != uid or mid not in protected):
                 grouped.setdefault(cid, []).append(mid)
         except Exception:
             continue
 
-    failed = []
+    failed = [(uid, mid) for mid in protected if (uid, mid) in ids]
     # Telegram accepts at most 100 message IDs per deleteMessages call. Batch
     # the entire history; never silently drop IDs beyond the first batch.
     for chat_id, message_ids in grouped.items():
@@ -1491,7 +1518,8 @@ def _feature_panel_call(feature, method_name, *args):
     def panel_tg(method, payload=None):
         prior_title = getattr(TG_LOCAL, "feature_title", None)
         prior_task = getattr(TG_LOCAL, "task_chat", None)
-        if owner and generation != _process_generation(owner) and (payload or {}).get("chat_id") == owner:
+        if (owner and generation != _process_generation(owner) and (payload or {}).get("chat_id") == owner
+                and not (title == "AUTO" and owner in feature._RUNNING)):
             return {"ok": False, "description": "Workflow superseded"}
         if title == "ANIME" and (payload or {}).get("chat_id") in ADMIN_IDS:
             uid = int(payload["chat_id"])
@@ -3640,7 +3668,7 @@ def settings_menu_rows():
         [btn("CHANGE", "settings_feature:change"), btn("SCAN", "settings_feature:scan")],
         [btn("EDIT POST", "settings_feature:edit"), btn("ANIME", "settings_feature:anime")],
         [btn("FAKE", "settings_feature:fake"), btn("DETAILS", "settings_feature:details")],
-        [btn("EXPORT", "settings_feature:export")],
+        [btn("EXPORT", "settings_feature:export"), btn("Auto Settings", "as:open")],
         [btn("BACK", "root")],
     ]
 
@@ -6606,6 +6634,9 @@ def callback(cq):
     old = getattr(TG_LOCAL, "private_uid", None)
     TG_LOCAL.private_uid = uid
     try:
+        if data.startswith("as:"):
+            from features import auto_settings
+            return auto_settings.callback(sys.modules[__name__], cq)
         if data.startswith("copyq:"):
             _feature_panel_call(_forward_feature, "handle_callback", cq, tg, is_admin, ADMIN_IDS)
             return
@@ -6615,7 +6646,7 @@ def callback(cq):
             return
         if data in {"root", "settings", "ui:exit"}:
             if is_admin(uid):
-                _cancel_user_feature_workflows(uid, cid)
+                _cancel_user_feature_workflows(uid, cid, skip_auto=data == "settings")
             if data == "ui:exit":
                 cq = dict(cq, data=PAGE_PARENTS.get(cid, "root"))
                 data = cq["data"]
@@ -7752,6 +7783,8 @@ except Exception as _change_import_error:
 
 try:
     from features import auto as _auto_feature
+    if supabase:
+        _auto_feature.configure_storage(supabase.raw_db)
     _auto_feature.set_caption_engine(
         _caption_parse_input, _caption_build_formats, _caption_html_escape,
         _CAPTION_FAKE_BUTTONS, _caption_build_season_message,
@@ -7915,6 +7948,10 @@ def process_message(msg):
                 (_auto_feature, _anime_feature, _ongoing_feature, _forward_feature, _allpromo_feature)):
             # Source messages still needed by copyMessage stay with their owning workflow.
             _track_transient(uid, mid)
+        editor = _session(uid) if not command else {}
+        if command == "/auto_settings" or (editor.get("flow") == "auto_settings" and editor.get("waiting")):
+            from features import auto_settings
+            return auto_settings.message(sys.modules[__name__], msg, command)
         if not command and is_admin(uid) and _session(uid).get("flow") == "widget":
             return _send_widget(uid, msg)
         if not command and is_admin(uid) and replace_media.receive(sys.modules[__name__], uid, msg):
@@ -7930,8 +7967,7 @@ def _process_message_impl(msg):
     started_at = time.monotonic()
     uid=int((msg.get("from") or {}).get("id") or 0)
     cid=int((msg.get("chat") or {}).get("id") or 0)
-    text_hint = str(msg.get("text") or msg.get("caption") or "")[:80]
-    print(f"PROCESS MESSAGE START uid={uid} chat={cid} text={text_hint!r}", flush=True)
+    print(f"PROCESS MESSAGE START uid={uid} chat={cid}", flush=True)
 
     # Telegram pin-service notifications are noise: delete them immediately in every chat
     # where this bot has delete-message permission, including its own /caption pins.
@@ -7994,7 +8030,7 @@ def _process_message_impl(msg):
             _cancel_user_feature_workflows(
                 uid, cid,
                 notify=False,
-                skip_auto=(incoming_command == "/auto"),
+                skip_auto=(incoming_command in {"/auto", "/settings"}),
                 explicit=incoming_command in {"/cancel", "/stop", "/reset"},
             )
             current_state = {}
@@ -8620,7 +8656,7 @@ def _export_database_data(uid, chat_id):
             temp_path = handle.name
         try:
             with open(temp_path, "rb") as document:
-                response = _tg_session().post(
+                response = telegram_limits.post(_tg_session(),
                     f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument",
                     data={"chat_id": str(chat_id), "parse_mode": "HTML", "caption": (
                         f"✨ <i>Database Export\nDrafts: {len(drafts)} | Reminders: {len(reminders)}</i>"
@@ -8980,13 +9016,13 @@ def post_editor_media_preview():
         file_id=str(item.get("file_id") or "")
         if not file_id:
             return "Media unavailable",404
-        info=_tg_session().get(f"https://api.telegram.org/bot{BOT_TOKEN}/getFile",params={"file_id":file_id},timeout=(10,20)).json()
+        info=telegram_limits.get(_tg_session(), f"https://api.telegram.org/bot{BOT_TOKEN}/getFile",params={"file_id":file_id},timeout=(10,20)).json()
         if not info.get("ok"):
             return "Telegram media lookup failed",502
         file_path=str((info.get("result") or {}).get("file_path") or "")
         if not file_path or ".." in file_path:
             return "Telegram media path invalid",502
-        upstream=_tg_session().get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}",stream=True,timeout=(10,90))
+        upstream=telegram_limits.get(_tg_session(), f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}",stream=True,timeout=(10,90))
         if not upstream.ok:
             upstream.close()
             return "Telegram media download failed",502
@@ -9002,7 +9038,7 @@ def post_editor_media_preview():
         response.headers["Content-Disposition"]="inline"
         return response
     except Exception as exc:
-        print(f"RICH MEDIA PREVIEW ERROR: {type(exc).__name__}: {exc}",flush=True)
+        print(f"RICH MEDIA PREVIEW ERROR: {type(exc).__name__}",flush=True)
         return "Unable to load media preview",400
 
 
@@ -9042,7 +9078,7 @@ def post_editor_upload():
     if mime in {"image/jpeg","image/png"} and len(raw)>10*1024*1024:
         method,field,media_type,tag="sendDocument","document","document","tg-document"
     try:
-        response=_tg_session().post(
+        response=telegram_limits.post(_tg_session(),
             f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
             data={"chat_id":str(uid)},
             files={field:(filename,raw,mime)},
@@ -9050,7 +9086,7 @@ def post_editor_upload():
         )
         result=response.json()
     except Exception as exc:
-        print(f"RICH MEDIA UPLOAD ERROR uid={uid}: {type(exc).__name__}: {exc}",flush=True)
+        print(f"RICH MEDIA UPLOAD ERROR uid={uid}: {type(exc).__name__}",flush=True)
         return jsonify(ok=False,error="Telegram upload failed. Check the network connection and file format."),502
     if not result.get("ok"):
         description=str(result.get("description") or "Telegram rejected this file")[:300]
@@ -9291,7 +9327,7 @@ def _process_update(data):
         raise ValueError("Cannot process Telegram update without an actor/chat ID")
     generation = int(data.get("_process_generation", _process_generation(uid)))
     message_id = int(data.get("_process_message_id") or 0)
-    cancel_fence = int(data.get("_process_cancel_fence", _process_cancel_fence(uid)))
+    cancel_fence = int(data["_process_cancel_fence"] if "_process_cancel_fence" in data else _process_cancel_fence(uid))
     indicator = _owner_processing_begin(uid, data)
     previous_action_state = getattr(TG_LOCAL, "owner_action_state", None)
     previous_process_uid = getattr(TG_LOCAL, "process_uid", None)
@@ -9338,7 +9374,7 @@ async def _dispatch_aiogram_event(kind, event, bot=None):
     acknowledges the update, so use an awaited thread fallback on saturation."""
     try:
         payload = event.model_dump(mode="python", by_alias=True, exclude_none=True)
-        update = _prepare_queued_update({kind: payload})
+        update = await asyncio.to_thread(_prepare_queued_update, {kind: payload})
         uid = int((payload.get("from") or {}).get("id") or 0)
         if uid:
             await _register_user_command_scope(uid, allowed=is_admin(uid))
@@ -9387,6 +9423,7 @@ BOT_COMMANDS = [
     ("change", "Change captions and video covers"),
     ("anime", "Repeated posts and updated links"),
     ("auto", "Process and publish episodes automatically"),
+    ("auto_settings", "Manage automatic publishing settings"),
     ("allpromo", "Broadcast to selected destinations"),
     ("ongoing", "Publish a post with a changing button link"),
     ("post", "Create multiple types of posts"),
@@ -9460,6 +9497,7 @@ def _ensure_aiogram_transport():
             print("AIOGRAM: BOT_TOKEN missing; update receiver not started", flush=True)
             return False
         _AIROGRAM_BOT = AiogramBot(token=BOT_TOKEN)
+        _AIROGRAM_BOT.session.middleware(telegram_limits.aiogram_request)
         _AIROGRAM_DISPATCHER = AiogramDispatcher()
         router = AiogramRouter(name="legacy-business-handler-bridge")
         for kind in ("widget_query", "shared_widget_query"):

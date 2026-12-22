@@ -7,8 +7,7 @@ import re
 import time
 import threading
 
-from telethon import TelegramClient
-from telethon.sessions import StringSession
+from core.telegram_limits import check_pending
 
 log = logging.getLogger("anime_autolinks")
 
@@ -59,44 +58,44 @@ def _message_urls(message):
     return urls
 
 
-def helper_link(url):
+def helper_link(url, names=HELPER_BOTS):
     match = re.fullmatch(r"(?:https?://)?(?:www\.)?t\.me/([a-zA-Z0-9_]+)\?start=([a-zA-Z0-9_-]{1,64})", url, re.I)
     if match:
-        for name in HELPER_BOTS:
+        for name in names:
             if match[1].lower() == name.lower():
                 return name, f"https://t.me/{name}?start={match[2]}"
     return None
 
 
-def _verified_payloads(allocation, metadata, messages):
+def _verified_payloads(allocation, metadata, messages, cfg=None):
     """Strict /auto matching. Neither helper response order nor URL payloads imply an episode."""
-    from features import auto
+    from features import auto, auto_config
     expected = {}
     for bot, ids in allocation.items():
         for mid in ids:
             caption = metadata[mid]
-            episode, quality = auto._episode_number(caption), auto._quality(caption)
+            episode, quality = auto._episode_number(caption, cfg), auto._quality(caption, cfg)
             key = (bot, episode, quality)
-            if not episode or quality not in auto._EXPECTED_QUALITIES or key in expected:
+            if not episode or quality not in auto_config.keys(cfg) or key in expected:
                 raise RuntimeError("The processed video does not have a unique episode and quality.")
-            expected[key] = mid, auto._season_number(caption)
+            expected[key] = mid, auto._season_number(caption, cfg)
     verified = []
     seen = set()
     for message in messages:
         raw = set(_message_urls(message))
-        links = {helper_link(url) for url in raw if "?start=" in url.lower()}
+        links = {helper_link(url, allocation) for url in raw if "?start=" in url.lower()}
         if not links:
             continue
         if len(links) != 1 or None in links:
             raise RuntimeError("Ambiguous or unapproved File Bot URL.")
         bot, url = links.pop()
         text = re.sub(r"(?:https?://|tg://|(?:www\.)?t\.me/)[^\s<>]+", "", _message_text(message), flags=re.I)
-        episode, quality = auto._episode_number(text), auto._quality(text)
+        episode, quality = auto._episode_number(text, cfg), auto._quality(text, cfg)
         item = expected.pop((bot, episode, quality), None)
         if item is None or url in seen:
             raise RuntimeError("Unmatched or duplicate File Bot post. Each link needs an episode and quality.")
         source_id, season = item
-        supplied = auto._season_number(text)
+        supplied = auto._season_number(text, cfg)
         if supplied is not None and season is not None and season != supplied:
             raise RuntimeError("File Bot season differs from the source video.")
         seen.add(url)
@@ -133,8 +132,8 @@ def _link_messages(messages, bot_username):
     ]
 
 
-async def _find_prompt(client, bot, sent_at):
-    deadline = time.monotonic() + PROMPT_TIMEOUT
+async def _find_prompt(client, bot, sent_at, timeout=PROMPT_TIMEOUT):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         history = await client.get_messages(bot, limit=12)
         for message in history:
@@ -147,8 +146,8 @@ async def _find_prompt(client, bot, sent_at):
     return None
 
 
-async def _find_count_panel(client, bot, sent_at, expected):
-    deadline = time.monotonic() + COUNT_TIMEOUT
+async def _find_count_panel(client, bot, sent_at, expected, timeout=COUNT_TIMEOUT):
+    deadline = time.monotonic() + timeout
     latest = None
     while time.monotonic() < deadline:
         history = await client.get_messages(bot, limit=20)
@@ -168,10 +167,10 @@ async def _find_count_panel(client, bot, sent_at, expected):
     return None, None
 
 
-async def _start_collecting(client, bot):
+async def _start_collecting(client, bot, timeout=PROMPT_TIMEOUT):
     sent_at = time.time()
     await client.send_message(bot, "/anime")
-    prompt = await _find_prompt(client, bot, sent_at)
+    prompt = await _find_prompt(client, bot, sent_at, timeout)
     return sent_at, prompt
 
 
@@ -244,12 +243,22 @@ async def _wait_generation(client, bot, expected, started_at, links_channel):
     raise TimeoutError(f"{bot}: generation did not report {expected}/{expected} completion")
 
 
-async def _run(client, source_chat, first_id, last_id, links_channel, status_callback, payload_callback=None, exact_ids=None):
+async def _run(client, source_chat, first_id, last_id, links_channel, status_callback, payload_callback=None, exact_ids=None, cfg=None):
     if first_id <= 0 or last_id < first_id:
         raise ValueError("The source message range is invalid.")
     if exact_ids is None and last_id - first_id + 1 > 10000:
         raise ValueError("Maximum source range is 10,000 message IDs.")
 
+    async def progress(text):
+        if exact_ids is not None:
+            await asyncio.to_thread(status_callback, text)
+        else:
+            status_callback(text)
+
+    options = cfg or {}
+    bots = options.get("helpers", HELPER_BOTS)
+    prompt_timeout = options.get("prompt_timeout", PROMPT_TIMEOUT)
+    batch_size = options.get("metadata_batch", 50)
     source = await client.get_entity(source_chat)
     messages = []
     source_metadata = {}
@@ -262,8 +271,8 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
         # Fetch bounded batches so large episode seasons do not accumulate
         # Telegram Message objects in memory. Keep only the IDs and captions
         # needed by the helper-bot mapper.
-        for offset in range(0, len(wanted_ids), 50):
-            batch = wanted_ids[offset:offset + 50]
+        for offset in range(0, len(wanted_ids), batch_size):
+            batch = wanted_ids[offset:offset + batch_size]
             fetched = await client.get_messages(source, ids=batch)
             if fetched is None:
                 fetched = []
@@ -301,27 +310,38 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
     # Start all five /anime sessions together so the ten-second timeout is
     # shared, not multiplied by five sequential waits.
     prompt_results = await asyncio.gather(
-        *(_start_collecting(client, bot) for bot in HELPER_BOTS),
+        *(_start_collecting(client, bot, prompt_timeout) for bot in bots),
         return_exceptions=True,
     )
-    for bot, result in zip(HELPER_BOTS, prompt_results):
+    for bot, result in zip(bots, prompt_results):
         if isinstance(result, Exception):
             log.warning("%s prompt request failed: %s", bot, result)
-            status_callback(f"{bot}: prompt request failed; skipped.")
+            await progress(f"{bot}: prompt request failed; skipped.")
             continue
         sent_at, prompt = result
         if prompt is not None:
             responders.append(bot)
             sent_at_by_bot[bot] = sent_at
-            status_callback(f"{bot}: ready.")
+            await progress(f"{bot}: ready.")
         else:
-            status_callback(f"{bot}: prompt timed out; skipped.")
+            await progress(f"{bot}: prompt timed out; skipped.")
 
     if not responders:
-        raise RuntimeError("None of the five helper bots responded within 10 seconds.")
+        if tuple(bots) == HELPER_BOTS and prompt_timeout == PROMPT_TIMEOUT:
+            raise RuntimeError("None of the five helper bots responded within 10 seconds.")
+        raise RuntimeError(f"No helper bot responded within {prompt_timeout} seconds.")
 
     allocation = {bot: [] for bot in responders}
+    mappings = {q["key"]: q["helper"] for q in options.get("qualities", []) if q["helper"]}
     for message in messages:
+        if mappings:
+            from features.auto import _quality
+            assigned_helper = mappings.get(_quality(source_metadata[message], cfg))
+            if assigned_helper:
+                if assigned_helper not in allocation:
+                    raise RuntimeError("The assigned File Bot did not respond.")
+                allocation[assigned_helper].append(message)
+                continue
         minimum = min(len(allocation[bot]) for bot in responders)
         choices = [bot for bot in responders if len(allocation[bot]) == minimum]
         allocation[random.choice(choices)].append(message)
@@ -340,7 +360,7 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
         last_error = None
         for attempt in range(MAX_COUNT_RETRIES + 1):
             if attempt:
-                sent_at, prompt = await _start_collecting(client, bot)
+                sent_at, prompt = await _start_collecting(client, bot, prompt_timeout)
                 if prompt is None:
                     last_error = RuntimeError(f"{bot}: retry prompt timeout")
                     continue
@@ -349,11 +369,12 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
             try:
                 for source_message_id in assigned:
                     await _forward_range_message(client, bot, source, source_message_id)
-                    await asyncio.sleep(0.12)
-                panel, actual = await _find_count_panel(client, bot, sent_at, expected)
+                    await asyncio.sleep(options.get("forward_delay_ms", 120) / 1000)
+                panel, actual = await _find_count_panel(client, bot, sent_at, expected,
+                                                        options.get("count_timeout", COUNT_TIMEOUT))
                 if panel is None or actual != expected:
                     last_error = RuntimeError(f"{bot}: expected {expected}, panel count was {actual!r}")
-                    status_callback(f"{bot}: count mismatch ({actual}/{expected}); retry {attempt + 1}.")
+                    await progress(f"{bot}: count mismatch ({actual}/{expected}); retry {attempt + 1}.")
                     continue
                 button = None
                 for row in (getattr(panel, "buttons", None) or []):
@@ -368,6 +389,8 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
                     continue
                 break
             except Exception as exc:
+                if exact_ids is not None:
+                    raise RuntimeError("Unconfirmed helper collection. Automatic replay blocked.") from exc
                 last_error = exc
                 log.exception("Helper bot %s retry %s failed", bot, attempt + 1)
         else:
@@ -376,10 +399,10 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
         # A timeout after the click may already have started generation.
         await button.click()
         ready.append((bot, expected, sent_at))
-        status_callback(f"{bot}: confirmed {expected}/{expected}; generation started.")
+        await progress(f"{bot}: confirmed {expected}/{expected}; generation started.")
 
     expected_total = sum(count for _, count, _ in ready)
-    status_callback(f"All helper bots accepted {expected_total} messages; waiting for generation.")
+    await progress(f"All helper bots accepted {expected_total} messages; waiting for generation.")
 
     for bot, expected, started_at in ready:
         await _wait_generation(client, bot, expected, started_at, links_channel)
@@ -394,13 +417,13 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
     if exact_ids is not None:
         outputs = [m async for m in client.iter_messages(
             links_channel, min_id=before_id, max_id=output_last_id + 1, reverse=True)]
-        batch = _verified_payloads(allocation, source_metadata, outputs)
+        batch = _verified_payloads(allocation, source_metadata, outputs, cfg)
         ids = sorted({item["message_id"] for item in batch})
         if len(ids) != expected_total:
             raise RuntimeError("Duplicate or missing generated message IDs.")
         if callable(payload_callback):
             for item in batch:
-                payload_callback(item)
+                await asyncio.to_thread(payload_callback, item)
             batch = []
         return links_channel, ids[0], ids[-1], links_channel, ids, batch
     if output_last_id > before_id:
@@ -431,27 +454,36 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
     generated_ids = sorted(set(generated_ids))
     if len(generated_ids) != expected_total:
         raise RuntimeError(f"Expected {expected_total} generated link posts, collected {len(generated_ids)}.")
-    status_callback(f"Generated and verified {len(generated_ids)}/{expected_total} links; captured channel messages directly.")
+    await progress(f"Generated and verified {len(generated_ids)}/{expected_total} links; captured channel messages directly.")
     return links_channel, generated_ids[0], generated_ids[-1], links_channel, generated_ids, generated_payloads
 
 
-async def _run_exclusive(source_chat, first_id, last_id, status_callback, payload_callback=None, exact_ids=None):
+def _make_client(session, api_id, api_hash):
+    from core.mtproto_limits import CoordinatedClient
+    from telethon.sessions import StringSession
+    return CoordinatedClient(StringSession(session), api_id, api_hash, flood_sleep_threshold=0)
+
+
+async def _run_exclusive(source_chat, first_id, last_id, status_callback, payload_callback=None, exact_ids=None, cfg=None):
     """Serialize helper-bot sessions because all five bots share one output channel."""
     acquired = False
     while not acquired:
+        check_pending()
         acquired = _RUN_LOCK.acquire(blocking=False)
         if not acquired:
             await asyncio.sleep(0.25)
     client = None
     try:
         api_id, api_hash, session, links_channel = _read_settings()
-        client = TelegramClient(StringSession(session), api_id, api_hash)
+        if cfg:
+            links_channel = cfg["links_channel"]
+        client = _make_client(session, api_id, api_hash)
         await client.connect()
         if not await client.is_user_authorized():
             raise RuntimeError("MT_SESSION is not authorized. Regenerate it locally; do not paste it into chat.")
         return await _run(
             client, source_chat, int(first_id), int(last_id), links_channel,
-            status_callback, payload_callback, exact_ids=exact_ids,
+            status_callback, payload_callback, exact_ids=exact_ids, cfg=cfg,
         )
     finally:
         try:
@@ -467,7 +499,7 @@ async def run_range(source_chat, first_id, last_id, status_callback, payload_cal
     )
 
 
-async def run_ids(source_chat, message_ids, status_callback, payload_callback=None):
+async def run_ids(source_chat, message_ids, status_callback, payload_callback=None, cfg=None):
     """Generate File Bot links for an exact, pre-validated set of processed posts."""
     ids = sorted({int(value) for value in (message_ids or []) if int(value) > 0})
     if not ids:
@@ -476,5 +508,36 @@ async def run_ids(source_chat, message_ids, status_callback, payload_callback=No
         raise ValueError("Maximum exact source list is 10,000 message IDs.")
     return await _run_exclusive(
         source_chat, ids[0], ids[-1], status_callback, payload_callback,
-        exact_ids=ids,
+        exact_ids=ids, cfg=cfg,
     )
+
+async def check_peers(cfg):
+    """No writes. New peers need prior protocol evidence, not just a bot suffix."""
+    api_id, api_hash, session, _ = _read_settings()
+    client = _make_client(session, api_id, api_hash)
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise ValueError("File Bot account is unavailable.")
+        for chat in (cfg["processing"][0], cfg["links_channel"]):
+            peer = await client.get_entity(chat)
+            if getattr(peer, "left", False) or getattr(peer, "noforwards", False) and chat == cfg["processing"][0]:
+                raise ValueError("The account cannot read or forward the selected source.")
+            await client.get_messages(peer, limit=1)
+        for name in cfg["helpers"]:
+            peer = await client.get_entity("@" + name)
+            if not getattr(peer, "bot", False) or getattr(peer, "deleted", False):
+                raise ValueError("Selected username is not an accessible bot.")
+            if name not in HELPER_BOTS:
+                history = await client.get_messages(peer, limit=60)
+                incoming = [m for m in history if not getattr(m, "out", True)]
+                texts = [_message_text(m).lower() for m in incoming]
+                compatible = (any("send me the anime" in text for text in texts)
+                              and any("files added" in text for text in texts)
+                              and any("anime links completed" in text for text in texts)
+                              and any("generate links" in str(b.text).lower()
+                                      for m in incoming for row in (m.buttons or []) for b in row))
+                if not compatible:
+                    raise ValueError("No evidence this helper supports the existing /anime protocol.")
+    finally:
+        await client.disconnect()

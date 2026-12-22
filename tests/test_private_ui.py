@@ -304,16 +304,19 @@ class TaskMessages(ChatHarness):
             self.stack.enter_context(patch.object(feature, "_STATES", {}))
         for mod, names in [(anime, ("_DB_COLLECTION", "_QUEUE_COLLECTION", "_QUEUE_ITEMS_COLLECTION")),
                            (change, ("_QUEUE_COLLECTION", "_QUEUE_ITEMS_COLLECTION")),
-                           (auto, ("_JOBS", "_ITEMS")), (addadmin, ("_COLLECTION",)),
+                           (auto, ("_JOBS", "_ITEMS", "_SETTINGS")), (addadmin, ("_COLLECTION",)),
                            (copy_queue, ("_ITEMS",))]:
             for name in names:
                 self.stack.enter_context(patch.object(mod, name, _MemoryCollection()))
         self.stack.enter_context(patch.object(change, "_bot_admin_check", return_value=(True, "")))
         self.stack.enter_context(patch.object(forward, "_bot_admin_check", return_value=(True, "")))
         self.stack.enter_context(patch.object(forward, "_delete_transient_async", forward._delete))
+        from features import auto_config
+        with patch.object(anime, "_FIXED_DESTINATIONS", (-10019,)):
+            auto_config.load(auto._SETTINGS)
         self.stack.enter_context(patch.object(auto, "_validate_configuration", return_value={}))
         self.stack.enter_context(patch.object(auto, "_CAPTION_PARSE", return_value=({"season": "01", "title": "Sample"}, None)))
-        self.stack.enter_context(patch.object(auto, "_CAPTION_BUILD", return_value=[]))
+        self.stack.enter_context(patch.object(auto, "_CAPTION_BUILD", return_value=["Details", "Episode {0count} {qualityD}", "Episode {0count}"]))
 
     def check_controls(self):
         for method, body in self.calls:

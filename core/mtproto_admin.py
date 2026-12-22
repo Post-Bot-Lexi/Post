@@ -62,9 +62,9 @@ async def _get_client():
         api_id = int(api_id)
     except ValueError:
         raise RuntimeError("API_ID must be numeric.")
-    from telethon import TelegramClient
+    from core.mtproto_limits import CoordinatedClient as TelegramClient
     from telethon.sessions import StringSession
-    client = TelegramClient(StringSession(session), api_id, api_hash)
+    client = TelegramClient(StringSession(session), api_id, api_hash, flood_sleep_threshold=0)
     await client.connect()
     if not await client.is_user_authorized():
         await client.disconnect()

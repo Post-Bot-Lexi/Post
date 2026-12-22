@@ -5,6 +5,7 @@ exact forwarded source message, while range copies the original source IDs.
 This module never parses or substitutes post text/count variables.
 Messages whose source IDs are hidden by Telegram cannot define a range.
 """
+from core import telegram_limits
 from features import copy_queue
 import html
 import copy
@@ -533,11 +534,14 @@ def _send_range(tg, source_chat_id, first_id, last_id, destination_id, cancel_ev
 
         last_error = "Telegram rejected the copy request."
         delivered = False
-        for attempt in range(4):  # initial attempt + exactly 3 retries
+        while True:  # Retry explicit rejections only, without consuming a failure budget.
             if cancel_event is not None and cancel_event.is_set():
                 return copied, records
             try:
-                result = tg("copyMessage", copy_payload)
+                with telegram_limits.cancellable(cancel_event):
+                    result = tg("copyMessage", copy_payload)
+            except telegram_limits.OperationCancelled:
+                return copied, records
             except Exception as exc:
                 result = {"ok": False, "description": str(exc) or "Telegram copy request failed."}
             if result.get("ok"):
@@ -569,20 +573,14 @@ def _send_range(tg, source_chat_id, first_id, last_id, destination_id, cancel_ev
                     })
                     delivered = True  # Continue to the next selected source ID.
                     break
-            if attempt < 3:
-                retry_wait = 1
-                retry_after = (result.get("parameters") or {}).get("retry_after") if isinstance(result, dict) else None
-                try:
-                    if retry_after is None and result.get("error_code") != 429:
-                        break
-                    retry_wait = max(1, int(retry_after or 1))
-                except (TypeError, ValueError):
-                    retry_wait = 1
-                if cancel_event is not None:
-                    if cancel_event.wait(retry_wait):
-                        return copied, records
-                else:
-                    time.sleep(retry_wait)
+            retry_wait = telegram_limits.rejected(result) if isinstance(result, dict) else None
+            if retry_wait is None:
+                break
+            if cancel_event is not None:
+                if cancel_event.wait(retry_wait):
+                    return copied, records
+            else:
+                time.sleep(retry_wait)
 
         if not delivered:
             records.append({
