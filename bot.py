@@ -413,6 +413,7 @@ def tg(method, payload=None):
     payload.pop("_bypass_active_panel_router", None)
     payload.pop("_new_task_report", None)
     success = payload.pop("_ui_success", None)
+    cleanup_now = payload.pop("_cleanup_after_edit", False)
     try:
         cid = int(payload.get("chat_id") or 0)
     except (TypeError, ValueError):
@@ -532,7 +533,8 @@ def tg(method, payload=None):
     if switching and result.get("ok"):
         with PRIVATE_TRANSIENT_MESSAGES_LOCK:
             new_ids = set(PRIVATE_TRANSIENT_MESSAGES.get(cid, [])) - previous
-        _schedule_private_transient_cleanup(cid, cid, keep_ids=[mid, *new_ids])
+        cleanup = _cleanup_private_transient_messages if cleanup_now else _schedule_private_transient_cleanup
+        cleanup(cid, cid, keep_ids=[mid, *new_ids])
     if task and method.startswith("editMessage") and "message is not modified" in str(result.get("description", "")).lower():
         return {"ok": True, "result": {"message_id": mid}}
     if ui and method in {"sendMessage", "sendDocument", "editMessageText"} and result.get("ok"):
