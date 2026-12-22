@@ -551,7 +551,7 @@ def _start_publish(tg, uid):
 def _finish_publish(tg, uid, state, link):
     source_chat_id = int(state.get("source_chat_id") or 0)
     source_message_id = int(state.get("source_message_id") or 0)
-    destinations = _clean_destinations(state.get("destinations") or [])
+    destinations = _clean_destinations(state.get("retry_destinations") or state.get("destinations") or [])
     button = _clean_button(state.get("button"))
     if not source_chat_id or not source_message_id or not button:
         _send_html_message(tg, uid, "The saved post or button settings are incomplete. Start /ongoing again.")
@@ -572,6 +572,7 @@ def _finish_publish(tg, uid, state, link):
     reply_markup = {"inline_keyboard": [[inline_button]]}
     successes = []
     failures = []
+    remaining = []
     for destination in destinations:
         chat_id = int(destination.get("id") or 0)
         title = str(destination.get("title") or chat_id)
@@ -586,6 +587,7 @@ def _finish_publish(tg, uid, state, link):
                 successes.append(title)
             else:
                 description = str(result.get("description") or "Telegram rejected the copy.")
+                remaining.append(destination)
                 failures.append((title, description[:180]))
                 print(
                     "ONGOING COPY FAILED uid={} source={}:{} destination={}: {}".format(
@@ -594,6 +596,7 @@ def _finish_publish(tg, uid, state, link):
                     flush=True,
                 )
         except Exception as exc:
+            remaining.append(destination)
             failures.append((title, str(exc)[:180]))
             print(
                 "ONGOING COPY EXCEPTION uid={} source={}:{} destination={}: {}".format(
@@ -606,10 +609,14 @@ def _finish_publish(tg, uid, state, link):
     if failures:
         summary += "\nFailed:"
         summary += "\n" + "\n".join("{}: {}".format(name, error) for name, error in failures[:5])
-    summary += "\nYour original message was kept unchanged."
+    if remaining:
+        summary += "\nThe source post is available for retry."
+    else:
+        summary = "✨ " + summary
     _send_html_message(tg, uid, summary)
 
-    if successes:
+    if successes and not remaining:
+        state.pop("retry_destinations", None)
         # Keep /ongoing active for the next post + link pair. Only the inputs
         # from this completed delivery are removed; the reusable prompt stays.
         for message_id in state.get("user_input_message_ids") or []:
@@ -625,10 +632,11 @@ def _finish_publish(tg, uid, state, link):
     else:
         # Keep the post and session available so the user can retry with
         # another link without having to submit the post again.
+        state["retry_destinations"] = remaining
         state["step"] = "link"
         _render_prompt(
             tg, uid, state,
-            "No destinations received this post. Send another valid link to retry, or use /cancel to stop.",
+            "Check the failed destinations. Send a link to retry only those chats, or use /cancel to stop.",
         )
     return True
 

@@ -1,7 +1,7 @@
 """Generate a Telethon StringSession for Render deployment.
 
 Run this locally, not in Telegram chat or on a shared machine:
-    API_ID=... API_HASH=... python mtproto_auth.py
+    API_ID=... API_HASH=... python -m scripts.mtproto_auth
 
 The printed SESSION_STRING is a login credential. Keep it private.
 """

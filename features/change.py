@@ -867,6 +867,7 @@ def _telegram_retry_delay(payload, attempt):
 
 def _telegram_http_post_with_retry(url, *args, **kwargs):
     """Retry only transient Telegram/network failures; rewind upload streams each time."""
+    sending = str(url).rsplit("/", 1)[-1].startswith(("send", "copy", "forward"))
     files = kwargs.get("files") or {}
     last_error = None
     attempt = 0
@@ -889,7 +890,7 @@ def _telegram_http_post_with_retry(url, *args, **kwargs):
                 return response
             parameters = payload.get("parameters") or {}
             is_flood_wait = int(payload.get("error_code") or getattr(response, "status_code", 0) or 0) == 429 or parameters.get("retry_after") is not None
-            if attempt >= 3 and not is_flood_wait:
+            if (sending or attempt >= 3) and not is_flood_wait:
                 return response
             last_error = payload.get("description") or "Telegram upload failed"
             time.sleep(_telegram_retry_delay(payload, attempt))
@@ -897,7 +898,7 @@ def _telegram_http_post_with_retry(url, *args, **kwargs):
             continue
         except Exception as exc:
             last_error = str(exc)
-            if attempt >= 3:
+            if sending or attempt >= 3:
                 raise
             time.sleep(min(8, 2 ** attempt))
             attempt += 1
@@ -931,7 +932,7 @@ def _telegram_with_retry(call, *args, **kwargs):
             return result
         parameters = result.get("parameters") or {}
         is_flood_wait = int(result.get("error_code") or 0) == 429 or parameters.get("retry_after") is not None
-        if not is_flood_wait and attempt >= 3:
+        if not is_flood_wait and (attempt >= 3 or (args and str(args[0]).startswith(("send", "forward", "copy")))):
             return result
         time.sleep(_telegram_retry_delay(result, attempt))
         attempt += 1

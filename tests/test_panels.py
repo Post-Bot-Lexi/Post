@@ -272,7 +272,7 @@ class SettingsMenuTests(unittest.TestCase):
 
 
 class FirstFeaturePromptPanelTests(unittest.TestCase):
-    def test_first_non_native_feature_prompt_becomes_persistent_panel(self):
+    def test_plain_feature_prompt_never_becomes_a_panel(self):
         uid = 12345
         captured = {}
         class FakeResponse:
@@ -295,8 +295,9 @@ class FirstFeaturePromptPanelTests(unittest.TestCase):
             ):
                 result = bot.tg("sendMessage", {"chat_id": uid, "text": "First feature prompt"})
             self.assertTrue(result["ok"])
-            remember.assert_called_once_with(uid, uid, 901)
-            save.assert_called_once_with(uid, [(uid, 901)])
+            remember.assert_not_called()
+            save.assert_not_called()
+            self.assertEqual(captured["payload"]["text"], "<i>First feature prompt</i>")
         finally:
             bot.TG_LOCAL.panel_prompt_mode = previous
 
@@ -686,15 +687,16 @@ class PersistentPanelTests(unittest.TestCase):
         self.assertEqual(
             commands,
             [
-                "settings", "change", "anime", "ongoing", "post", "edit",
+                "settings", "change", "anime", "auto", "allpromo", "ongoing", "post", "edit",
                 "copy_messages", "fake_buttons", "caption", "extract", "font_changer",
-                "replace_links", "details", "export", "add_admin", "done", "cancel",
-                "start", "admin", "stop", "reset", "set_ongoing",
+                "replace_links", "replace_media", "details", "export", "add_admin", "done", "cancel",
+                "start", "commands", "stop", "reset", "set_ongoing",
             ],
         )
         self.assertNotIn("replace", commands)
         self.assertNotIn("empty", commands)
-        self.assertNotIn("commands", commands)
+        self.assertNotIn("admin", commands)
+        self.assertNotIn("owner", commands)
         self.assertNotIn("copy", commands)
         self.assertNotIn("fake", commands)
         self.assertNotIn("font", commands)

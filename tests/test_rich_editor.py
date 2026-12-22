@@ -169,16 +169,16 @@ def test_title_menu_always_shows_virtual_editor_for_media_drafts(monkeypatch):
     text, rows = bot._post_title_menu("draft-1", {"id": "draft-1"})
     labels = [button["text"] for row in rows for button in row]
     callbacks = [button.get("callback_data") for row in rows for button in row]
-    assert "Virtual Editor" in labels
+    assert "ᴠɪʀᴛᴜᴀʟ ᴇᴅɪᴛᴏʀ" in labels
     assert "p_rich_post:draft-1" in callbacks
-    assert "attached Media remove" in text
+    assert "Remove the attached media" in text
 
 
 def test_title_menu_uses_https_web_app_and_real_newlines(monkeypatch):
     monkeypatch.setattr(bot, "WEBHOOK_URL", "https://post.example.com/")
     monkeypatch.setattr(bot, "_media_items_get", lambda draft: [])
     text, rows = bot._post_title_menu("draft-2", {"id": "draft-2"})
-    editor = next(button for row in rows for button in row if button["text"] == "Vɪʀᴛᴜᴀʟ Eᴅɪᴛᴏʀ")
+    editor = next(button for row in rows for button in row if button["text"] == "ᴠɪʀᴛᴜᴀʟ ᴇᴅɪᴛᴏʀ")
     assert editor["web_app"]["url"] == "https://post.example.com/post-editor?draft_id=draft-2"
     assert "\\\\n" not in text
     assert "\n" in text
@@ -220,17 +220,17 @@ def test_ephemeral_callback_sends_url_action_only_to_clicking_user(monkeypatch):
     assert payload["reply_markup"]["inline_keyboard"][0][0]["url"] == "https://example.com"
 
 
-def test_ephemeral_callback_rejects_private_chat(monkeypatch):
+def test_ephemeral_callback_rejects_channel_dm(monkeypatch):
     answered = {}
     monkeypatch.setattr(bot, "answer", lambda callback_id, text="", alert=False: answered.update(id=callback_id, text=text, alert=alert))
     monkeypatch.setattr(bot, "_ephemeral_button_action_load", lambda token: {"text": "Open", "kind": "callback"})
     bot._handle_ephemeral_button_callback({
         "id": "callback-456",
         "data": "ep:0123456789abcdef01234567",
-        "message": {"chat": {"id": 12345, "type": "private"}},
+        "message": {"chat": {"id": -10012345, "type": "supergroup", "is_direct_messages": True}},
     })
     assert answered["id"] == "callback-456"
-    assert "groups and supergroups" in answered["text"]
+    assert "channel direct messages" in answered["text"]
 
 
 def test_ephemeral_rich_post_keeps_rich_content_and_uses_callback_keyboard(monkeypatch):
@@ -296,7 +296,7 @@ def test_buttons_menu_exposes_inline_ephemeral_toggle_and_response(monkeypatch):
     bot.buttons_menu(123, 456, draft)
     labels = [item["text"] for row in captured["rows"] for item in row]
     callbacks = [item.get("callback_data") for row in captured["rows"] for item in row]
-    assert "Inline Buttons" in labels
+    assert "ɪɴʟɪɴᴇ ʙᴜᴛᴛᴏɴꜱ" in labels
     assert any(value == "p_buttons_mode_toggle:b2_menu" for value in callbacks)
     assert "Mode: <b>Ephemeral</b>" in captured["text"]
 
@@ -306,11 +306,11 @@ def test_buttons_menu_exposes_inline_ephemeral_toggle_and_response(monkeypatch):
     assert any(value == "p_btn_response:b2_menu:i:0" for value in callbacks)
 
 
-def test_ephemeral_destination_rejects_channels(monkeypatch):
+def test_ephemeral_destination_accepts_channels(monkeypatch):
     monkeypatch.setattr(bot, "tg", lambda method, payload: {
         "ok": True, "result": {"type": "channel"}
     })
-    assert "only in groups and supergroups" in bot._ephemeral_destination_error("-1001234567890")
+    assert bot._ephemeral_destination_error("-1001234567890") is None
 
 class EphemeralButtonTests(unittest.TestCase):
     def test_ephemeral_keyboard_tokens_and_preview_noop(self):
@@ -384,19 +384,19 @@ class EphemeralButtonTests(unittest.TestCase):
             bot._handle_ephemeral_button_callback(cq)
         self.assertTrue(captured["payload"]["ephemeral_message_parameters"]["replace_callback_query_message"])
 
-    def test_ephemeral_callback_rejects_private_chat(self):
+    def test_ephemeral_callback_rejects_channel_dm(self):
         answered = {}
         cq = {
             "id": "callback-456",
             "data": "ep:0123456789abcdef01234567",
-            "message": {"chat": {"id": 12345, "type": "private"}},
+            "message": {"chat": {"id": -10012345, "type": "supergroup", "is_direct_messages": True}},
         }
         with patch.object(bot, "answer", side_effect=lambda callback_id, text="", alert=False: answered.update(id=callback_id, text=text, alert=alert)), patch.object(
             bot, "_ephemeral_button_action_load", return_value={"text": "Open", "kind": "callback"}
         ):
             bot._handle_ephemeral_button_callback(cq)
         self.assertEqual(answered["id"], "callback-456")
-        self.assertIn("groups and supergroups", answered["text"])
+        self.assertIn("channel direct messages", answered["text"])
 
     def test_ephemeral_rich_and_standard_payloads_use_callback_triggers(self):
         button = {"text": "Open", "kind": "url", "url": "https://example.com"}
@@ -473,9 +473,9 @@ class EphemeralButtonTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(calls, [("ephemeral",)])
 
-    def test_ephemeral_destination_rejects_channels(self):
+    def test_ephemeral_destination_accepts_channels(self):
         with patch.object(bot, "tg", return_value={"ok": True, "result": {"type": "channel"}}):
-            self.assertIn("only in groups and supergroups", bot._ephemeral_destination_error("-1001234567890"))
+            self.assertIsNone(bot._ephemeral_destination_error("-1001234567890"))
 
 
 def test_rich_markdown_buttons_preserve_markdown_format(monkeypatch):

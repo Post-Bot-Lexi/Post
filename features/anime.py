@@ -1672,7 +1672,7 @@ def _send_destinations_parallel(tg, destinations, post, count_value, quality_sta
 
 
 def _send_post_with_retry(tg, destination, post, count_value, quality_stage=0):
-    """Retry Telegram delivery failures three times, preserving the original payload."""
+    """Retry explicit flood-control rejections only, never ambiguous sends."""
     result = None
     for attempt in range(4):  # initial attempt + 3 retries
         try:
@@ -1686,18 +1686,13 @@ def _send_post_with_retry(tg, destination, post, count_value, quality_stage=0):
             return result
         parameters = result.get("parameters") or {}
         retry_after = parameters.get("retry_after")
+        if retry_after is None and result.get("error_code") != 429:
+            return result
         try:
-            # Retry no faster than the requested 20-second interval, while
-            # respecting a longer Telegram flood-control retry_after value.
-            delay = max(20, int(retry_after)) if retry_after is not None else 20
+            delay = max(1, int(retry_after or 1))
         except (TypeError, ValueError):
-            delay = 20
-        print(
-            f"ANIME DELIVERY RETRY destination={destination} attempt={attempt + 1}/3 "
-            f"delay={delay}s error={str(result.get('description') or '')[:180]}",
-            flush=True,
-        )
-        time.sleep(min(delay, 300))
+            return result
+        time.sleep(delay)
     return result
 
 

@@ -437,7 +437,7 @@ class AnimeCountTests(unittest.TestCase):
         self.assertEqual([item[0] for item in sent], [-1001, -1002])
         self.assertTrue(all(item[1] == post and item[2:] == (3, 2) for item in sent))
 
-    def test_anime_retries_telegram_errors_every_twenty_seconds(self):
+    def test_anime_waits_for_flood_limit_but_stops_on_uncertain_server_error(self):
         results = [
             {"ok": False, "error_code": 429, "parameters": {"retry_after": 7}},
             {"ok": False, "error_code": 500, "description": "server error"},
@@ -446,9 +446,9 @@ class AnimeCountTests(unittest.TestCase):
         ]
         with patch.object(anime, "_send_post", side_effect=results) as send_post, patch.object(anime, "_wait_destination_send_slot"), patch.object(anime.time, "sleep") as sleep:
             result = anime._send_post_with_retry(lambda method, payload: {}, -100123, {"text": "post"}, 1)
-        self.assertTrue(result["ok"])
-        self.assertEqual(send_post.call_count, 4)
-        self.assertEqual([call.args[0] for call in sleep.call_args_list], [20, 20, 20])
+        self.assertEqual(result["error_code"], 500)
+        self.assertEqual(send_post.call_count, 2)
+        sleep.assert_called_once_with(7)
 
     def test_anime_full_count_and_quality_variables_cover_all_formats(self):
         self.assertEqual(anime._replace_count("{fullcount}", 3), "𝐄ᴘɪsᴏᴅᴇ: 3")

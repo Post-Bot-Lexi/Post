@@ -1,4 +1,4 @@
-from mongo_storage import MongoStorage
+from core.mongo_storage import MongoStorage
 
 
 class FakeDatabase:
@@ -31,7 +31,7 @@ class FakeClient:
 
 
 def test_each_service_uses_its_configured_database_directly(monkeypatch):
-    import mongo_storage
+    from core import mongo_storage
 
     client = FakeClient()
     monkeypatch.setattr(mongo_storage, "MongoClient", lambda *args, **kwargs: client)
@@ -39,15 +39,17 @@ def test_each_service_uses_its_configured_database_directly(monkeypatch):
     primary = MongoStorage("mongodb://example", "Post")
     secondary = MongoStorage("mongodb://example", "PostSecondary")
 
-    assert primary.db is client["Post"]
-    assert secondary.db is client["PostSecondary"]
+    assert primary.raw_db is client["Post"]
+    assert primary.db["drafts"] is client["Post"]["drafts"]
+    assert secondary.raw_db is client["PostSecondary"]
+    assert secondary.db["drafts"] is client["PostSecondary"]["drafts"]
     assert primary.db is not secondary.db
     assert not hasattr(primary, "instance_id")
     assert not hasattr(secondary, "instance_id")
 
 
 def test_same_collection_name_is_independent_across_databases(monkeypatch):
-    import mongo_storage
+    from core import mongo_storage
 
     client = FakeClient()
     monkeypatch.setattr(mongo_storage, "MongoClient", lambda *args, **kwargs: client)

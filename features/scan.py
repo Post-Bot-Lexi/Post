@@ -48,7 +48,9 @@ def set_storage(db):
                 _STATES[uid] = doc
             if doc.get("step") in {"done", "applying"} and any(r.get("failed") for r in (doc.get("records") or [])) and int(doc.get("retry_round") or 0) < _RETRY_LIMIT:
                 remaining = max(0.0, float(doc.get("next_retry_at") or now) - now)
-                timer = threading.Timer(remaining, _retry_failed, args=(uid, int(doc.get("retry_round") or 0) + 1))
+                marker = (doc.get("created_at"), doc.get("next_retry_at"))
+                timer = threading.Timer(remaining, _retry_failed,
+                                        args=(uid, int(doc.get("retry_round") or 0) + 1, marker))
                 timer.daemon = True
                 timer.start()
 
@@ -71,7 +73,10 @@ def _persist(uid, state=None):
 
 
 def _schedule_retry(uid, retry_number, delay=None):
-    timer = threading.Timer(max(_RETRY_DELAY, float(delay or _RETRY_DELAY)), _retry_failed, args=(int(uid), int(retry_number)))
+    state = _state(uid) or {}
+    marker = (state.get("created_at"), state.get("next_retry_at"))
+    timer = threading.Timer(max(_RETRY_DELAY, float(delay or _RETRY_DELAY)), _retry_failed,
+                            args=(int(uid), int(retry_number), marker))
     timer.daemon = True
     timer.start()
 
@@ -560,8 +565,10 @@ def _send_report(tg, uid, state, changed_now=0):
         _persist(uid, state)
 
 
-def _retry_failed(uid, retry_number):
+def _retry_failed(uid, retry_number, marker=None):
     state = _state(uid)
+    if state and marker and marker != (state.get("created_at"), state.get("next_retry_at")):
+        return
     if not state or state.get("step") not in {"done", "applying"}:
         return
     if retry_number > _RETRY_LIMIT or int(state.get("retry_round") or 0) >= _RETRY_LIMIT:
@@ -620,6 +627,9 @@ def handle_callback(cq, tg, is_admin, admin_ids):
     elif action == "confirm":
         _apply(tg, uid, state)
     elif action == "revert":
+        state["step"] = "mapping"
+        state.pop("next_retry_at", None)
+        _persist(uid, state)
         restored = 0
         failed = []
         for record in state["records"]:

@@ -6,6 +6,7 @@ Configuration (Render environment):
 The StringSession is a sensitive account credential and is never logged.
 """
 import asyncio
+import inspect
 import os
 import threading
 
@@ -115,6 +116,11 @@ async def _promote(chat_id, target_names, bot_names, user_refs):
     if not granted.get("add_admins"):
         return ["MTProto account does not have the permission to delegate Promote Members."]
 
+    supported = set(inspect.signature(types.ChatAdminRights).parameters)
+    missing = set(allowed) - {"anonymous"} - granted.keys()
+    unsupported = set(granted) - supported
+    if missing or unsupported:
+        return ["Full requested rights unavailable: " + ", ".join(sorted(missing | unsupported))]
     results = []
     for target_name in target_names:
         target_name = str(target_name).strip().lstrip("@")
@@ -125,6 +131,8 @@ async def _promote(chat_id, target_names, bot_names, user_refs):
                 continue
             target = await client.get_entity("@" + target_name)
             target_label = "@" + str(getattr(target, "username", None) or target_name)
+            rank = ""
+            target_rights = dict(granted)
             try:
                 participant_result = await _telegram_call(lambda: client(functions.channels.GetParticipantRequest(channel=chat, participant=target)), target_label)
                 participant = participant_result.participant
@@ -132,8 +140,13 @@ async def _promote(chat_id, target_names, bot_names, user_refs):
                     results.append("{}: owner cannot be promoted.".format(target_label))
                     continue
                 if isinstance(participant, types.ChannelParticipantAdmin):
-                    results.append("{}: already an administrator.".format(target_label))
-                    continue
+                    current = participant.admin_rights
+                    if all(getattr(current, name, False) for name in granted):
+                        results.append("{}: already an administrator with all requested rights.".format(target_label))
+                        continue
+                    rank = getattr(participant, "rank", "") or ""
+                    # Preserve extra privileges and the existing title on upgrades.
+                    target_rights.update({k: True for k in supported if getattr(current, k, False)})
             except UserNotParticipantError:
                 # Bots cannot be invited as ordinary channel subscribers. Attempt
                 # EditAdmin directly for bot targets; Telegram's admin flow adds
@@ -147,12 +160,16 @@ async def _promote(chat_id, target_names, bot_names, user_refs):
                     except Exception as invite_exc:
                         results.append("{}: invite failed — {}.".format(target_label, str(invite_exc)[:180]))
                         continue
-            target_rights = dict(granted)
-            if getattr(target, "bot", False):
-                # Grant delegated rights directly; no subscriber invite step.
-                target_rights = dict(granted)
             rights = types.ChatAdminRights(**target_rights)
-            await _telegram_call(lambda: client(functions.channels.EditAdminRequest(channel=chat, user_id=target, admin_rights=rights, rank="")), target_label + " promote")
+            await _telegram_call(lambda: client(functions.channels.EditAdminRequest(
+                channel=chat, user_id=target, admin_rights=rights, rank=rank)), target_label + " promote")
+            verified = await _telegram_call(lambda: client(functions.channels.GetParticipantRequest(
+                channel=chat, participant=target)), target_label + " verify")
+            actual = getattr(verified.participant, "admin_rights", None)
+            missing = sorted(name for name in target_rights if not getattr(actual, name, False))
+            if missing or (rank and rank != getattr(verified.participant, "rank", None)):
+                results.append(f"{target_label}: verification failed. Check rank and rights {', '.join(missing)}.")
+                continue
             permission_names = ", ".join(sorted(target_rights.keys()))
             results.append("{}: promoted via MTProto with {}.".format(target_label, permission_names))
         except Exception as exc:
@@ -167,4 +184,4 @@ def promote_accounts(chat_id, target_names, bot_names=None, user_refs=None):
         _promote(int(chat_id), list(target_names or []), set(bot_names or []), user_refs or {}),
         loop,
     )
-    return future.result(timeout=180)
+    return future.result()

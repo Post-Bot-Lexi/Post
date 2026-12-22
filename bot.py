@@ -11,6 +11,9 @@
 # kiye jayenge."
 # ---------------------------------------------------------------------------
 import os
+import sys
+from ui import formatting as ui_format, preview as preview_ui
+from features import replace_media, widget
 import re
 import html as html_lib
 import base64
@@ -52,11 +55,11 @@ from urllib.parse import parse_qsl, urlsplit
 import requests
 from requests.adapters import HTTPAdapter
 from flask import Flask, request, jsonify, send_file, Response, stream_with_context
-import scheduled_task_queue as _scheduled_task_queue
+from core import scheduled_task_queue as _scheduled_task_queue
 from features import alarm_clock as _alarm_clock
 
 try:
-    from mongo_storage import MongoStorage
+    from core.mongo_storage import MongoStorage
 except Exception as _mongo_import_error:
     MongoStorage = None
     print(f"MONGODB DRIVER IMPORT ERROR: {_mongo_import_error}", flush=True)
@@ -107,6 +110,9 @@ print(f"OWNER IDS: loaded {len(OWNER_IDS)} configured owner(s)", flush=True)
 # Internal compatibility alias: application features still use this set for
 # permission checks, but it is populated exclusively from OWNER_ID.
 ADMIN_IDS = OWNER_IDS
+PAGE_PARENTS = {}
+DIRECT_PAGES = {}
+
 
 MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
 MONGODB_DATABASE = os.environ.get("MONGODB_DATABASE", "").strip()
@@ -228,7 +234,8 @@ def _prepare_queued_update(update):
     command_name = text_value.split(maxsplit=1)[0].split("@", 1)[0].lower() if text_value.startswith("/") else ""
     # /done is a harmless legacy input for automatic one-by-one workflows;
     # it must not invalidate an in-flight message processor.
-    is_new_command = is_private_admin and text_value.startswith("/") and command_name != "/done"
+    is_new_command = (is_private_admin and command_name in OWNER_COMMANDS
+                      and command_name != "/done" and not _forwarded(message))
     is_channel_update = bool(update.get("channel_post") or update.get("edited_channel_post"))
     # Channel message IDs belong to their own chat and must not be compared
     # with the admin's private-chat cancel fence.
@@ -333,6 +340,24 @@ _DESTINATION_DELIVERY_METHODS = {
     "copyMessage", "copyMessages", "forwardMessage", "forwardMessages",
 }
 
+def _track_transient(cid, mid):
+    if mid:
+        with PRIVATE_TRANSIENT_MESSAGES_LOCK:
+            items = PRIVATE_TRANSIENT_MESSAGES.setdefault(cid, [])
+            if mid not in items:
+                items.append(mid)
+
+
+def _content_tg(method, payload):
+    """Post previews, converted text and source messages keep their exact formatting."""
+    previous = getattr(TG_LOCAL, "content", False)
+    TG_LOCAL.content = True
+    try:
+        return tg(method, payload)
+    finally:
+        TG_LOCAL.content = previous
+
+
 def tg(method, payload=None):
     active_uid = getattr(TG_LOCAL, "process_uid", None)
     active_generation = getattr(TG_LOCAL, "process_generation", None)
@@ -340,145 +365,110 @@ def tg(method, payload=None):
         if _process_generation(active_uid) != int(active_generation):
             raise _ProcessCancelled()
     payload = dict(payload or {})
-    # Standardise private-admin prompts while preserving existing formatting.
-    # Plain text becomes italic; every inline UI button label uses Small Caps.
+    payload.pop("_bypass_active_panel_router", None)
+    success = payload.pop("_ui_success", None)
     try:
-        ui_chat_id = int(payload.get("chat_id") or 0)
+        cid = int(payload.get("chat_id") or 0)
     except (TypeError, ValueError):
-        ui_chat_id = 0
-    if ui_chat_id in ADMIN_IDS and ui_chat_id > 0:
-        def _italicise_plain_prompt(container, field, entity_field):
-            value = container.get(field)
-            if not isinstance(value, str) or container.get(entity_field):
-                return
-            mode = str(container.get("parse_mode") or payload.get("parse_mode") or "").strip().lower()
-            plain_html = mode in {"", "html"} and not re.search(r"</?[a-z][^>]*>", value, re.I)
-            plain_markdown = mode in {"markdown", "markdownv2"} and not re.search(r"[*_`\[\]()~>#+=|{}.!\\-]", value)
-            if plain_html or plain_markdown:
-                container[field] = "<i>" + html_lib.escape(value) + "</i>"
-                container["parse_mode"] = "HTML"
+        cid = 0
+    private = cid > 0 and (cid in ADMIN_IDS or cid == getattr(TG_LOCAL, "private_uid", None))
+    ui = (private and method not in {"copyMessage", "copyMessages", "forwardMessage", "forwardMessages"}
+          and not getattr(TG_LOCAL, "content", False) and not payload.get("ephemeral_message_parameters"))
+    feature = getattr(TG_LOCAL, "panel_prompt_mode", False)
+    pending = getattr(TG_LOCAL, "pending_command", None)
+    active = _active_panel_for_chat(cid) if private else None
+    panel_id = active[1] if active else 0
+    mid = int(payload.get("message_id") or 0)
+    if pending and pending["uid"] == cid and method == "sendMessage" and (
+            payload.get("reply_markup") or {}).get("remove_keyboard"):
+        pending["dismiss_keyboard"] = True
+        return {"ok": True, "result": {}}
+    if private and method in {"deleteMessage", "deleteMessages"}:
+        ids = [mid] if method == "deleteMessage" else list(payload.get("message_ids") or [])
+        if pending and pending["uid"] == cid:
+            pending["deferred"].update(ids)
+            return {"ok": True, "result": True}
+        if panel_id and panel_id in ids:
+            ids = [n for n in ids if n != panel_id]
+            if not ids:
+                return {"ok": True, "result": True}
+            payload["message_ids"] = ids
 
-        if method in {"sendMessage", "editMessageText"}:
-            _italicise_plain_prompt(payload, "text", "entities")
-        if method in {"sendPhoto", "sendVideo", "sendAnimation", "sendAudio",
-                      "sendVoice", "sendDocument", "editMessageCaption"}:
-            _italicise_plain_prompt(payload, "caption", "caption_entities")
-        if method == "sendMediaGroup":
-            for media_item in payload.get("media") or []:
-                if isinstance(media_item, dict):
-                    _italicise_plain_prompt(media_item, "caption", "caption_entities")
+    if payload.pop("_ui_picker", False) and ui and feature:
+        payload["reply_markup"] = kb([[btn("Cancel", "ui:exit", style="danger")]])
+    markup = payload.get("reply_markup")
+    inline = markup.get("inline_keyboard") if isinstance(markup, dict) else None
+    is_page = bool(inline)
+    if (ui and feature and method == "editMessageReplyMarkup" and mid == panel_id and not is_page):
+        payload["reply_markup"] = kb([[btn("Back", PAGE_PARENTS.get(cid, "ui:exit"))]])
+        markup = payload["reply_markup"]
+        inline = markup["inline_keyboard"]
+        is_page = True
+    if ui and feature and method in {"sendMessage", "editMessageText"}:
+        if is_page and panel_id:
+            method = "editMessageText"
+            payload["message_id"] = panel_id
+            mid = panel_id
+        elif not is_page and mid and mid == panel_id:
+            # A status/validation result cannot consume an interactive panel.
+            method = "sendMessage"
+            payload.pop("message_id", None)
+            mid = 0
+    if ui and method in {"sendPhoto", "sendVideo", "sendAnimation", "sendAudio", "sendDocument",
+                         "editMessageCaption", "sendVoice"} and payload.get("caption") and not payload.get("caption_entities"):
+        mode = str(payload.get("parse_mode") or "").lower()
+        if mode in {"", "html"}:
+            payload.update(caption=ui_format.prompt(payload["caption"], html_mode=mode == "html"), parse_mode="HTML")
+    if ui and method in {"sendMessage", "editMessageText"} and "text" in payload:
+        mode = str(payload.get("parse_mode") or "").lower()
+        if not payload.get("entities") and mode in {"", "html"}:
+            value = payload["text"]
+            if is_page:
+                value = ui_format.panel(value, getattr(TG_LOCAL, "feature_title", None))
+            else:
+                value = ui_format.prompt(value, success=success, html_mode=mode == "html")
+            payload.update(text=value, parse_mode="HTML")
+    if isinstance(markup, dict):
+        markup = copy.deepcopy(markup)
+        if ui and is_page and feature and method in {"sendMessage", "editMessageText", "editMessageReplyMarkup"}:
+            parent = PAGE_PARENTS.get(cid) or "ui:exit"
+            direct = bool(getattr(TG_LOCAL, "opening_feature", False) and not PAGE_PARENTS.get(cid))
+            markup["inline_keyboard"] = ui_format.with_back(inline, parent, direct)
+        for kind in ("inline_keyboard", "keyboard"):
+            for row in markup.get(kind) or []:
+                for idx, item in enumerate(row):
+                    if isinstance(item, str):
+                        if ui or kind == "keyboard":
+                            row[idx] = ui_format.button_label(item, _fontpost_small_caps_label)
+                    elif isinstance(item, dict):
+                        preserve = item.pop("_preserve_button_content", False)
+                        preserve = item.pop("_user_button_text", False) or preserve
+                        if (ui or kind == "keyboard") and not preserve and item.get("text"):
+                            item["text"] = ui_format.button_label(item["text"], _fontpost_small_caps_label)
+        payload["reply_markup"] = markup
+    # Only a successful page transition retires the previous page's messages.
+    switching = ui and method == "editMessageText" and is_page and mid == panel_id
+    if switching:
+        with PRIVATE_TRANSIENT_MESSAGES_LOCK:
+            previous = set(PRIVATE_TRANSIENT_MESSAGES.get(cid, []))
+    result = _telegram_request(method, payload)
+    if switching and "message is not modified" in str(result.get("description", "")).lower():
+        return {"ok": True, "result": {"message_id": mid}}
+    if switching and result.get("ok"):
+        with PRIVATE_TRANSIENT_MESSAGES_LOCK:
+            new_ids = set(PRIVATE_TRANSIENT_MESSAGES.get(cid, [])) - previous
+        _schedule_private_transient_cleanup(cid, cid, keep_ids=[mid, *new_ids])
+    if ui and method == "sendMessage" and result.get("ok"):
+        sent = int((result.get("result") or {}).get("message_id") or 0)
+        _track_transient(cid, sent)
+        if sent and is_page and feature and not panel_id:
+            _remember_panel(cid, cid, sent)
+            _command_panel_ids_save(cid, [(cid, sent)])
+    return result
 
-    # Keep Small Caps on bot-generated UI controls, but preserve user-authored
-    # Post Builder and /anime button labels byte-for-byte. The private marker is
-    # removed here so Telegram receives only supported button fields.
-    markup = payload.get("reply_markup")
-    if isinstance(markup, dict) and isinstance(markup.get("inline_keyboard"), list):
-        markup = copy.deepcopy(markup)
-        for row in markup.get("inline_keyboard") or []:
-            for button in row or []:
-                if not isinstance(button, dict):
-                    continue
-                # Preserve source/published buttons that are delivered outside the bot UI.
-                preserve_content = bool(button.pop("_preserve_button_content", False))
-                preserve_content = bool(button.pop("_user_button_text", False)) or preserve_content
-                if button.get("text") is not None and not preserve_content:
-                    parts = re.split(r"(<[^>]+>)", str(button["text"]))
-                    button["text"] = "".join(
-                        part if part.startswith("<") and part.endswith(">") else _fontpost_small_caps_label(part)
-                        for part in parts
-                    )
-        payload["reply_markup"] = markup
-    # Telegram reply keyboards use a separate "keyboard" field rather than
-    # "inline_keyboard". Apply the same Small Caps rule to every bot UI label
-    # in those native controls (including request_chat/request_users buttons).
-    markup = payload.get("reply_markup")
-    if isinstance(markup, dict) and isinstance(markup.get("keyboard"), list):
-        markup = copy.deepcopy(markup)
-        for row in markup.get("keyboard") or []:
-            for index, button in enumerate(row or []):
-                if isinstance(button, str):
-                    row[index] = _fontpost_small_caps_label(button)
-                elif isinstance(button, dict) and button.get("text") is not None:
-                    button["text"] = _fontpost_small_caps_label(str(button.get("text") or ""))
-        payload["reply_markup"] = markup
-    # Feature workflows can opt out when they own a dedicated panel/message ID.
-    bypass_active_panel_router = bool(payload.pop("_bypass_active_panel_router", False))
-    # Route feature prompts/progress into the active private admin panel.
-    if getattr(TG_LOCAL, "panel_prompt_mode", False) and not bypass_active_panel_router:
-        try:
-            target_chat = int(payload.get("chat_id") or 0)
-        except (TypeError, ValueError):
-            target_chat = 0
-        if target_chat in ADMIN_IDS and target_chat > 0:
-            active_panel = _active_panel_for_chat(target_chat)
-            if active_panel and int(active_panel[0]) in ADMIN_IDS:
-                active_mid = int(active_panel[1])
-                if method == "sendMessage":
-                    requested_markup = payload.get("reply_markup")
-                    # Telegram request_chat/request_users controls require a
-                    # reply keyboard and cannot be attached to an edited panel.
-                    # Keep only those native picker prompts as separate inputs.
-                    needs_reply_keyboard = isinstance(requested_markup, dict) and (
-                        "keyboard" in requested_markup or "remove_keyboard" in requested_markup
-                    )
-                    if not needs_reply_keyboard:
-                        panel_payload = {"chat_id": target_chat, "message_id": active_mid,
-                                         "text": str(payload.get("text") or "")}
-                        for field in ("parse_mode", "entities", "disable_web_page_preview",
-                                      "link_preview_options"):
-                            value = payload.get(field)
-                            if value is not None:
-                                panel_payload[field] = value
-                        if isinstance(requested_markup, dict) and isinstance(requested_markup.get("inline_keyboard"), list):
-                            normalized_markup = copy.deepcopy(requested_markup)
-                            for row in normalized_markup.get("inline_keyboard") or []:
-                                for button in row or []:
-                                    if not isinstance(button, dict) or button.get("text") is None:
-                                        continue
-                                    raw = re.sub(r"<tg-emoji\b[^>]*>.*?</tg-emoji>", "", str(button.get("text") or ""), flags=re.I | re.S)
-                                    clean = re.sub(r"(?:[\U0001F000-\U0001FAFF]|[\u2600-\u27BF]|[\u2B00-\u2BFF]|[\uFE0F\u200D\u20E3])", "", raw).strip()
-                                    if re.match(r"^add(?:\s|$)", clean, re.I):
-                                        clean = "✚ " + clean
-                                    elif re.search(r"\bback\b", clean, re.I):
-                                        clean = "❮❮ " + clean
-                                    if clean:
-                                        button["text"] = _fontpost_small_caps_label(clean)
-                            panel_payload["reply_markup"] = normalized_markup
-                        # Generic Back buttons are not injected into workflow panels.
-                        payload = panel_payload
-                        method = "editMessageText"
-                elif method in {"editMessageText", "editMessageReplyMarkup"} and int(payload.get("message_id") or 0) == active_mid and not (isinstance(payload.get("reply_markup"), dict) and "keyboard" in payload.get("reply_markup", {})):
-                    # Native reply keyboards (request_chat/request_users) must stay on
-                    # their own Telegram message. Rewriting this edit to the admin
-                    # inline panel silently replaces the picker with a Back button.
-                    payload["message_id"] = active_mid
-                    markup = payload.get("reply_markup")
-                    if isinstance(markup, dict) and isinstance(markup.get("inline_keyboard"), list):
-                        markup = copy.deepcopy(markup)
-                        for row in markup.get("inline_keyboard") or []:
-                            for button in row or []:
-                                if not isinstance(button, dict) or button.get("text") is None:
-                                    continue
-                                raw = re.sub(r"<tg-emoji\b[^>]*>.*?</tg-emoji>", "", str(button.get("text") or ""), flags=re.I | re.S)
-                                clean = re.sub(r"(?:[\U0001F000-\U0001FAFF]|[\u2600-\u27BF]|[\u2B00-\u2BFF]|[\uFE0F\u200D\u20E3])", "", raw).strip()
-                                if re.match(r"^add(?:\s|$)", clean, re.I):
-                                    clean = "✚ " + clean
-                                elif re.search(r"\bback\b", clean, re.I):
-                                    clean = "❮❮ " + clean
-                                if clean:
-                                    button["text"] = _fontpost_small_caps_label(clean)
-                        payload["reply_markup"] = markup
-                    elif method == "editMessageText":
-                        # Preserve omitted markup on panel edits; do not inject Back.
-                        pass
-                elif method == "deleteMessage":
-                    if int(payload.get("message_id") or 0) == active_mid:
-                        return {"ok": True, "description": "Active panel protected"}
-                elif method == "deleteMessages":
-                    ids = [int(x) for x in (payload.get("message_ids") or []) if int(x or 0) != active_mid]
-                    if not ids:
-                        return {"ok": True, "result": True, "description": "Active panel protected"}
-                    payload["message_ids"] = ids
+
+def _telegram_request(method, payload):
+
     # The admin input deletion worker owns this exact message ID. Avoid blocking
     # feature handlers on a redundant synchronous delete of the same input.
     if method == "deleteMessage" and not getattr(TG_LOCAL, "admin_input_delete_worker", False):
@@ -603,26 +593,6 @@ def tg(method, payload=None):
                                 PRIVATE_TRANSIENT_MESSAGES.pop(private_chat_id, None)
                 except Exception:
                     pass
-            if method == "sendMessage" and data.get("ok"):
-                try:
-                    private_chat_id=int(payload.get("chat_id") or 0)
-                    new_message_id=int((data.get("result") or {}).get("message_id") or 0)
-                    if private_chat_id in ADMIN_IDS and new_message_id:
-                        with PRIVATE_TRANSIENT_MESSAGES_LOCK:
-                            items=PRIVATE_TRANSIENT_MESSAGES.setdefault(private_chat_id,[])
-                            items.append(new_message_id)
-                            PRIVATE_TRANSIENT_MESSAGES[private_chat_id]=items
-                        # The first feature prompt after a slash command becomes
-                        # that feature's persistent panel. Native reply-keyboard
-                        # selectors stay separate because Telegram cannot edit them.
-                        if getattr(TG_LOCAL, "panel_prompt_mode", False):
-                            requested_markup = payload.get("reply_markup")
-                            is_native_keyboard = isinstance(requested_markup, dict) and "keyboard" in requested_markup
-                            if not is_native_keyboard and not _active_panel_for_chat(private_chat_id):
-                                _remember_panel(private_chat_id, private_chat_id, new_message_id)
-                                _command_panel_ids_save(private_chat_id, [(private_chat_id, new_message_id)])
-                except Exception as panel_track_exc:
-                    print(f"FEATURE PANEL TRACK ERROR chat={payload.get('chat_id')}: {panel_track_exc}", flush=True)
             if owner_action and owner_action_state:
                 _owner_processing_set_action("typing")
             return data
@@ -704,7 +674,7 @@ def kb(rows):
                     action_style = _action_style(button.get("text"))
                     if action_style:
                         button["style"] = action_style
-                    button["text"] = _fontpost_small_caps_label(str(button.get("text") or ""))
+                    button["text"] = ui_format.button_label(button.get("text"), _fontpost_small_caps_label)
             out_row.append(button)
         normalized.append(out_row)
     return {"inline_keyboard": normalized}
@@ -949,7 +919,7 @@ def btn(text, callback=None, url=None, style=None, emoji_key=None, copy_text=Non
         raw_label = "❮❮ " + action_label
     # Resolve style before Small Caps conversion.
     resolved_style = _action_style(raw_label) or style
-    label = _fontpost_small_caps_label(raw_label)
+    label = ui_format.button_label(raw_label, _fontpost_small_caps_label)
     x = {"text": label or "—"}
     if callback is not None: x["callback_data"] = str(callback)
     elif url is not None: x["url"] = str(url)
@@ -1054,7 +1024,7 @@ def _private_transient_cleanup_snapshot(chat_id, uid=None, keep_ids=None):
         chat_id = int(chat_id)
     except (TypeError, ValueError):
         return 0, []
-    if chat_id not in ADMIN_IDS:
+    if chat_id <= 0 or chat_id != int(uid or chat_id):
         return chat_id, []
     protected = set(int(x) for x in (keep_ids or []) if int(x or 0))
     active = _active_panel_for_chat(chat_id)
@@ -1232,77 +1202,8 @@ def _active_panel_for_chat(chat_id):
 
 
 def _ensure_page_separator(text):
-    """Apply the same safe page format to every keyboard-backed UI page.
+    return ui_format.panel(text)
 
-    First visible line is a bold, underlined heading. Supporting copy is
-    separated by one blank line and italicized, while code, placeholders,
-    mentions and existing inline HTML remain intact.
-    """
-    value = str(text or "")
-    lines = value.splitlines()
-    first = next((i for i, line in enumerate(lines) if line.strip()), None)
-    if first is None:
-        return value
-    heading = lines[first].strip()
-    if not re.search(r"<(?:b|strong)\b", heading, re.I):
-        heading = "<b>" + heading + "</b>"
-    if not re.search(r"<(?:u|ins)\b", heading, re.I):
-        heading = "<u>" + heading + "</u>"
-    body = lines[first + 1:]
-    # Telegram message bubbles have no width parameter. A descriptive,
-    # page-specific supporting line gives keyboard-backed panels a more
-    # consistent visual width and explains what the current controls do.
-    source_words = (heading + " " + value).lower()
-    small_caps = str.maketrans({
-        "ᴀ":"a","ʙ":"b","ᴄ":"c","ᴅ":"d","ᴇ":"e","ғ":"f","ɢ":"g","ʜ":"h",
-        "ɪ":"i","ᴊ":"j","ᴋ":"k","ʟ":"l","ᴍ":"m","ɴ":"n","ᴏ":"o","ᴘ":"p",
-        "ǫ":"q","ʀ":"r","ᴛ":"t","ᴜ":"u","ᴠ":"v","ᴡ":"w","ʏ":"y","ᴢ":"z",
-    })
-    words = source_words.translate(small_caps)
-    if "button colour" in words or "button color" in words:
-        context_line = "Choose a button, set its Telegram-supported colour, and keep the row layout consistent."
-    elif "button" in words:
-        context_line = "Configure button text, links, order, row layout, and every supported button style below."
-    elif "destination" in words:
-        context_line = "Select and verify the exact destination before this bot sends or publishes any messages."
-    elif "media" in words:
-        context_line = "Manage attached photos, videos, albums, and media order before publishing this post."
-    elif "draft" in words:
-        context_line = "Open a saved draft to continue editing its content, buttons, destinations, and publish settings."
-    elif "font" in words:
-        context_line = "Choose from the available text styles, send your text, and review the formatted result here."
-    elif "user" in words or "admin" in words or "access" in words:
-        context_line = "Configure Bot Settings Using the Buttons Below to manage access, accounts, and admin tools."
-    elif "preview" in words:
-        context_line = "Review the complete post, media, buttons, and destination details before confirming publication."
-    elif "title" in words or "name" in words:
-        context_line = "Enter or update the requested value below; the current panel will refresh without creating another."
-    elif "post" in words or "builder" in words:
-        context_line = "Create, import, edit, format, preview, and publish posts using the controls available below."
-    else:
-        context_line = "Configure Bot Settings Using the Buttons Below and follow the instructions for this page."
-    existing_plain = re.sub(r"<[^>]+>", "", "\n".join(body)).lower()
-    # Keep each page-specific prompt as authored; do not inject generic copy.
-    while body and (not body[0].strip() or body[0].strip() == "━━━━━━━━━━━━━━━━━━"):
-        body.pop(0)
-    rendered = []
-    for raw_line in body:
-        line = raw_line.strip()
-        if not line:
-            if rendered and rendered[-1] != "":
-                rendered.append("")
-            continue
-        if line == "━━━━━━━━━━━━━━━━━━":
-            continue
-        line = re.sub(r"(?:[\U0001F000-\U0001FAFF]|[\u2600-\u27BF]|[\u2B00-\u2BFF]|[\uFE0F\u200D\u20E3])", "", line)
-        # Keep data and already-formatted inline elements readable and safe.
-        if re.search(r"</?(?:i|em|code|pre|b|strong|u|ins|tg-spoiler)\b|@[A-Za-z0-9_]{1,32}|\{[^{}]+\}|\b(?:ID|URL|HTTP|HTTPS|API_KEY|TOKEN|PASSWORD|SECRET|GIF)\b", line, re.I):
-            rendered.append(line)
-        else:
-            rendered.append("<i>" + line + "</i>")
-    while rendered and not rendered[-1].strip():
-        rendered.pop()
-    return heading + ("\n\n" + "\n".join(rendered) if rendered else "")
 
 COMMAND_PANEL_KEY_PREFIX = "fontpost:command_panels:"
 # Retain every panel ID whose deletion has not been confirmed. A fixed-size
@@ -1403,10 +1304,11 @@ def _delete_command_panel_ids(ids, uid):
                 )
     return failed
 
-def command_panel_send(uid, chat_id, text, keyboard=None):
+def command_panel_send(uid, chat_id, text, keyboard=None, *, direct=True):
     """Every slash command starts a fresh panel and removes stale Builder previews."""
-    # A command leaves the current screen, so Builder previews must not linger.
-    _builder_preview_clear(uid)
+    if direct and keyboard:
+        keyboard = ui_format.with_back(keyboard, direct=True)
+    pending = getattr(TG_LOCAL, "pending_command", None)
     old_ids = _command_panel_ids_load(chat_id)
     active = _active_panel_for_chat(chat_id)
     if active and int(active[0]) == int(uid):
@@ -1418,6 +1320,17 @@ def command_panel_send(uid, chat_id, text, keyboard=None):
     if result.get("ok") and result.get("result", {}).get("message_id"):
         new_mid = int(result["result"]["message_id"])
         _remember_panel(uid, chat_id, new_mid)
+        if direct:
+            PAGE_PARENTS.pop(chat_id, None)
+            DIRECT_PAGES[chat_id] = _page_key(text)
+        if pending and pending["uid"] == uid:
+            TG_LOCAL.pending_command = None
+            if pending.get("dismiss_keyboard"):
+                _dismiss_native_reply_keyboard(chat_id)
+            for old_mid in pending["deferred"]:
+                if old_mid and old_mid != new_mid:
+                    old_ids.append((chat_id, old_mid))
+        _builder_preview_clear(uid)
 
         # Cleanup is intentionally completed before this function returns.
         # The new panel is sent first so a transient Telegram failure cannot
@@ -1456,19 +1369,33 @@ def command_panel_clear(uid, chat_id):
     _cleanup_private_transient_messages(chat_id, uid)
 
 
+def _page_key(text):
+    first = str(text).strip().split("\n", 1)[0]
+    return re.sub(r"[^A-Z0-9]", "", _fontpost_render_ui_text(re.sub(r"<[^>]+>", "", first)).upper())
+
+
 def _feature_panel_call(feature, method_name, *args):
     """Run a feature handler with private admin prompts bound to the active panel."""
     if not feature or not hasattr(feature, method_name):
         return False
     previous = getattr(TG_LOCAL, "panel_prompt_mode", False)
 
+    title = getattr(feature, "__name__", "").rsplit(".", 1)[-1].replace("_", " ").upper()
+    owner = getattr(TG_LOCAL, "process_uid", None)
+    generation = _process_generation(owner) if owner else None
+
     def panel_tg(method, payload=None):
+        prior_title = getattr(TG_LOCAL, "feature_title", None)
+        if owner and generation != _process_generation(owner) and (payload or {}).get("chat_id") == owner:
+            return {"ok": False, "description": "Workflow superseded"}
+        TG_LOCAL.feature_title = title
         prior = getattr(TG_LOCAL, "panel_prompt_mode", False)
         TG_LOCAL.panel_prompt_mode = True
         try:
             return tg(method, payload)
         finally:
             TG_LOCAL.panel_prompt_mode = prior
+            TG_LOCAL.feature_title = prior_title
 
     # Pass the scoped transport into modules too, so background worker threads
     # keep editing the same panel after the initial handler has returned.
@@ -1491,7 +1418,6 @@ def panel_send(uid, chat_id, text, keyboard=None):
                 old = (int(uid), int(history[-1][1]))
         except Exception as exc:
             print(f"PANEL RECOVERY ERROR chat={chat_id}: {exc}", flush=True)
-    text = _ensure_page_separator(text)
     if old and int(old[0]) == int(uid):
         return edit(chat_id, old[1], text, keyboard, uid=uid)
     result = send(chat_id, text, keyboard)
@@ -1509,9 +1435,27 @@ def edit(chat_id, message_id, text, keyboard=None, uid=None, entities=None):
         uid = _panel_uid_for_chat(chat_id)
     active = _active_panel_for_chat(chat_id)
     if active and int(active[1]) == int(message_id):
+        if not keyboard or (ui_format.is_notice(text) and all(
+                ui_format.is_back(b) or "try again" in str(b.get("text", "")).translate(ui_format.SMALL).lower()
+                for row in keyboard for b in row)):
+            return send(chat_id, text, **({"entities": entities} if entities else {}))
+        key = _page_key(text)
+        parent = PAGE_PARENTS.get(chat_id)
+        root = key.startswith("POSTBUILDER") and "ᴡᴏʀᴋsᴘᴀᴄᴇ" in str(text) or key == "PREMIUMPOSTS"
+        direct = root or (DIRECT_PAGES.get(chat_id) == key and key in {"POST", "FONT", "BOTSETTINGS", "EDITPOST", "REPLACEMEDIA"} and
+                          not any(str(b.get("callback_data","")).startswith(("rm:back","rm:new")) or (key == "FONT" and b.get("callback_data") == "font") for row in keyboard for b in row))
+        if root:
+            PAGE_PARENTS.pop(chat_id, None)
+            DIRECT_PAGES.pop(chat_id, None)
+        fallback = parent or "root"
+        if not any(ui_format.is_back(b) for row in keyboard for b in row):
+            fallback = next((b["callback_data"] for row in keyboard for b in row
+                             if "cancel" in str(b.get("text") or "").translate(ui_format.SMALL).lower()
+                             and b.get("callback_data", "").startswith(("p_open:", "post", "p_buttons:"))), fallback)
+        keyboard = ui_format.with_back(keyboard, fallback, direct)
         text = _ensure_page_separator(text)
     if keyboard is not None:
-        text = _fontpost_render_ui_text(text)
+        text = _fontpost_render_ui_text(_ensure_page_separator(text))
     payload = {"chat_id": chat_id, "message_id": message_id, "text": text}
     if "POST BUILDER" in str(text) and "cʜᴏᴏsᴇ ᴀ ᴡᴏʀᴋsᴘᴀᴄᴇ." in str(text):
         payload["link_preview_options"] = {"is_disabled": True}
@@ -1532,7 +1476,7 @@ def edit(chat_id, message_id, text, keyboard=None, uid=None, entities=None):
     if not r.get("ok") and "message is not modified" not in str(r.get("description", "")).lower():
         # First retry the SAME Telegram message without formatting. This keeps
         # the panel in place when a custom-emoji/HTML entity makes an edit fail.
-        if payload.get("parse_mode") or entities:
+        if "parse" in str(r.get("description", "")).lower() and (payload.get("parse_mode") or entities):
             plain = re.sub(r"<tg-emoji\\b[^>]*>(.*?)</tg-emoji>", r"\\1", str(text), flags=re.I | re.S)
             plain = re.sub(r"<[^>]+>", "", plain)
             plain = re.sub(r"[\\U0001F000-\\U0001FAFF\\u2600-\\u27BF\\u2B00-\\u2BFF]", "", plain).strip()
@@ -3630,22 +3574,38 @@ def font_prompt(uid,chat_id,mid,style_id):
     label = _font_button_label(dict(FONT_STYLES).get(str(style_id), "Selected Style"), style_id)
     return edit(chat_id,mid,_page_text("font_prompt",**{"Selected Style":label}),[[btn("Back","font")]])
 
-def post_menu_rows():
-    # Keep /post, /admin -> POST, and Builder Back consistent.
-    return [[btn("New Post","post_new"),btn("Import Post","post_import")],
-            [btn("Drafts","post_drafts")],
-            [btn("Back","root")]]
+def post_menu_rows(owner=False):
+    rows = [[btn("New Post", "post_new"), btn("Import Post", "post_import")],
+            [btn("Drafts", "post_drafts")]]
+    if owner:
+        rows[-1].append(btn("HTML Widget", "post_widget"))
+    return rows + [[btn("Back", "root")]]
 
 
-def post_menu(chat_id,mid=None):
-    uid=_panel_uid_for_chat(chat_id)
-    # Preserve the existing preview while navigating away from the Builder.
-    # Recreating it later would put it below the already-existing panel.
-    rows=post_menu_rows()
-    text=_page_text("post_menu")
+def post_menu(chat_id, mid=None, uid=None):
+    uid = uid or _panel_uid_for_chat(chat_id) or chat_id
+    rows = post_menu_rows(is_admin(uid))
+    text = _page_text("post_menu")
     if mid:
-        return edit(chat_id,mid,text,rows,uid=uid)
-    return panel_send(uid or _panel_uid_for_chat(chat_id) or 0,chat_id,text,rows)
+        return edit(chat_id, mid, text, rows, uid=uid)
+    return command_panel_send(uid, chat_id, text, rows)
+
+
+def _send_widget(uid, msg):
+    try:
+        source = widget.read_input(msg, tg, _tg_session(), BOT_TOKEN)
+        result = tg("sendWidget", widget.build_payload(uid, source, allow_queries=True))
+    except UnicodeDecodeError:
+        return send(uid, "Save your HTML as UTF-8 and try again.")
+    except ValueError as exc:
+        return send(uid, str(exc))
+    except requests.RequestException:
+        return send(uid, "Telegram could not download the HTML file. Try again.")
+    if not result.get("ok"):
+        return send(uid, "Widget failed. " + str(result.get("description", ""))[:240])
+    _clear_session(uid)
+    return send(uid, "✨ Widget sent.")
+
 
 def _builder_preview_record(uid,pid):
     key=(int(uid),str(pid))
@@ -3703,6 +3663,8 @@ def _draft_panel_refs_save(uid, pid, refs):
         item = refs.get(name) if isinstance(refs, dict) else None
         if isinstance(item, dict) and item.get("chat_id") and item.get("message_id"):
             clean[name] = {"chat_id": int(item["chat_id"]), "message_id": int(item["message_id"])}
+            if name == "preview":
+                clean[name].update({k: item[k] for k in ("message_ids", "method") if k in item})
     _save_setting(key, clean, actor_uid=uid)
     return clean
 
@@ -3759,7 +3721,15 @@ def _builder_preview_clear(uid,pid=None):
     with BUILDER_PREVIEWS_LOCK:
         keys=[k for k in BUILDER_PREVIEWS if k[0]==int(uid) and (pid is None or k[1]==str(pid))]
         records=[BUILDER_PREVIEWS.pop(k,None) for k in keys]
-    for record in records:
+    for key, record in zip(keys, records):
+        with EDIT_DRAFTS_LOCK:
+            draft = EDIT_DRAFTS.get(key)
+            if draft:
+                draft.pop("_preview_ref", None)
+        if not draft:
+            refs = _draft_panel_refs_load(uid, key[1])
+            if refs.pop("preview", None):
+                _draft_panel_refs_save(uid, key[1], refs)
         if not record:
             continue
         try:
@@ -3778,198 +3748,35 @@ def _builder_preview_payload(d,chat_id):
     if payload: return payload
     return "sendMessage",{"chat_id":chat_id,"text":'<tg-emoji emoji-id="5228686859663585439">🔎</tg-emoji> Pʀᴇᴠɪᴇᴡ\n\nPᴏsᴛ Tɪᴛʟᴇ ɪs ɴᴏᴛ sᴇᴛ.',"parse_mode":"HTML"}
 
-def _builder_preview_refresh(uid,chat_id,d):
-    pid=str(d.get("id") or "")
-    if not pid:return None
-    # _process_update already serializes a user's updates, but publish/preview
-    # helpers can also be reached from other paths. Keep the preview transition
-    # atomic so one draft can never intentionally create two tracked previews.
-    lock_key=(int(uid),str(pid))
-    with BUILDER_PREVIEWS_LOCK:
-        record=copy.deepcopy(BUILDER_PREVIEWS.get(lock_key))
-        method,data=_builder_preview_payload(d,chat_id)
-        # Recover a preview reference persisted in Supabase when this process
-        # restarted and the in-memory cache was lost. The payload's current type
-        # is used as a best-effort edit attempt; if Telegram rejects a type
-        # change, the normal stale-preview replacement path safely recreates it.
-        # Edit sessions are intentionally ephemeral: do not read or write
-        # persistent draft-panel refs for them. Their preview is tracked only
-        # in BUILDER_PREVIEWS, which prevents accidental Supabase draft records.
-        if not record and not d.get("edit_target"):
-            try:
-                saved_refs = _draft_panel_refs_load(uid, pid)
-                saved_preview = saved_refs.get("preview") if isinstance(saved_refs, dict) else None
-                if isinstance(saved_preview, dict) and saved_preview.get("chat_id") and saved_preview.get("message_id"):
-                    record = {
-                        "chat_id": int(saved_preview["chat_id"]),
-                        "message_id": int(saved_preview["message_id"]),
-                        "method": str(method),
-                    }
-                    BUILDER_PREVIEWS[lock_key] = copy.deepcopy(record)
-            except Exception as exc:
-                print(f"BUILDER PREVIEW REF RECOVERY ERROR uid={uid} pid={pid}: {exc}", flush=True)
-
-        # The Builder panel must remain untouched by preview refreshes.
-        # Telegram message IDs increase in display order, so the preview must
-        # have a higher ID than the panel to appear beneath it. If it is older,
-        # replace only the preview; never delete or edit the panel here.
-        preview_order_ok = True
-        active_panel = _active_panel_for_chat(chat_id)
-        if active_panel and int(active_panel[0]) == int(uid):
-            active_mid = int(active_panel[1] or 0)
-            preview_mid = int(record.get("message_id") or 0) if record else 0
-            if active_mid and (not preview_mid or preview_mid <= active_mid):
-                preview_order_ok = False
-
-        # Avoid needless preview edits/replacements when the rendered payload
-        # is unchanged and its position is already correct.
-        signature=json.dumps({"method":method,"data":data},sort_keys=True,ensure_ascii=False,default=str,separators=(",",":"))
-        if (record and preview_order_ok
-                and int(record.get("chat_id") or 0)==int(chat_id)
-                and str(record.get("signature") or "")==signature):
-            return int(record.get("message_id") or 0) or None
-
-        # Multi-media + Buttons: albums cannot carry inline keyboards, so send
-        # the complete media set in order and attach Buttons to the first item.
-        if method == "sendMediaSequence":
-            old_ids=list(record.get("message_ids") or []) if record else []
-            if record and not old_ids and record.get("message_id"): old_ids=[int(record["message_id"])]
-            _delete_builder_preview_messages(chat_id, old_ids, uid)
-            ids=[]
-            for item in list(data.get("items") or []):
-                method_i=str(item.get("method") or "")
-                field={"sendPhoto":"photo","sendVideo":"video","sendAnimation":"animation","sendAudio":"audio","sendVoice":"voice","sendDocument":"document"}.get(method_i)
-                if not field or not item.get("media"): continue
-                payload_i={"chat_id":int(chat_id),field:str(item["media"])}
-                if item.get("caption") is not None: payload_i["caption"]=str(item.get("caption") or "")
-                if item.get("caption_entities"): payload_i["caption_entities"]=item["caption_entities"]
-                if item.get("reply_markup"): payload_i["reply_markup"]=item["reply_markup"]
-                result_i=tg(method_i,payload_i)
-                if not result_i.get("ok"):
-                    for sent_id in ids:
-                        try: tg("deleteMessage",{"chat_id":int(chat_id),"message_id":int(sent_id)})
-                        except Exception: pass
-                    return None
-                mid_i=int((result_i.get("result") or {}).get("message_id") or 0)
-                if mid_i: ids.append(mid_i)
-            if ids:
-                _builder_preview_store(uid,pid,chat_id,ids[0],"sendMediaSequence",ids,signature)
-                if not d.get("edit_target"):
-                    refs=_draft_panel_refs_load(uid,pid);refs["preview"]={"chat_id":int(chat_id),"message_id":ids[0],"message_ids":ids};_draft_panel_refs_save(uid,pid,refs)
-                return ids[0]
+def _builder_preview_refresh(uid, chat_id, d):
+    pid = str(d.get("id") or "")
+    if not pid:
+        return None
+    with _update_user_lock(uid):
+        record = _builder_preview_record(uid, pid)
+        refs = {} if d.get("edit_target") else _draft_panel_refs_load(uid, pid)
+        record = record or refs.get("preview")
+        method, data = _builder_preview_payload(d, chat_id)
+        data = dict(data, chat_id=chat_id)
+        signature = preview_ui.signature(method, data)
+        active = _active_panel_for_chat(chat_id)
+        if record and active and active[1] in (record.get("message_ids") or [record.get("message_id")]):
+            record = None
+        if record and record.get("signature") == signature:
+            return record["message_id"]
+        ids = preview_ui.refresh(
+            _content_tg, lambda cid, mids: _delete_builder_preview_messages(cid, mids, uid),
+            record, method, data)
+        if not ids:
+            send(chat_id, "Could not refresh the preview. Check the content and try again.")
             return None
+        _builder_preview_store(uid, pid, chat_id, ids[0], method, ids, signature)
+        if not d.get("edit_target"):
+            refs["preview"] = {"chat_id": chat_id, "message_id": ids[0],
+                               "message_ids": ids, "method": method}
+            _draft_panel_refs_save(uid, pid, refs)
+        return ids[0]
 
-        # Media-group previews are recreated as a unit. Telegram returns an
-        # array of messages, so track every message ID for clean replacement.
-        if method == "sendMediaGroup":
-            old_ids = list(record.get("message_ids") or []) if record else []
-            if record and not old_ids and record.get("message_id"):
-                old_ids = [int(record["message_id"])]
-            _delete_builder_preview_messages(chat_id, old_ids, uid)
-            result = tg(method, data)
-            if not result.get("ok"):
-                print(f"BUILDER MEDIA GROUP PREVIEW ERROR uid={uid} pid={pid}: {result}", flush=True)
-                return None
-            messages = result.get("result") or []
-            ids = [int(x.get("message_id") or 0) for x in messages if isinstance(x,dict) and x.get("message_id")]
-            if ids:
-                _builder_preview_store(uid,pid,chat_id,ids[0],"sendMediaGroup",ids,signature)
-                if not d.get("edit_target"):
-                    refs=_draft_panel_refs_load(uid,pid)
-                    refs["preview"]={"chat_id":int(chat_id),"message_id":ids[0],"message_ids":ids}
-                    _draft_panel_refs_save(uid,pid,refs)
-            return ids[0] if ids else None
-
-        # Fast path: standard Telegram message types can be edited in place.
-        # RichMessage previews are recreated because their content is a structured
-        # message and must stay above the Builder in the same deterministic order.
-        if method == "sendRichMessage":
-            old_record=copy.deepcopy(record)
-            if (record and preview_order_ok and int(record.get("chat_id") or 0)==int(chat_id)
-                    and str(record.get("method") or "")=="sendRichMessage" and record.get("message_id")):
-                message_id=int(record["message_id"])
-                edit_payload={"chat_id":int(chat_id),"message_id":message_id,
-                              "rich_message":data.get("rich_message") or {},
-                              "reply_markup":data.get("reply_markup") or {"inline_keyboard":[]}}
-                result=tg("editMessageText",edit_payload)
-                description=str(result.get("description") or "").lower()
-                if result.get("ok") or "message is not modified" in description:
-                    _builder_preview_store(uid,pid,chat_id,message_id,method,signature=signature)
-                    if not d.get("edit_target"):
-                        refs=_draft_panel_refs_load(uid,pid);refs["preview"]={"chat_id":int(chat_id),"message_id":message_id}
-                        _draft_panel_refs_save(uid,pid,refs)
-                    return message_id
-                print(f"BUILDER RICH PREVIEW EDIT ERROR uid={uid} pid={pid}: {result}",flush=True)
-            result=tg(method,data)
-            if not result.get("ok"):
-                print(f"BUILDER RICH PREVIEW ERROR uid={uid} pid={pid}: {result}",flush=True)
-                return None
-            message=result.get("result") or {};message_id=int(message.get("message_id") or 0)
-            if not message_id:return None
-            if old_record:
-                _delete_builder_preview_messages(old_record.get("chat_id"),
-                    old_record.get("message_ids") or [old_record.get("message_id")],uid)
-            _builder_preview_store(uid,pid,chat_id,message_id,method,signature=signature)
-            if not d.get("edit_target"):
-                refs=_draft_panel_refs_load(uid,pid);refs["preview"]={"chat_id":int(chat_id),"message_id":message_id}
-                _draft_panel_refs_save(uid,pid,refs)
-            return message_id
-
-        # Fast path: same Telegram message type => edit in place only when the
-        # preview is already below the immutable Builder panel.
-        if record and preview_order_ok and int(record.get("chat_id") or 0)==int(chat_id) and str(record.get("method") or "")==str(method):
-            message_id=int(record.get("message_id") or 0)
-            if method=="sendMessage":
-                req={"chat_id":int(chat_id),"message_id":message_id,"text":str(data.get("text") or "")}
-                if data.get("entities"):req["entities"]=data["entities"]
-                elif data.get("parse_mode"):req["parse_mode"]=data["parse_mode"]
-                if data.get("reply_markup"):req["reply_markup"]=data["reply_markup"]
-                result=tg("editMessageText",req)
-            elif method=="sendVoice":
-                req={"chat_id":int(chat_id),"message_id":message_id,"caption":str(data.get("caption") or "")}
-                if data.get("caption_entities"):req["caption_entities"]=data["caption_entities"]
-                if data.get("reply_markup"):req["reply_markup"]=data["reply_markup"]
-                result=tg("editMessageCaption",req)
-            else:
-                field={"sendPhoto":"photo","sendVideo":"video","sendAnimation":"animation","sendAudio":"audio","sendDocument":"document"}.get(method)
-                if field:
-                    media={"type":field,"media":str(data.get(field) or "")}
-                    if data.get("caption") is not None:media["caption"]=data["caption"]
-                    if data.get("caption_entities"):media["caption_entities"]=data["caption_entities"]
-                    req={"chat_id":int(chat_id),"message_id":message_id,"media":media}
-                    if data.get("reply_markup"):req["reply_markup"]=data["reply_markup"]
-                    result=tg("editMessageMedia",req)
-                else:
-                    result={"ok":False,"description":"Unsupported preview type."}
-            if result.get("ok") or str(result.get("description") or "").upper()=="MESSAGE_NOT_MODIFIED":
-                _builder_preview_store(uid,pid,chat_id,message_id,method,signature=signature)
-                if not d.get("edit_target"):
-                    refs = _draft_panel_refs_load(uid, pid)
-                    refs["preview"] = {"chat_id": int(chat_id), "message_id": message_id}
-                    _draft_panel_refs_save(uid, pid, refs)
-                return message_id
-
-        # Any stale/wrong-type tracked preview is removed before a replacement
-        # is sent. This guarantees the tracked preview count is never > 1.
-        if record:
-            old_ids=list(record.get("message_ids") or [])
-            if not old_ids and record.get("message_id"): old_ids=[int(record["message_id"])]
-            _delete_builder_preview_messages(record.get("chat_id"), old_ids, uid)
-            BUILDER_PREVIEWS.pop(lock_key,None)
-
-        result=tg(method,data)
-        if not result.get("ok"):
-            print(f"BUILDER PREVIEW ERROR uid={uid} pid={pid}: {result}",flush=True)
-            return None
-        message=result.get("result") or {}
-        message_id=int(message.get("message_id") or 0)
-        if message_id:
-            _builder_preview_store(uid,pid,chat_id,message_id,method,signature=signature)
-            if not d.get("edit_target"):
-                refs = _draft_panel_refs_load(uid, pid)
-                refs["preview"] = {"chat_id": int(chat_id), "message_id": message_id}
-                _draft_panel_refs_save(uid, pid, refs)
-        return message_id
 
 def _destination_resolve_names(d, refresh=False):
     """Resolve missing labels, or refresh every destination when a draft opens."""
@@ -4056,8 +3863,7 @@ def builder(chat_id,mid,d):
         [btn("Buttons",f"p_buttons:{d['id']}",emoji_key="5436275698664759373")],
         [btn("Links",f"p_btn_links:{d['id']}",emoji_key="5375129357373165375")],
         [btn("Save Edit",f"p_edit_save:{d['id']}",emoji_key="5445284980978621387")],
-        [btn("Cancel Edit",f"p_edit_cancel:{d['id']}",emoji_key="5465665476971471368"),
-         btn("Back","post_drafts",emoji_key="5469735272017043817")],
+        [btn("Cancel Edit", f"p_edit_cancel:{pid}"), btn("Back", f"p_edit_back:{pid}")],
     ] if edit_mode else [
         [btn("Name",f"p_name:{d['id']}",emoji_key="5470060791883374114"),
          btn("Title",f"p_title_menu:{d['id']}",emoji_key="5334882760735598374")],
@@ -4387,7 +4193,7 @@ def buttons_menu(chat_id,mid,d):
     rows.append([btn("Back",f"p_open:{d['id']}",emoji_key="5469735272017043817",style="primary")])
     mode_label={"inline":"Inline","ephemeral":"Ephemeral","rich":"Rich / Embedded"}.get(mode,"Inline")
     page_text=_page_text("buttons_menu",**{"Button Rows":len(d.get("button_row_formats") or [1]),"Button Count":len(items)})+"\n\nMode: <b>"+mode_label+"</b>"
-    if mode=="ephemeral":page_text+="\n\nEphemeral replies are visible only to the person who presses a button. This mode works in groups and supergroups; use Inline mode for channels or private chats."
+    if mode=="ephemeral":page_text+="\n\nEphemeral replies are visible only to the person who presses a button. Channel direct messages require Inline mode."
     elif mode=="rich":page_text+="\n\nRich buttons are embedded inside the Rich Message content."
     return edit(chat_id,mid,page_text,rows)
 
@@ -4669,7 +4475,7 @@ def _edit_source_permission(chat_id):
     status=str(details.get("status") or "").lower()
     if status not in {"administrator","creator"}:
         return False,"The bot must be an administrator in the source channel."
-    if status!="creator" and details.get("can_edit_messages") is False:
+    if status!="creator" and not details.get("can_edit_messages"):
         return False,"The bot needs Edit Messages permission in the source channel."
     return True,""
 
@@ -5270,8 +5076,8 @@ def _handle_ephemeral_button_callback(cq):
     chat=message.get("chat") or {}
     chat_id=chat.get("id")
     chat_type=str(chat.get("type") or "")
-    if chat_type not in {"group","supergroup"}:
-        answer(callback_id,"Ephemeral buttons work in groups and supergroups only.",True)
+    if chat.get("is_direct_messages") or chat_type not in {"group","supergroup","private","channel"}:
+        answer(callback_id,"Ephemeral buttons are unavailable in channel direct messages.",True)
         return
     button=_ephemeral_button_action_load(token)
     if not button:
@@ -5317,7 +5123,7 @@ def _handle_ephemeral_button_callback(cq):
         method="sendMessage"
     if markup:
         payload["reply_markup"]={"inline_keyboard":markup}
-    result=tg(method,payload)
+    result=_content_tg(method,payload)
     if not result.get("ok"):
         print(f"EPHEMERAL BUTTON SEND ERROR chat={chat_id} user={(cq.get('from') or {}).get('id')}: {result}",flush=True)
 
@@ -5359,33 +5165,6 @@ def _prompt(uid, flow, step, mid=None, **extra):
     _set_session(uid, data)
 
 def _post_return(uid, chat_id, d, fallback=None, return_cb=None):
-    # The Builder panel is persistent for the entire draft-editing session.
-    # Never delete it to repair preview order: Telegram assigns immutable
-    # message positions, so a preview whose Telegram message type changes
-    # cannot be moved above an existing panel without replacing that panel.
-    # Keep the Builder's message ID stable and refresh the preview in place
-    # whenever Telegram supports it; on incompatible type changes, preserve
-    # the Builder and log the ordering limitation instead of deleting it.
-    record = _builder_preview_record(uid, str(d.get("id") or ""))
-    preview_needs_recreate = True
-    try:
-        preview_method, _ = _builder_preview_payload(d, chat_id)
-        preview_needs_recreate = not (
-            record
-            and int(record.get("chat_id") or 0) == int(chat_id)
-            and str(record.get("method") or "") == str(preview_method)
-        )
-    except Exception as exc:
-        print(f"BUILDER PREVIEW ORDER CHECK ERROR uid={uid}: {exc}", flush=True)
-
-    active = _active_panel_for_chat(chat_id)
-    if preview_needs_recreate and active and int(active[1]):
-        print(
-            f"BUILDER PREVIEW TYPE CHANGED uid={uid} draft={d.get('id')}; "
-            "preserving Builder panel ID; Telegram cannot reorder a recreated preview above it.",
-            flush=True,
-        )
-
     # Explicit navigation from the current action wins over an older session
     # callback. A stale return_cb must never skip one or more Builder pages.
     session_return=str(_session(uid).get("return_cb") or "")
@@ -5838,7 +5617,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         send_payload = {"chat_id": chat_id, "text": converted}
         if custom_entities:
             send_payload["entities"] = custom_entities
-        tg("sendMessage", send_payload)
+        _content_tg("sendMessage", send_payload)
         panel_send(uid, chat_id, _page_text("font_result"), [
             [btn("🔁 Same Font", f"font_style:{style_id}")],
             [btn("Back", "font")],
@@ -5862,7 +5641,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         if ok:
             info=result
             username="@"+str(info["username"]) if info.get("username") else "—"
-            panel_send(uid,chat_id,'<tg-emoji emoji-id="5206607081334906820">✅</tg-emoji> USER ADDED\n\nUsᴇʀɴᴀᴍᴇ  <code>'+_html_escape(username)+'</code>\nUsᴇʀ ID   <code>'+_html_escape(info["telegram_id"])+'</code>\nExᴘɪʀʏ    <code>'+_html_escape(_format_user_datetime(info.get("expires_at")))+ '</code>',[[btn("👤 Open User",f"user_open:{info['telegram_id']}")],[btn("Back","users")]])
+            send(chat_id,'✨ USER ADDED\n\nUsᴇʀɴᴀᴍᴇ  <code>'+_html_escape(username)+'</code>\nUsᴇʀ ID   <code>'+_html_escape(info["telegram_id"])+'</code>\nExᴘɪʀʏ    <code>'+_html_escape(_format_user_datetime(info.get("expires_at"))) + '</code>')
         else:
             panel_send(uid,chat_id,"❌ "+str(result),[[btn("🔁 Try Again","users_add")],[btn("Back","users")]])
         return True
@@ -6449,26 +6228,7 @@ def _edit_delivery_message(info,payload):
         edit_payload={"chat_id":chat_id,"message_id":message_id,"rich_message":copy.deepcopy(data["rich_message"]),
                       "reply_markup":copy.deepcopy(data.get("reply_markup") or {"inline_keyboard":[]})}
         return tg("editMessageText",edit_payload)
-    if str(info.get("method") or "")=="copyMessage":
-        sc=int(info.get("source_chat_id") or 0);sm=int(info.get("source_message_id") or 0)
-        if not sc or not sm:return {"ok":False,"description":"Copied delivery source is missing."}
-        method,data=payload
-        if method=="sendMessage":
-            req={"chat_id":sc,"message_id":sm,"text":str(data.get("text") or "")}
-            if data.get("entities"):req["entities"]=data["entities"]
-            if data.get("reply_markup"):req["reply_markup"]=data["reply_markup"]
-            source=tg("editMessageText",req)
-        else:
-            field={"sendPhoto":"photo","sendVideo":"video","sendAnimation":"animation","sendAudio":"audio","sendVoice":"voice","sendDocument":"document"}.get(method)
-            if not field:return {"ok":False,"description":"Unsupported copied media type."}
-            media={"type":field,"media":str(data.get(field) or "")}
-            if data.get("caption") is not None:media["caption"]=data["caption"]
-            if data.get("caption_entities"):media["caption_entities"]=data["caption_entities"]
-            source=tg("editMessageMedia",{"chat_id":sc,"message_id":sm,"media":media})
-        if not source.get("ok"):return source
-        old=int(info.get("message_id") or 0)
-        if old:tg("deleteMessage",{"chat_id":str(info.get("target") or ""),"message_id":old})
-        return tg("copyMessage",{"chat_id":str(info.get("target") or ""),"from_chat_id":sc,"message_id":sm})
+    # A copied delivery has its own destination ID. Never edit its source or delete it.
     chat_id=str(info.get("target") or "");message_id=int(info.get("message_id") or 0);method,data=payload;data=copy.deepcopy(data)
     if method=="sendMessage":
         req={"chat_id":chat_id,"message_id":message_id,"text":str(data.get("text") or "")}
@@ -6531,7 +6291,7 @@ def _publish_new(uid,d,target,preview_chat_id=None,count_value=None,update_count
     if group_payloads and not has_buttons and not _rich_requested(d):
         last=None
         for method,data in group_payloads:
-            result=tg(method,data)
+            result=_content_tg(method,data)
             if not result.get("ok"):
                 return result
             last=result
@@ -6578,7 +6338,7 @@ def _publish_new(uid,d,target,preview_chat_id=None,count_value=None,update_count
             if item.get("caption") is not None: payload_i["caption"]=str(item.get("caption") or "")
             if item.get("caption_entities"): payload_i["caption_entities"]=item["caption_entities"]
             if item.get("reply_markup"): payload_i["reply_markup"]=item["reply_markup"]
-            result_i=tg(method_i,payload_i)
+            result_i=_content_tg(method_i,payload_i)
             if not result_i.get("ok"): return result_i
             if payload_i.get("reply_markup"):
                 delivered = result_i.get("result") or {}
@@ -6597,7 +6357,7 @@ def _publish_new(uid,d,target,preview_chat_id=None,count_value=None,update_count
         if persist:
             draft_save(d)
         return first_result
-    result=tg(method,data)
+    result=_content_tg(method,data)
     if not result.get("ok"):
         print(f"POST DELIVERY FAILED uid={uid} draft={pid} target={target!r} method={method} error={result.get('description')}", flush=True)
     else:
@@ -6624,8 +6384,8 @@ def _ephemeral_destination_error(target):
     if not info.get("ok"):
         return "Could not verify the destination for Ephemeral Buttons. Use Inline mode or check the bot's group access."
     chat_type=str((info.get("result") or {}).get("type") or "")
-    if chat_type not in {"group","supergroup"}:
-        return "Ephemeral Buttons work only in groups and supergroups. Switch to Inline Buttons for channels or private chats."
+    if (info.get("result") or {}).get("is_direct_messages") or chat_type not in {"group","supergroup","private","channel"}:
+        return "Ephemeral buttons are unavailable in channel direct messages."
     return None
 
 
@@ -6685,9 +6445,12 @@ def _execute_publish_confirmation(uid,chat_id,d):
         if not draft_save(d):
             print(f"POST COUNT/DELIVERY SAVE FAILED uid={uid} draft={d.get('id')}", flush=True)
     _clear_session(uid)
-    if not failures:return builder(chat_id,0,d)
+    if not failures:
+        result = builder(chat_id, 0, d)
+        send(chat_id, f"✨ Published to {len(successes)} destinations.")
+        return result
     summary=f"Delivered to {len(successes)} of {len(targets)} destinations.\n\nFailed:\n"+"\n".join(f"<code>{_html_escape(t)}</code>: {_html_escape(err)}" for t,err in failures)
-    return panel_send(uid,chat_id,summary,[[btn("Back",f"p_open:{d['id']}")]])
+    return send(chat_id, summary)
 
 # ---------------------------------------------------------------------------
 # Callback dispatcher: only B2 root/features exist here.
@@ -6706,6 +6469,45 @@ def _handle_buttons_mode_toggle(uid,chat_id,message_id,data):
 
 
 def callback(cq):
+    message = cq.get("message") or {}
+    uid = int((cq.get("from") or {}).get("id") or 0)
+    chat = message.get("chat") or {}
+    cid = int(chat.get("id") or 0)
+    data = str(cq.get("data") or "")
+    if data.startswith(("ep:", "alarm_", "preview_noop")) or cid != uid or not uid:
+        return _callback_impl(cq)
+    mid = int(message.get("message_id") or 0)
+    active = _active_panel_for_chat(cid)
+    if active and mid and active[1] != mid:
+        answer(cq.get("id"), "This page has expired.", True)
+        return
+    old = getattr(TG_LOCAL, "private_uid", None)
+    TG_LOCAL.private_uid = uid
+    try:
+        if data.startswith("rm:"):
+            if is_admin(uid) and chat.get("type") == "private":
+                replace_media.callback(sys.modules[__name__], uid, mid, data)
+            return
+        if data in {"root", "settings", "ui:exit"}:
+            if is_admin(uid):
+                _cancel_user_feature_workflows(uid, cid)
+            if data == "ui:exit":
+                cq = dict(cq, data=PAGE_PARENTS.get(cid, "root"))
+                data = cq["data"]
+            PAGE_PARENTS.pop(cid, None)
+            if data == "root":
+                DIRECT_PAGES.pop(cid, None)
+        elif data.startswith(("admin_feature:", "settings_feature:")) or data in {"post", "font", "users", "nonuser_message"}:
+            parent = "settings" if (data.startswith("settings_feature:") or
+                "BOT SETTINGS" in str(message.get("text") or "").upper() or
+                DIRECT_PAGES.get(cid) == "BOTSETTINGS") else PAGE_PARENTS.get(cid, "root")
+            PAGE_PARENTS[cid] = parent
+        return _callback_impl(cq)
+    finally:
+        TG_LOCAL.private_uid = old
+
+
+def _callback_impl(cq):
     uid = int((cq.get("from") or {}).get("id") or 0)
     message = cq.get("message") or {}
     cid = int((message.get("chat") or {}).get("id") or 0)
@@ -6731,7 +6533,7 @@ def callback(cq):
             return
     if _addadmin_feature and data.startswith("addadmin_"):
         try:
-            if _addadmin_feature.handle_callback(cq, tg, is_admin, ADMIN_IDS, answer):
+            if _feature_panel_call(_addadmin_feature, "handle_callback", cq, tg, is_admin, ADMIN_IDS, answer):
                 return
         except Exception as addadmin_callback_exc:
             print(f"ADDADMIN CALLBACK ERROR uid={uid}: {addadmin_callback_exc}", flush=True)
@@ -6750,15 +6552,6 @@ def callback(cq):
             answer(cq.get("id"), "Could not process this confirmation.", True)
             return
 
-    # Remove feature result messages too, not just core Builder panels.
-    for _feature in (_forward_feature,):
-        try:
-            if _feature and hasattr(_feature, "cleanup_transients"):
-                _feature_panel_call(_feature, "cleanup_transients", tg, uid)
-        except Exception as _cleanup_exc:
-            print(f"FEATURE TRANSIENT CLEANUP ERROR uid={uid}: {_cleanup_exc}", flush=True)
-    # Remove stale bot prompts/results on every page/navigation callback.
-    _schedule_private_transient_cleanup(cid, uid, keep_ids=[mid])
     # The webhook fast-path answers the callback before this function runs.
     # Do not perform DB/network work before that acknowledgement.
     if data == "preview_noop":
@@ -6881,6 +6674,7 @@ def callback(cq):
         touch_user(uid)
         log_activity(uid, "callback", {"action": data.split(":",1)[0]})
     if data == "settings":
+        _builder_preview_clear(uid)
         settings_menu(uid, cid, mid)
         return
     if data.startswith("settings_feature:"):
@@ -6925,10 +6719,10 @@ def callback(cq):
             drafts_menu(cid, mid, uid)
             return
         if feature_name == "edit":
-            _set_session(uid, {"flow": "edit", "step": "source"})
-            edit(cid, mid, "EDIT POST\n\nForward the original channel post. The bot must be an admin with Edit Messages permission.", [[btn("Cancel Edit", "root", style="danger")]])
+            _open_edit(uid, cid, mid)
             return
         if feature_name == "details":
+            _open_feature(uid, cid, "/details", mid)
             _set_session(uid, {"flow": "details", "step": "select"})
             tg("sendMessage", {"chat_id": cid, "text": "Choose a type, then select a Telegram user, bot, channel or group.", "reply_markup": _details_keyboard()})
             return
@@ -6937,7 +6731,7 @@ def callback(cq):
         # Keep the active panel message ID and edit it in place. Feature-specific
         # prompts are transient; the root panel is not replaced by a callback.
         _clear_session(uid)
-        edit(cid, mid, f"{feature_name.upper()}\n\nFollow the prompt below; use Back to return to the menu.", [[btn("Back", "root")]])
+        _open_feature(uid, cid, command_for_feature, mid)
         fake_message = {
             "message_id": 0,
             "date": int(time.time()),
@@ -6965,13 +6759,8 @@ def callback(cq):
         if not handled:
             panel_send(uid, cid, f"{feature_name.upper()} feature could not be started. Use /{feature_name} or check the service logs.", [[btn("Back", "root")]])
         return
-    # Builder page changes also clear the previous preview so no stale
-    # bot message remains stacked while navigating between pages.
-    if data.startswith("p_") and data != "preview_noop":
-        _builder_preview_clear(uid)
-    # Leaving Post Builder for a root/menu/other feature must remove its preview.
-    # All Builder navigation callbacks are p_* and keep the preview active.
-    if not data.startswith("p_") and data != "preview_noop":
+    # Stay on the same preview across every Builder subpage.
+    if data in {"root", "post", "post_drafts", "font", "post_new", "post_import"}:
         _builder_preview_clear(uid)
     if not (
         data == "p_title_emojis"
@@ -6990,14 +6779,7 @@ def callback(cq):
         if title_panel and int(mid) == int(title_panel):
             pass
         elif active and active[1] != mid:
-            # A stale panel callback is routed to the current panel, but do not
-            # delete any panel here. /commands is the sole panel-replacement
-            # operation and owns old-panel cleanup.
-            print(
-                f"STALE PANEL CALLBACK uid={uid} chat={cid} clicked={mid} active={active[1]}",
-                flush=True,
-            )
-            mid = active[1]
+            return
         else:
             _remember_panel(uid, cid, mid)
         # Only title/button-text editing is allowed to keep a second temporary
@@ -7147,6 +6929,12 @@ def callback(cq):
             _prompt(uid, "post_import", "source", mid=mid, pid=pid)
             edit(cid, mid, "IMPORT INTO THIS POST\n━━━━━━━━━━━━━━━━━━\n\nForward the source post to replace text, media, and supported buttons. Name and destination stay unchanged.", [[btn("Cancel", f"p_open:{pid}", style="danger")]])
         return
+    if data == "post_widget":
+        if is_admin(uid) and uid == cid and (message.get("chat") or {}).get("type") == "private":
+            _prompt(uid, "widget", "html", mid=mid)
+            edit(cid, mid, "HTML WIDGET\n\nSend HTML text or a UTF-8 .html file to create a protected widget here in your private chat.",
+                 [[btn("Back", "post")]])
+        return
     if data == "post_import":
         _prompt(uid, "post_import", "source", mid=mid)
         edit(cid, mid, "IMPORT EXISTING POST\n━━━━━━━━━━━━━━━━━━\n\nForward the original post to import its text, media, and supported buttons.", [[btn("Cancel", "post", style="danger")]])
@@ -7210,7 +6998,7 @@ def callback(cq):
             label=str(d.get("name") or d.get("title") or "Post Template").strip()[:60]
             tid=_template_save(d,uid,label)
             if tid:
-                edit(cid,mid,"TEMPLATE SAVED\n━━━━━━━━━━━━━━━━━━\n\n"+_html_escape(label)+"\n\nThe current draft remains unchanged.",[[btn("Back to Templates",f"p_templates:{pid}")],[btn("Post Builder",f"p_open:{pid}",style="primary")]])
+                send(cid, "✨ Template saved. The current draft remains unchanged.")
             else:
                 edit(cid,mid,"The template could not be saved. Check the database connection.",[[btn("Back",f"p_templates:{pid}")]])
         return
@@ -7634,7 +7422,7 @@ def callback(cq):
                 _post_return(uid,cid,pending,fallback=f"p_open:{pid}")
             else:
                 _clear_session(uid)
-                send(cid,"Draft could not be saved.",[[btn("Back",f"p_open:{pid}",style="primary")]])
+                send(cid,"Draft could not be saved.")
         return
     if data.startswith("p_confirm_action:"):
         pid=data.split(":",1)[1]; d=draft_load(pid,uid)
@@ -7664,13 +7452,16 @@ def callback(cq):
         if d and pending.get("kind")=="publish" and str(pending.get("pid"))==str(pid):
             _execute_publish_confirmation(uid,cid,d)
         return
-    if data.startswith("p_edit_cancel:"):
+    if data.startswith(("p_edit_cancel:", "p_edit_back:")):
         pid=data.split(":",1)[1]; d=draft_load(pid,uid)
         if d:
             with EDIT_DRAFTS_LOCK:
                 EDIT_DRAFTS.pop((int(uid),str(pid)),None)
             _clear_session(uid)
-            send(cid,"Edit cancelled. The original post was not changed.")
+            _builder_preview_clear(uid, pid)
+            _open_edit(uid, cid, mid)
+            if data.startswith("p_edit_cancel:"):
+                send(cid,"Edit cancelled. The original post was not changed.")
         return
     if data.startswith("p_edit_save:"):
         pid=data.split(":",1)[1]; d=draft_load(pid,uid); target=(d or {}).get("edit_target") or {}
@@ -7690,8 +7481,11 @@ def callback(cq):
         entities=_entity_payload(d.get("title_entities") or [])
         media_items=_media_items_get(d)
         target_has_media=bool(target.get("has_media"))
-        if media_items and not target_has_media:
-            send(cid,"Cannot turn an existing text-only channel post into a media post in place. The original post is unchanged; remove the media from this edit or publish a new post.")
+        if len(media_items) > 1 or ((media_items or target_has_media) and len(title) > 1024):
+            send(cid, "A single edit needs one media item and a caption of at most 1,024 characters.")
+            return
+        if _rich_requested(d) and not built:
+            send(cid, "The Rich Message could not be prepared. Your original post is unchanged.")
             return
         if media_items:
             item=media_items[0]
@@ -7753,7 +7547,9 @@ def callback(cq):
             with EDIT_DRAFTS_LOCK:
                 EDIT_DRAFTS.pop((int(uid),str(pid)),None)
             _clear_session(uid)
-            send(cid,"Original post edited successfully." if result.get("ok") else "Original post already has these exact contents; no changes were needed.")
+            _builder_preview_clear(uid, pid)
+            _open_edit(uid, cid, mid)
+            send(cid,"✨ Original post edited successfully." if result.get("ok") else "Original post already has these exact contents; no changes were needed.")
         else:
             # Keep the edit draft and its target so the user can correct/retry;
             # never report success or discard the recovery path after a failed API call.
@@ -7909,8 +7705,9 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False, skip_auto=Fa
                 return tg(method, payload)
         return {"ok": True, "description": "Superseded workflow cleanup"}
 
+    replace_media.clear(uid)
     for feature in (_fake_feature, _scan_feature, _forward_feature, _extract_feature, _anime_feature,
-                    _change_feature, _auto_feature, _ongoing_feature, _allpromo_feature):
+                    _change_feature, _auto_feature, _ongoing_feature, _allpromo_feature, _addadmin_feature):
         if skip_auto and feature is _auto_feature:
             continue
         handler = getattr(feature, "handle_message", None) if feature else None
@@ -7929,14 +7726,77 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False, skip_auto=Fa
             EDIT_DRAFTS.pop(key, None)
 
 
-def process_message(msg):
-    """Dispatch updates without globally deleting arbitrary admin DM messages.
+FEATURE_TITLES = {
+    "/caption": "CAPTION", "/copy_messages": "COPY MESSAGES", "/allpromo": "ALL PROMO",
+    "/extract": "EXTRACT", "/change": "CHANGE", "/auto": "AUTO", "/add_admin": "ADD ADMIN",
+    "/replace_links": "REPLACE LINKS", "/details": "DETAILS", "/anime": "ANIME",
+    "/fake_buttons": "FAKE BUTTONS", "/ongoing": "ONGOING", "/set_ongoing": "ONGOING SETTINGS",
+    "/export": "EXPORT", "/done": "SELECTION",
+}
 
-    Each active feature owns cleanup of the exact input messages it consumed.
-    This prevents ordinary conversations and failed /change inputs from being
-    deleted by a blanket post-handler rule.
-    """
-    return _process_message_impl(msg)
+
+def _open_feature(uid, cid, command, mid=None):
+    title = FEATURE_TITLES[command]
+    rows = [[btn("Cancel", "ui:exit", style="danger")]]
+    if mid:
+        return edit(cid, mid, title, rows, uid=uid)
+    return command_panel_send(uid, cid, title, rows)
+
+
+def _open_edit(uid, cid, mid=None):
+    _set_session(uid, {"flow": "edit", "step": "source"})
+    text = ("EDIT POST\n\nForward the original post directly from its source channel. "
+            "The bot needs Edit Messages permission in that channel.")
+    rows = [[btn("Cancel Edit", "root", style="danger")]]
+    return edit(cid, mid, text, rows, uid=uid) if mid else command_panel_send(uid, cid, text, rows)
+
+
+def _forwarded(msg):
+    return bool(msg.get("forward_origin") or msg.get("forward_from_chat") or msg.get("forward_date"))
+
+
+def _in_workflow(uid):
+    if _session(uid).get("flow"):
+        return True
+    return any(uid in getattr(module, "_STATES", {}) for module in (
+        replace_media, _fake_feature, _scan_feature, _forward_feature, _extract_feature,
+        _anime_feature, _change_feature, _auto_feature, _ongoing_feature,
+        _allpromo_feature, _addadmin_feature) if module)
+
+
+def process_message(msg):
+    uid = int((msg.get("from") or {}).get("id") or 0)
+    chat = msg.get("chat") or {}
+    if not uid or chat.get("type") != "private" or uid != int(chat.get("id") or 0):
+        return _process_message_impl(msg)
+    text = str(msg.get("text") or "").strip()
+    command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text.startswith("/") and not _forwarded(msg) else ""
+    if command in {"/admin", "/owner"} or (command and not is_admin(uid) and command != "/start"):
+        return
+    if command and command not in OWNER_COMMANDS:
+        return
+    before = getattr(TG_LOCAL, "pending_command", None)
+    old = getattr(TG_LOCAL, "private_uid", None)
+    TG_LOCAL.private_uid = uid
+    mid = int(msg.get("message_id") or 0)
+    try:
+        TG_LOCAL.opening_feature = bool(command and command != "/done")
+        if command:
+            TG_LOCAL.pending_command = {"uid": uid, "deferred": {mid} if mid else set()}
+        elif mid and _in_workflow(uid) and not any(
+                uid in getattr(mod, "_STATES", {}) for mod in
+                (_auto_feature, _anime_feature, _ongoing_feature, _forward_feature, _allpromo_feature)):
+            # Source messages still needed by copyMessage stay with their owning workflow.
+            _track_transient(uid, mid)
+        if not command and is_admin(uid) and _session(uid).get("flow") == "widget":
+            return _send_widget(uid, msg)
+        if not command and is_admin(uid) and replace_media.receive(sys.modules[__name__], uid, msg):
+            return
+        return _process_message_impl(msg)
+    finally:
+        TG_LOCAL.opening_feature = False
+        TG_LOCAL.pending_command = before
+        TG_LOCAL.private_uid = old
 
 
 def _process_message_impl(msg):
@@ -7988,11 +7848,9 @@ def _process_message_impl(msg):
     )
     # New slash-command panels must appear before stale prompts are cleaned.
     incoming_text = str(msg.get("text") or "").strip()
-    is_slash_command = incoming_text.startswith("/")
+    is_slash_command = incoming_text.startswith("/") and not _forwarded(msg)
     incoming_command = incoming_text.split(maxsplit=1)[0].split("@", 1)[0].lower() if is_slash_command else ""
-    core_panel_commands = {"/admin", "/start", "/commands", "/settings", "/post", "/font_changer", "/edit", "/alarms", "/reminders", "/export"}
-    if is_private_admin_input and not is_slash_command:
-        _schedule_private_transient_cleanup(cid, uid)
+    core_panel_commands = {"/start", "/commands", "/settings", "/post", "/font_changer", "/edit", "/alarms", "/reminders", "/export"}
     current_state = _session(uid)
     if is_private_admin_input and is_slash_command:
         # Dismiss Details' native request keyboard before cancellation clears its
@@ -8006,19 +7864,22 @@ def _process_message_impl(msg):
         if incoming_command != "/done":
             _cancel_user_feature_workflows(
                 uid, cid,
-                notify=(incoming_command in {"/cancel", "/stop"}),
+                notify=False,
                 skip_auto=(incoming_command == "/auto"),
             )
             current_state = {}
-    # Feature commands replace the previous command screen with their own
-    # prompt. Clear the old panel, but do not create a redundant intro/Back panel.
-    feature_start_commands = {
-        "/caption", "/copy_messages", "/allpromo", "/extract", "/change", "/auto", "/add_admin",
-        "/replace_links", "/details", "/anime", "/fake_buttons",
-        "/ongoing", "/set_ongoing",
-    }
-    if is_private_admin_input and incoming_command in feature_start_commands:
-        command_panel_clear(uid, cid)
+    if is_private_admin_input:
+        if incoming_command == "/replace_media":
+            replace_media.start(sys.modules[__name__], uid)
+            return
+        if incoming_command in {"/cancel", "/stop", "/reset"}:
+            response = command_panel_send(uid, cid, _page_text("admin_root"), root_menu_rows(True))
+            if response.get("ok"):
+                send(cid, "✨ Process reset." if incoming_command == "/reset" else "Process cancelled.")
+            return
+        if incoming_command in FEATURE_TITLES:
+            if not _open_feature(uid, cid, incoming_command).get("ok") and incoming_command != "/done":
+                return
     # /caption is an isolated formatter; route it before other message consumers.
     if is_private_admin_input and (incoming_command == "/caption" or current_state.get("flow") == "caption"):
         try:
@@ -8221,6 +8082,9 @@ def _process_message_impl(msg):
                 except Exception:
                     pass
 
+    if is_private_admin_input and incoming_command == "/done":
+        send(cid, "There is no active selection to finish.")
+        return
     # Delete Telegram share-service notifications for every picker type
     # (users, bots, channels, groups), not the actual /details result cards.
     if msg.get("chat_shared") or msg.get("users_shared"):
@@ -8237,7 +8101,12 @@ def _process_message_impl(msg):
         # Access-denied notices are strictly private-chat only.
         chat_type = str((msg.get("chat") or {}).get("type") or "")
         if chat_type == "private" and uid:
-            _send_nonuser_message(uid)
+            response = _send_nonuser_message(uid)
+            notice = int(((response or {}).get("result") or {}).get("message_id") or 0)
+            if incoming_command == "/start" and notice and response.get("ok"):
+                TG_LOCAL.pending_command = None
+                _track_transient(uid, msg.get("message_id"))
+                _cleanup_private_transient_messages(uid, uid, keep_ids=[notice])
         return
     touch_user(uid, _telegram_user(msg))
     edit_session=_session(uid)
@@ -8518,30 +8387,20 @@ def _process_message_impl(msg):
         return
     text=str(msg.get("text") or "")
     command=text.split(maxsplit=1)[0].split("@",1)[0].lower() if text else ""
-    if command in {"/admin", "/start", "/commands", "/settings", "/post", "/font_changer", "/edit", "/alarms", "/reminders", "/export"}:
+    if command in {"/start", "/commands", "/settings", "/post", "/font_changer", "/edit", "/alarms", "/reminders", "/export"}:
         print(f"PROCESS COMMAND uid={uid} command={command} elapsed={time.monotonic()-started_at:.2f}s", flush=True)
         log_activity(uid, "command", {"command": command}); _clear_session(uid)
-        if command == "/admin" and not is_admin(uid):
-            return
-        if command in {"/admin", "/start", "/commands"}:
+        if command in {"/start", "/commands"}:
             root_admin = is_admin(uid)
             rows = root_menu_rows(root_admin)
             root_text = _page_text("admin_root" if root_admin else "user_root")
             command_panel_send(uid, cid, root_text, rows)
         elif command == "/settings":
-            root_admin = is_admin(uid)
-            rows = root_menu_rows(root_admin)
-            root_text = _page_text("admin_root" if root_admin else "user_root")
-            command_panel_send(uid, cid, root_text, rows)
+            settings_menu(uid, cid)
         elif command == "/post":
-            command_panel_send(uid,cid,_page_text("post_menu"),post_menu_rows())
+            post_menu(cid, uid=uid)
         elif command == "/edit":
-            _set_session(uid,{"flow":"edit","step":"source"})
-            command_panel_send(
-                uid, cid,
-                "EDIT POST\n━━━━━━━━━━━━━━━━━━\n\nForward the original post directly from its source channel. Group posts and copied messages are not supported. The bot must be a channel admin with Edit Messages permission.",
-                [[btn("Cancel Edit", "root", style="danger")]]
-            )
+            _open_edit(uid, cid)
         elif command == "/font_changer":
             command_panel_send(uid,cid,_page_text("font_menu",**{"Font Count":len(FONT_STYLES)}),_font_keyboard(1))
         elif command in {"/alarms", "/reminders"}:
@@ -8551,10 +8410,6 @@ def _process_message_impl(msg):
                 _export_database_data(uid, cid)
             else:
                 tg("sendMessage", {"chat_id": cid, "text": "Only an administrator can use this command."})
-        # Delete the user's slash-command message only after its response/panel
-        # has been sent, so cleanup cannot erase the command before it responds.
-        if is_private_admin_input and int(msg.get("message_id") or 0):
-            _delete_admin_input_async(cid, int(msg["message_id"]))
         return
     session=_session(uid)
     if not session or not session.get("flow") or not session.get("step"): return
@@ -8640,8 +8495,8 @@ def _export_database_data(uid, chat_id):
             with open(temp_path, "rb") as document:
                 response = _tg_session().post(
                     f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument",
-                    data={"chat_id": str(chat_id), "caption": (
-                        f"Database Export\\nDrafts: {len(drafts)} | Reminders: {len(reminders)}"
+                    data={"chat_id": str(chat_id), "parse_mode": "HTML", "caption": (
+                        f"✨ <i>Database Export\nDrafts: {len(drafts)} | Reminders: {len(reminders)}</i>"
                     )},
                     files={"document": ("Post_Export.txt", document, "text/plain")},
                     timeout=(5.0, 60.0),
@@ -9084,7 +8939,8 @@ def post_editor_upload():
     media_id="rmi_"+uuid.uuid4().hex[:16]
     rich_media=list(d.get("rich_media") or [])
     rich_media.append({"id":media_id,"type":media_type,"file_id":file_id,"file_name":filename,"mime_type":mime})
-    d["rich_media"]=rich_media[-30:]
+    # Saved HTML may still reference early uploads. Prune by actual IDs at save time.
+    d["rich_media"]=rich_media
     d["updated_at"]=time.time()
     if not draft_save(d):
         return jsonify(ok=False,error="The uploaded file could not be saved. Check draft storage."),503
@@ -9354,7 +9210,7 @@ async def _dispatch_aiogram_event(kind, event, bot=None):
         update = _prepare_queued_update({kind: payload})
         uid = int((payload.get("from") or {}).get("id") or 0)
         if uid:
-            await _register_user_command_scope(uid, allowed=has_access(uid))
+            await _register_user_command_scope(uid, allowed=is_admin(uid))
         if kind == "callback_query":
             callback_id = payload.get("id")
             if callback_id:
@@ -9399,6 +9255,8 @@ BOT_COMMANDS = [
     ("settings", "Open the Bot settings"),
     ("change", "Change captions and video covers"),
     ("anime", "Repeated posts and updated links"),
+    ("auto", "Process and publish episodes automatically"),
+    ("allpromo", "Broadcast to selected destinations"),
     ("ongoing", "Publish a post with a changing button link"),
     ("post", "Create multiple types of posts"),
     ("edit", "Edit Messages in place"),
@@ -9408,23 +9266,26 @@ BOT_COMMANDS = [
     ("extract", "Messages with selected skips"),
     ("font_changer", "Font Changer"),
     ("replace_links", "Replace usernames in links"),
+    ("replace_media", "Replace media on forwarded channel posts"),
     ("details", "Get Telegram I'D of Users, Bots And Chats"),
     ("export", "Export drafts and reminders as JSON"),
     ("add_admin", "Promote selected users in a channel or group"),
     ("done", "Finish the current selection"),
     ("cancel", "Cancel the active process"),
     ("start", "Open the main menu"),
-    ("admin", "Open administrator tools"),
+    ("commands", "Open the main menu"),
     ("stop", "Stop the active process"),
     ("reset", "Reset the current process"),
     ("set_ongoing", "Configure ongoing destinations and button"),
 ]
 
 
+OWNER_COMMANDS = frozenset("/" + name for name, _ in BOT_COMMANDS)
 _COMMAND_SCOPE_USERS = {}
 
 async def _register_user_command_scope(uid, allowed=True):
     uid = int(uid or 0)
+    allowed = bool(allowed and is_admin(uid))
     if not uid or _AIROGRAM_BOT is None or _COMMAND_SCOPE_USERS.get(uid) == bool(allowed):
         return
     try:
@@ -9454,6 +9315,11 @@ async def _register_bot_commands():
         print(f"BOT COMMAND MENU REGISTRATION ERROR: {exc}", flush=True)
 
 
+async def _widget_query_handler(event):
+    query = event.model_dump(mode="json", by_alias=True, exclude_none=True)
+    await asyncio.to_thread(widget.answer, query, tg, is_admin)
+
+
 def _ensure_aiogram_transport():
     global _AIROGRAM_BOT, _AIROGRAM_DISPATCHER, _AIROGRAM_LOOP, _AIROGRAM_LOOP_THREAD
     with _AIROGRAM_START_LOCK:
@@ -9465,6 +9331,10 @@ def _ensure_aiogram_transport():
         _AIROGRAM_BOT = AiogramBot(token=BOT_TOKEN)
         _AIROGRAM_DISPATCHER = AiogramDispatcher()
         router = AiogramRouter(name="legacy-business-handler-bridge")
+        for kind in ("widget_query", "shared_widget_query"):
+            observer = getattr(router, kind, None)
+            if observer is not None:
+                observer.register(_widget_query_handler)
         router.message.register(_aiogram_message_handler)
         router.channel_post.register(_aiogram_channel_post_handler)
         router.edited_channel_post.register(_aiogram_edited_channel_post_handler)
@@ -9498,6 +9368,11 @@ def webhook():
     if not _ensure_aiogram_transport():
         return "Telegram bot is not configured", 503
 
+    query = data.get("widget_query") or data.get("shared_widget_query")
+    if isinstance(query, dict):
+        widget.answer(query, tg, is_admin)
+        return "OK", 200
+
     # Aiogram validates Telegram's update schema. Do not synchronously wait for
     # Dispatcher.feed_update() here: production logs show that call timing out
     # before any handler starts, causing Telegram to retry updates forever.
@@ -9521,6 +9396,8 @@ def webhook():
 
         legacy_update = _prepare_queued_update({kind: payload})
         uid = int((payload.get("from") or {}).get("id") or 0)
+        if uid and _AIROGRAM_LOOP and _COMMAND_SCOPE_USERS.get(uid) != is_admin(uid):
+            asyncio.run_coroutine_threadsafe(_register_user_command_scope(uid), _AIROGRAM_LOOP)
         # Ephemeral replies have a 15-second eligibility window. Process these
         # callback buttons directly instead of waiting behind the callback queue.
         if kind=="callback_query" and str(payload.get("data") or "").startswith("ep:"):
@@ -9940,7 +9817,7 @@ def start_update_receiver():
         try:
             await _AIROGRAM_DISPATCHER.start_polling(
                 _AIROGRAM_BOT,
-                allowed_updates=["message", "channel_post", "edited_channel_post", "callback_query"],
+                allowed_updates=["message", "channel_post", "edited_channel_post", "callback_query", "widget_query", "shared_widget_query"],
                 handle_signals=False,
             )
         except Exception as exc:

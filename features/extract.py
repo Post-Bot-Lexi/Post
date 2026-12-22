@@ -136,7 +136,7 @@ def _run_extract(tg, uid, state, source_chat_id, first_id, last_id, skip_count, 
                     break
                 is_skip_phase = skip_remaining > 0
                 result = tg("forwardMessage", {
-                    "chat_id": int(destination_id),
+                    "chat_id": int(uid if is_skip_phase else destination_id),
                     "from_chat_id": int(source_chat_id),
                     "message_id": int(message_id),
                     "disable_notification": bool(is_skip_phase),
@@ -150,7 +150,9 @@ def _run_extract(tg, uid, state, source_chat_id, first_id, last_id, skip_count, 
                     break
                 forwarded_mid = int((result.get("result") or {}).get("message_id") or 0)
                 if is_skip_phase:
-                    _delete(tg, destination_id, forwarded_mid)
+                    if not forwarded_mid or not tg("deleteMessage", {"chat_id": int(uid), "message_id": forwarded_mid}).get("ok"):
+                        failed += 1
+                        break
                     skipped += 1
                     skip_remaining -= 1
                     if skip_remaining == 0:
@@ -194,7 +196,7 @@ def _run_extract(tg, uid, state, source_chat_id, first_id, last_id, skip_count, 
         )
         if reports:
             summary += "\n\n" + "\n".join(reports)
-        _prompt(tg, uid, summary)
+        _prompt(tg, uid, ("✨ " if not cancelled and not failed_total else "") + summary)
         if progress_mid:
             _delete(tg, uid, progress_mid)
 

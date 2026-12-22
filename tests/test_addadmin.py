@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock, patch
 from features import addadmin
-import mtproto_admin
+from core import mtproto_admin
 
 
 class AddAdminTests(unittest.TestCase):
@@ -34,7 +34,7 @@ class AddAdminTests(unittest.TestCase):
 
     def test_mtproto_receives_names_not_ids(self):
         state = {"chat_id": -100123, "user_ids": ["alpha_user", "beta_user"], "bot_ids": ["bot_user"]}
-        with patch("mtproto_admin.promote_accounts", return_value=["@alpha_user promoted"]) as promote:
+        with patch("core.mtproto_admin.promote_accounts", return_value=["@alpha_user promoted"]) as promote:
             addadmin._promote_all(55, Mock(), state)
             promote.assert_called_once_with(chat_id=-100123, target_names=["alpha_user", "beta_user", "bot_user"], bot_names={"bot_user"}, user_refs={})
 
@@ -120,7 +120,7 @@ class AddAdminTests(unittest.TestCase):
                 {"chat_id": -100456, "chat_title": "Community"},
             ],
         }
-        with patch("mtproto_admin.promote_accounts", side_effect=[
+        with patch("core.mtproto_admin.promote_accounts", side_effect=[
             ["@alpha_user promoted"], ["@alpha_user already an administrator"],
         ]) as promote:
             results = addadmin._promote_all(57, Mock(), state)

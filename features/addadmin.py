@@ -231,7 +231,7 @@ def _promote_all(uid, tg, state, report_callback=None):
     # Promotion is exclusively performed through the logged-in MTProto account.
     # No Bot API promotion fallback is attempted.
     try:
-        from mtproto_admin import promote_accounts
+        from core.mtproto_admin import promote_accounts
     except Exception as exc:
         return ["MTProto promotion module is unavailable: {}".format(str(exc)[:180])]
     targets = list(dict.fromkeys((state.get("user_ids") or []) + (state.get("bot_ids") or [])))
@@ -459,7 +459,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             print(f"ADDADMIN PROCESSING PROMPT uid={uid} sent={bool((processing or {}).get('ok'))} error={str((processing or {}).get('description') or '')[:220]}", flush=True)
             try:
                 print(f"ADDADMIN PROMOTION START uid={uid} users={len(state.get('user_ids') or [])} bots={len(state.get('bot_ids') or [])} destinations={len(state.get('chat_targets') or [])}", flush=True)
-                results = _promote_all(uid, tg, state, lambda report: _send_reports(tg, uid, [report]))
+                results = _promote_all(uid, tg, state)
             except Exception as exc:
                 results = ["Promotion process stopped: {}".format(str(exc)[:220])]
                 print(f"ADDADMIN PROMOTION ERROR uid={uid}: {exc}", flush=True)
@@ -492,9 +492,10 @@ def handle_callback(cq, tg, is_admin, admin_ids, answer_callback):
             return True
         answer_callback(cq.get("id"), "Promotion started.")
         _send(tg, uid, "Processing administrator promotions...")
-        try: results = _promote_all(uid, tg, state, lambda report: _send_reports(tg, uid, [report]))
+        try: results = _promote_all(uid, tg, state)
         except Exception as exc: results = ["Promotion process stopped: {}".format(str(exc)[:220])]
         _state_pop(uid)
+        _send_reports(tg, uid, results)
         try: tg("editMessageReplyMarkup", {"chat_id": message_chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []}})
         except Exception: pass
         return True

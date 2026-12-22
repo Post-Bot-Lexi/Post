@@ -198,12 +198,13 @@ def _run_delivery(tg, uid, state, source_mid, destinations, source_markup):
         )
         if len(failed) > 20:
             report += "\nAdditional failures: {}".format(len(failed) - 20)
-    if cancelled and index < total:
-        report += "\nNot attempted: {}".format(total - index)
+    if cancelled and delivered + len(failed) < total:
+        report += "\nNot attempted: {}".format(total - delivered - len(failed))
     with _LOCK:
         if _STATES.get(int(uid)) is state:
             state["step"] = "finished"
-    _panel(tg, uid, state, report, [[{"text": _small_caps("Close"), "callback_data": "allpromo:close"}]])
+    _panel(tg, uid, state, "Review your delivery report below.", [[{"text": _small_caps("Close"), "callback_data": "allpromo:close"}]])
+    _prompt(tg, uid, state, ("✨ " if not failed and not cancelled else "") + report)
     # Keep the original message if any destination failed or the job was cancelled,
     # so the admin can safely inspect it and manually retry only the failed targets.
     if not failed and not cancelled and delivered == total:

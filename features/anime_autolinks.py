@@ -54,7 +54,57 @@ def _message_urls(message):
         url = getattr(entity, "url", None)
         if url:
             urls.append(str(url))
+    for row in getattr(message, "buttons", None) or []:
+        urls.extend(str(b.url) for b in row if getattr(b, "url", None))
     return urls
+
+
+def helper_link(url):
+    match = re.fullmatch(r"(?:https?://)?(?:www\.)?t\.me/([a-zA-Z0-9_]+)\?start=([a-zA-Z0-9_-]{1,64})", url, re.I)
+    if match:
+        for name in HELPER_BOTS:
+            if match[1].lower() == name.lower():
+                return name, f"https://t.me/{name}?start={match[2]}"
+    return None
+
+
+def _verified_payloads(allocation, metadata, messages):
+    """Strict /auto matching. Neither helper response order nor URL payloads imply an episode."""
+    from features import auto
+    expected = {}
+    for bot, ids in allocation.items():
+        for mid in ids:
+            caption = metadata[mid]
+            episode, quality = auto._episode_number(caption), auto._quality(caption)
+            key = (bot, episode, quality)
+            if not episode or quality not in auto._EXPECTED_QUALITIES or key in expected:
+                raise RuntimeError("The processed video does not have a unique episode and quality.")
+            expected[key] = mid, auto._season_number(caption)
+    verified = []
+    seen = set()
+    for message in messages:
+        raw = set(_message_urls(message))
+        links = {helper_link(url) for url in raw if "?start=" in url.lower()}
+        if not links:
+            continue
+        if len(links) != 1 or None in links:
+            raise RuntimeError("Ambiguous or unapproved File Bot URL.")
+        bot, url = links.pop()
+        text = re.sub(r"(?:https?://|tg://|(?:www\.)?t\.me/)[^\s<>]+", "", _message_text(message), flags=re.I)
+        episode, quality = auto._episode_number(text), auto._quality(text)
+        item = expected.pop((bot, episode, quality), None)
+        if item is None or url in seen:
+            raise RuntimeError("Unmatched or duplicate File Bot post. Each link needs an episode and quality.")
+        source_id, season = item
+        supplied = auto._season_number(text)
+        if supplied is not None and season is not None and season != supplied:
+            raise RuntimeError("File Bot season differs from the source video.")
+        seen.add(url)
+        verified.append({"message_id": int(message.id), "source_id": source_id, "episode": episode,
+                         "quality": quality, "url": url, "text": _message_text(message)})
+    if expected:
+        raise RuntimeError(f"{len(expected)} processed videos have no verified links.")
+    return verified
 
 
 def _generated_link_text(link_message, source_message):
@@ -316,15 +366,17 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
                 if not button:
                     last_error = RuntimeError(f"{bot}: Generate Links button missing")
                     continue
-                await button.click()
-                ready.append((bot, expected, sent_at))
-                status_callback(f"{bot}: confirmed {expected}/{expected}; generation started.")
                 break
             except Exception as exc:
                 last_error = exc
                 log.exception("Helper bot %s retry %s failed", bot, attempt + 1)
         else:
             raise RuntimeError(f"Failed to collect exact count from {bot}: {last_error}")
+
+        # A timeout after the click may already have started generation.
+        await button.click()
+        ready.append((bot, expected, sent_at))
+        status_callback(f"{bot}: confirmed {expected}/{expected}; generation started.")
 
     expected_total = sum(count for _, count, _ in ready)
     status_callback(f"All helper bots accepted {expected_total} messages; waiting for generation.")
@@ -339,6 +391,18 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
     received_by_bot = {bot: 0 for bot, _, _ in ready}
     assigned_index = {bot: 0 for bot, _, _ in ready}
     expected_by_bot = {bot: expected for bot, expected, _ in ready}
+    if exact_ids is not None:
+        outputs = [m async for m in client.iter_messages(
+            links_channel, min_id=before_id, max_id=output_last_id + 1, reverse=True)]
+        batch = _verified_payloads(allocation, source_metadata, outputs)
+        ids = sorted({item["message_id"] for item in batch})
+        if len(ids) != expected_total:
+            raise RuntimeError("Duplicate or missing generated message IDs.")
+        if callable(payload_callback):
+            for item in batch:
+                payload_callback(item)
+            batch = []
+        return links_channel, ids[0], ids[-1], links_channel, ids, batch
     if output_last_id > before_id:
         async for link_message in client.iter_messages(
             links_channel, min_id=before_id, max_id=output_last_id + 1, reverse=True

@@ -150,7 +150,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if _STATES.get(uid) is not state or state.get("cancelled"):
             return True
         # Keep the original channel locator, not the forwarded copy's DM message_id.
-        state["messages"].append(source)
+        if source not in state["messages"]:
+            state["messages"].append(source)
         _schedule_confirmation(tg, uid, state)
         count = len(state["messages"])
     # The forwarded DM copy has served its purpose: only the original channel
@@ -222,7 +223,7 @@ def handle_callback(cq, tg, is_admin, admin_ids):
             result = tg("editMessageReplyMarkup", payload)
         except Exception as exc:
             result = {"ok": False, "description": str(exc)}
-        if result.get("ok"):
+        if result.get("ok") or "message is not modified" in str(result.get("description") or "").lower():
             succeeded += 1
         else:
             reason = str(result.get("description") or "Telegram rejected the edit")[:180]
@@ -232,7 +233,7 @@ def handle_callback(cq, tg, is_admin, admin_ids):
     if failed:
         summary += "\n\nCould not edit these posts (check that the bot is an admin with Edit Messages permission):\n" + "\n".join(failed[:5])
     tg("editMessageText", {
-        "chat_id": chat_id, "message_id": mid, "text": summary,
+        "chat_id": chat_id, "message_id": mid, "text": summary, "_ui_success": not failed,
         "reply_markup": {"inline_keyboard": []},
     })
     return True

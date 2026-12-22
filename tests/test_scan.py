@@ -6,6 +6,20 @@ from features import scan
 
 
 class ScanRewriteTests(unittest.TestCase):
+    def test_restart_timer_cannot_affect_a_later_scan(self):
+        from core.mongo_storage import _MemoryCollection
+        now = time.time()
+        db = {"scan_tasks": _MemoryCollection(), "scam_tasks": _MemoryCollection()}
+        db["scan_tasks"].insert_one({"uid": 11, "created_at": now, "expires_at": now + 600,
+            "step": "done", "next_retry_at": now + 60, "records": [{"failed": True}]})
+        with patch.object(scan, "_STATES", {}), patch.object(scan, "_STORAGE", None), \
+                patch.object(scan.threading, "Timer") as clock, patch.object(scan, "_persist") as persist:
+            scan.set_storage(db)
+            args = clock.call_args.kwargs["args"]
+            scan._STATES[11] = {"created_at": now + 1, "step": "done"}
+            scan._retry_failed(*args)
+            persist.assert_not_called()
+
     def test_scans_text_links_hidden_links_and_inline_button_urls(self):
         message = {
             "text": "https://t.me/AlphaBot?start=one",

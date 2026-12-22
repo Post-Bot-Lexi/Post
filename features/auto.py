@@ -6,6 +6,7 @@ The module deliberately reuses the live /caption, /change and /anime engines.
 import asyncio
 import copy
 import os
+import tempfile
 import re
 import secrets
 import threading
@@ -110,12 +111,16 @@ def _save_job(job, **changes):
     try:
         payload = dict(job)
         payload.pop("_id", None)
-        jobs.update_one(
-            {"_id": str(job["job_id"])},
-            {"$set": payload},
-            upsert=True,
-        )
-        return True
+        # A stale worker must never resurrect a cancelled or deleted job.
+        if not payload.get("cancel_requested"):
+            payload.pop("cancel_requested", None)
+        key = {"_id": str(job["job_id"]), "uid": int(job["uid"])}
+        if job.get("step") == "first" and not job.get("_id"):
+            jobs.insert_one({**payload, **key})
+            job["_id"] = key["_id"]
+            return True
+        result = jobs.update_one({**key, "status": "active"}, {"$set": payload})
+        return result.matched_count == 1
     except Exception as exc:
         print(f"AUTO JOB SAVE ERROR job={job.get('job_id')}: {exc}", flush=True)
         return False
@@ -136,7 +141,7 @@ def _load_job(uid):
             _STATES[int(uid)] = str(job.get("job_id") or job.get("_id"))
             return job
     except Exception as exc:
-        print(f"AUTO JOB LOAD ERROR uid={uid}: {exc}", flush=True)
+        raise RuntimeError("Temporary job state could not be read.") from exc
     return None
 
 
@@ -162,28 +167,36 @@ def _put_item(job_id, key, payload):
 def _get_item(job_id, key):
     _, items = _collections()
     if items is None:
-        return None
-    try:
-        return items.find_one({"_id": str(key), "job_id": str(job_id)})
-    except Exception as exc:
-        print(f"AUTO TEMP ITEM READ ERROR job={job_id} key={key}: {exc}", flush=True)
-        return None
+        raise RuntimeError("Temporary storage unavailable.")
+    return items.find_one({"_id": str(key), "job_id": str(job_id)})
 
 
 def _iter_items(job_id, query=None, sort=None):
     _, items = _collections()
     if items is None:
-        return
-    criteria = {"job_id": str(job_id)}
-    criteria.update(query or {})
+        raise RuntimeError("Temporary storage unavailable.")
+    cursor = items.find({**(query or {}), "job_id": str(job_id)})
+    yield from (cursor.sort(sort) if sort else cursor)
+
+
+def _claim(job, key, kind):
+    """Reserve the unique Mongo key before any non-idempotent Telegram call."""
+    _, items = _collections()
+    if items is None:
+        raise RuntimeError("Temporary storage unavailable.")
+    job_id = str(job["job_id"])
     try:
-        cursor = items.find(criteria)
-        if sort:
-            cursor = cursor.sort(sort)
-        for record in cursor:
-            yield record
+        items.insert_one({"_id": str(key), "kind": "pending", "job_id": job_id,
+                          "operation": kind, "updated_at": datetime.now(timezone.utc)})
+        return True
     except Exception as exc:
-        print(f"AUTO TEMP ITEM QUERY ERROR job={job_id}: {exc}", flush=True)
+        saved = _get_item(job_id, key)
+        if saved and saved.get("kind") == kind:
+            if kind == "processed" and saved.get("destination_message_id"):
+                return False
+            if kind == "delivery" and saved.get("sent") and saved.get("message_id"):
+                return False
+        raise _AutoUncertainDelivery("Delivery unverified. Check Telegram before restarting.") from exc
 
 
 def _find_items(job_id, query=None, sort=None):
@@ -192,20 +205,23 @@ def _find_items(job_id, query=None, sort=None):
 
 def _cleanup_job(uid, job_id):
     jobs, items = _collections()
-    if jobs is not None:
-        try:
-            jobs.delete_one({"_id": str(job_id), "uid": int(uid)})
-        except Exception as exc:
-            print(f"AUTO TEMP JOB DELETE ERROR job={job_id}: {exc}", flush=True)
-    if items is not None:
-        try:
-            items.delete_many({"job_id": str(job_id)})
-        except Exception as exc:
-            print(f"AUTO TEMP ITEMS DELETE ERROR job={job_id}: {exc}", flush=True)
+    if jobs is None or items is None:
+        return False
+    key = {"_id": str(job_id), "uid": int(uid)}
+    try:
+        if not jobs.update_one(key, {"$set": {"status": "cleanup_pending"}}).matched_count:
+            return False
+        items.delete_many({"job_id": str(job_id)})
+        if items.find_one({"job_id": str(job_id)}) or not jobs.delete_one(key).deleted_count:
+            return False
+    except Exception as exc:
+        print(f"AUTO TEMP CLEANUP PENDING job={job_id}: {exc}", flush=True)
+        return False
     with _LOCK:
         if _STATES.get(int(uid)) == str(job_id):
             _STATES.pop(int(uid), None)
         _CANCEL_REQUESTED.discard(int(uid))
+    return True
 
 
 def _check_cancel(uid):
@@ -231,20 +247,11 @@ def _message_text(message):
 
 def _episode_number(value):
     text = _normalise(value)
-    found = anime._bulk_detect_episode(text)
-    if found is not None:
-        return int(found)
-    patterns = (
-        r"\b(?:episode|ep)\s*(?:number|no\.?)?\s*[:#._ -]*0*(\d{1,4})\b",
-        r"\bs\d{1,3}\s*e\s*0*(\d{1,4})\b",
-    )
-    for pattern in patterns:
-        matches = {int(match.group(1)) for match in re.finditer(pattern, text, re.I)}
-        if len(matches) == 1:
-            return next(iter(matches))
-        if len(matches) > 1:
-            return None
-    return None
+    matches = {int(m.group(1)) for m in re.finditer(
+        r"\b(?:(?:episode|ep)\s*(?:number|no\.?)?\s*[:#._ -]*|s\d{1,3}\s*e\s*)0*(\d{1,4})\b", text)}
+    if matches:
+        return next(iter(matches)) if len(matches) == 1 else None
+    return anime._bulk_detect_episode(text)
 
 
 def _episode_display(value, episode):
@@ -263,15 +270,12 @@ def _episode_display(value, episode):
 
 def _quality(value):
     raw = _plain_font(value)
-    # Inspect the actual labelled line before normalising whitespace. The
-    # Audio field may legitimately contain "HD" and must not become 720p.
-    fields = re.findall(
-        r"(?im)^\s*quality\s*[:：=\-]\s*([^\r\n|]+)",
-        raw,
-    )
+    fields = re.findall(r"(?im)^[^\w\n]*quality[ \t]*[:=\-][ \t]*([^\r\n]*)", raw)
     if len(fields) > 1:
         return None
-    candidates = _normalise(fields[0]) if fields else _normalise(raw)
+    candidates = _normalise(fields[0] if fields else raw)
+    candidates = re.sub(r"\bfull\s*hd\b", "fhd", candidates)
+    candidates = re.sub(r"\bultra\s*hd\b", "uhd", candidates)
     patterns = [
         (r"(?<![a-z0-9])(?:2160p|4k)(?![a-z0-9])", "4k"),
         (r"(?<![a-z0-9])1080p(?![a-z0-9])", "1080"),
@@ -312,7 +316,10 @@ def _anime_name(value):
         line = re.sub(r"^[\s>‣▸▶➤•▪]+", "", line).strip()
         if not line or re.fullmatch(r"[─━—–_=·.\s]+", line):
             continue
+        line = re.sub(r"^[^\w]+", "", line)
         normal = _normalise(line)
+        if re.search(r"(?i)\.(?:mkv|mp4|webm|avi)$|\bs\d+e\d+\b|(?:480|720|1080|2160)p\b|https?://", normal):
+            continue
         if re.match(
             r"^(season|episode|ep\b|audio\b|quality\b|status\b|release\b|genres?\b|studio\b|duration\b|presented\b)",
             normal,
@@ -320,6 +327,7 @@ def _anime_name(value):
             continue
         if re.match(r"^(?:#?official|hindi|japanese|english)\b", normal):
             continue
+        line = re.sub(r"^(?:anime(?: name)?|title|name)\s*[:=-]\s*", "", line, flags=re.I)
         line = re.split(r"\s+[|｜]\s+", line, maxsplit=1)[0].strip()
         return line[:180]
     return ""
@@ -332,7 +340,7 @@ def _analyse_message(message, source_id):
     episode = _episode_number(raw)
     quality = _quality(raw)
     season = _season_number(raw)
-    title = _anime_name(raw)
+    title = _anime_name(_message_text(message))
     minimal = {
         "message_id": int(source_id),
         "_change_source_message_id": int(source_id),
@@ -425,6 +433,13 @@ def _validate_source_metadata(job, analysed):
     end = int(job.get("last_episode") or episode)
     if episode < start or episode > end:
         return "Episode {} is outside the selected range {}–{}.".format(episode, start, end)
+    count = int((job.get("parsed_details") or {}).get("episodes") or 0)
+    if count and (end - start + 1 > count or (start == 1 and episode > count)):
+        return "Episode range exceeds the Season Details count."
+    video = analysed["message"].get("video") or {}
+    short = min(int(video.get("width") or 0), int(video.get("height") or 0))
+    if short in {480, 720, 1080, 2160} and str(short) != quality:
+        return "Video resolution disagrees with its quality label."
     expected_season = int((job.get("parsed_details") or {}).get("season") or 0)
     actual_season = analysed.get("season")
     if actual_season is not None and expected_season and int(actual_season) != expected_season:
@@ -537,7 +552,9 @@ def _caption_artifacts(job):
     season_text, season_entities = _html_to_entities(season_html)
     if len(change_text) > 1024:
         raise RuntimeError("The generated /change caption exceeds Telegram's 1024-character video caption limit.")
-    if len(anime_text) > 4096 or len(episode_text) > 4096:
+    if len(anime_text) > 1024:
+        raise RuntimeError("Generated episode photo caption exceeds 1,024 characters.")
+    if len(episode_text) > 4096:
         raise RuntimeError("A generated /anime text format exceeds Telegram's 4096-character message limit.")
     return {
         "change_caption": change_text,
@@ -564,7 +581,15 @@ def _admin_ok(msg, is_admin, admin_ids):
 
 def _panel(tg, job, text, rows=None):
     uid = int(job["uid"])
-    markup = {"inline_keyboard": rows or []}
+    if not rows and not text.startswith("AUTO · "):
+        return tg("sendMessage", {"chat_id": uid, "text": str(text)[:3900]})
+    if not rows:
+        rows = [[{"text": "Cancel", "callback_data": "auto:cancel"}]]
+    rows = copy.deepcopy(rows)
+    for row in rows:
+        for button in row:
+            button["callback_data"] += ":" + job["job_id"]
+    markup = {"inline_keyboard": rows}
     panel_id = int(job.get("panel_message_id") or 0)
     payload = {
         "chat_id": uid,
@@ -574,7 +599,15 @@ def _panel(tg, job, text, rows=None):
     }
     if panel_id:
         result = tg("editMessageText", dict(payload, message_id=panel_id))
-        if result.get("ok"):
+        if result.get("ok") and isinstance(result.get("result"), dict):
+            actual = int(result["result"].get("message_id") or panel_id)
+            if actual != panel_id:
+                job["panel_message_id"] = actual
+                _save_job(job)
+        error = str(result.get("description") or "").lower()
+        if result.get("ok") or "message is not modified" in error:
+            return result
+        if "message to edit not found" not in error:
             return result
     result = tg("sendMessage", payload)
     if result.get("ok"):
@@ -585,12 +618,52 @@ def _panel(tg, job, text, rows=None):
     return result
 
 
+def _finish_panel(tg, job, notice):
+    # Retire job-specific callback tokens and keep a usable navigation button.
+    uid, mid = int(job["uid"]), int(job.get("panel_message_id") or 0)
+    if mid:
+        tg("editMessageText", {"chat_id": uid, "message_id": mid,
+            "text": "AUTO\n\nSend /auto to start another job.",
+            "reply_markup": {"inline_keyboard": [[{"text": "Back", "callback_data": "ui:exit"}]]}})
+    tg("sendMessage", {"chat_id": uid, "text": notice})
+
+
 def _delete_input(tg, uid, message_id):
     if message_id:
         try:
             tg("deleteMessage", {"chat_id": int(uid), "message_id": int(message_id)})
         except Exception:
             pass
+
+
+def _photo_cover(tg, uid, msg, cover_id):
+    if msg.get("photo"):
+        return cover_id
+    # Telegram cannot reuse a Document file_id as a Photo.
+    from PIL import Image, ImageOps
+    token = os.environ.get("BOT_TOKEN", "").strip()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "cover")
+        change._download_cover(token, cover_id, path)
+        with Image.open(path) as image:
+            if image.width * image.height > 25000000:
+                raise ValueError("Cover image is too large. Send a Telegram photo.")
+            photo = ImageOps.exif_transpose(image).convert("RGB")
+            photo.thumbnail((4096, 4096))
+            photo.save(path + ".jpg", "JPEG", quality=95)
+        with open(path + ".jpg", "rb") as file:
+            response = change._telegram_http_post(
+                change.API.format(token) + "/sendPhoto",
+                data={"chat_id": uid, "disable_notification": "true"},
+                files={"photo": file}, timeout=(5, 45)).json()
+    sent = response.get("result") or {}
+    try:
+        photo_id = change._cover_id({"photo": sent.get("photo")})
+        if not photo_id:
+            raise RuntimeError("Telegram did not return a reusable photo.")
+        return photo_id
+    finally:
+        _delete_input(tg, uid, sent.get("message_id"))
 
 
 def _validate_configuration(tg):
@@ -746,6 +819,9 @@ def _scan_range(tg, job):
         return False
     if last_episode < first_episode:
         raise RuntimeError("Last Episode number is smaller than First Episode number.")
+    total = int((job.get("parsed_details") or {}).get("episodes") or 0)
+    if total and last_episode - first_episode + 1 > total:
+        raise RuntimeError("The selected range exceeds the episode count in the Season Details.")
     if last_episode - first_episode + 1 > 10000:
         raise RuntimeError("The detected episode count is too large.")
     job["first_episode"] = first_episode
@@ -875,7 +951,7 @@ def _run_change(tg, job):
             source_id = int(source_item["source_id"])
             missing_destinations = [
                 int(destination) for destination in destinations
-                if not _get_item(job["job_id"], _processed_key(job["job_id"], source_id, destination))
+                if _claim(job, _processed_key(job["job_id"], source_id, destination), "processed")
             ]
             if not missing_destinations:
                 continue
@@ -894,7 +970,6 @@ def _run_change(tg, job):
 
             checkpoint_failed = {"value": False}
             def delivered(destination, original_id, output_id, delivered_stage):
-                _check_cancel(uid)
                 if not _mark_processed(job, destination, original_id, output_id, quality):
                     checkpoint_failed["value"] = True
                     raise RuntimeError("MongoDB could not checkpoint a delivered /change output.")
@@ -927,10 +1002,10 @@ def _run_change(tg, job):
                 return False
             remaining = [
                 destination for destination in missing_destinations
-                if not _get_item(job["job_id"], _processed_key(job["job_id"], source_id, destination))
+                if not (_get_item(job["job_id"], _processed_key(job["job_id"], source_id, destination)) or {}).get("destination_message_id")
             ]
             if remaining:
-                raise RuntimeError(
+                raise _AutoUncertainDelivery(
                     "Episode {} {} processing did not complete for destination(s) {}.\n{}".format(
                         episode, quality, ", ".join(map(str, remaining)), str(report)[:1200]
                     )
@@ -969,46 +1044,50 @@ def _processed_ids_for_filebots(job, source_destination):
 
 
 def _map_filebot_payloads(job, expected_total):
-    payload_count = 0
-    seen = set()
-    for record in _iter_items(job["job_id"], {"kind": "filebot"}):
-        payload_count += 1
-        payload = record.get("payload") or {}
-        for url, metadata in anime._bulk_extract_links(payload):
-            episode = anime._bulk_detect_episode(metadata)
-            quality = anime._bulk_detect_quality(metadata)
-            if episode is None or quality not in _EXPECTED_QUALITIES:
-                continue
-            if episode < int(job["first_episode"]) or episode > int(job["last_episode"]):
-                continue
-            key = "{}:link:{}:{}".format(job["job_id"], int(episode), str(quality))
-            previous = _get_item(job["job_id"], key)
-            if previous and str(previous.get("url") or "") != str(url):
-                raise RuntimeError("Conflicting File Bot links detected for Episode {} {}.".format(episode, quality))
-            if not _put_item(
-                job["job_id"], key,
-                {
-                    "kind": "link",
-                    "episode": int(episode),
-                    "quality": str(quality),
-                    "quality_order": _QUALITY_ORDER[str(quality)],
-                    "url": str(url),
-                    "filebot_message_id": int(payload.get("message_id") or 0),
-                },
-            ):
-                raise RuntimeError("Could not save a temporary File Bot link.")
-            seen.add((int(episode), str(quality)))
-    expected = {
-        (episode, quality)
-        for episode in range(int(job["first_episode"]), int(job["last_episode"]) + 1)
-        for quality in _EXPECTED_QUALITIES
-    }
-    if payload_count != int(expected_total):
-        raise RuntimeError("File Bot returned {}/{} link messages.".format(payload_count, expected_total))
-    missing = sorted(expected - seen)
-    if missing:
-        preview = ", ".join("Episode {} {}".format(ep, quality) for ep, quality in missing[:30])
-        raise RuntimeError("File Bot links could not be mapped exactly. Missing: " + preview)
+    from features.anime_autolinks import helper_link
+    job_id = job["job_id"]
+    destination = int(job["configuration"]["change_destinations"][0])
+    expected = {int(item["destination_message_id"]): (int(item["episode"]), str(item["quality"]))
+                for item in _iter_items(job_id, {"kind": "processed", "destination_id": destination})}
+    pairs = {(n, q) for n in range(int(job["first_episode"]), int(job["last_episode"]) + 1)
+             for q in _EXPECTED_QUALITIES}
+    if len(expected) != expected_total or set(expected.values()) != pairs or len(pairs) != expected_total:
+        raise RuntimeError("Processed video IDs are incomplete or duplicated.")
+    links = {}
+    for record in _iter_items(job_id, {"kind": "filebot"}):
+        data = record["payload"]
+        episode, quality = int(data["episode"]), str(data["quality"])
+        url = data["url"]
+        if (not helper_link(url) or url in links or
+                expected.pop(int(data["source_id"]), None) != (episode, quality)):
+            raise RuntimeError("File Bot link does not match a unique processed source.")
+        links[url] = (episode, quality, int(data["message_id"]))
+    if expected:
+        raise RuntimeError("Missing verified File Bot links.")
+    for url, (episode, quality, mid) in links.items():
+        if not _put_item(job_id, f"{job_id}:link:{episode}:{quality}", {
+            "kind": "link", "episode": episode, "quality": quality, "url": url,
+            "quality_order": _QUALITY_ORDER[quality], "filebot_message_id": mid,
+        }):
+            raise RuntimeError("Could not save verified links.")
+    return True
+
+
+def _claim_filebots(job, destination, count):
+    # Only the worker that owns the transition may talk to the helper bots.
+    jobs, _ = _collections()
+    if jobs is None:
+        raise RuntimeError("File Bot checkpoint storage is unavailable.")
+    changes = {"step": "filebots_started", "filebot_source_chat": destination,
+               "filebot_expected": count, "updated_at": datetime.now(timezone.utc)}
+    result = jobs.update_one(
+        {"_id": str(job["job_id"]), "uid": int(job["uid"]), "status": "active",
+         "step": "filebots_ready", "cancel_requested": {"$ne": True}},
+        {"$set": changes},
+    )
+    if result.matched_count != 1:
+        return False
+    job.update(changes)
     return True
 
 
@@ -1018,11 +1097,8 @@ def _run_filebots(tg, job):
     source_destination = int((job.get("configuration") or {}).get("change_destinations", [0])[0])
     message_ids = _processed_ids_for_filebots(job, source_destination)
     expected = len(message_ids)
-    job["step"] = "filebots_started"
-    job["filebot_source_chat"] = source_destination
-    job["filebot_expected"] = expected
-    if not _save_job(job):
-        raise RuntimeError("Could not checkpoint File Bot start; generation was not started.")
+    if not _claim_filebots(job, source_destination, expected):
+        return False
     _panel(tg, job, "AUTO · FILE BOTS\nSending {} exact processed message IDs to the existing five helper bots…".format(expected))
 
     def status(message):
@@ -1092,13 +1168,13 @@ def _save_delivery(job, destination, part, message_id):
 
 
 def _deliver_post(tg, job, destination, part, post, ordinal):
-    if _delivery_record(job, destination, part):
-        return True
     uid = int(job["uid"])
     _check_cancel(uid)
+    if not _claim(job, _delivery_key(job["job_id"], destination, part), "delivery"):
+        return True
     result = anime._send_post_with_retry(tg, int(destination), post, int(ordinal), 0)
     if not isinstance(result, dict) or not result.get("ok"):
-        raise RuntimeError(
+        raise _AutoUncertainDelivery(
             "Final /anime delivery failed at {} / destination {}: {}".format(
                 part, destination, (result or {}).get("description") or "Telegram error"
             )
@@ -1117,17 +1193,17 @@ def _deliver_post(tg, job, destination, part, post, ordinal):
 
 def _deliver_details_copy(tg, job, destination):
     part = "starter-details"
-    if _delivery_record(job, destination, part):
-        return True
     uid = int(job["uid"])
     _check_cancel(uid)
+    if not _claim(job, _delivery_key(job["job_id"], destination, part), "delivery"):
+        return True
     result = change._telegram_with_retry(tg, "copyMessage", {
         "chat_id": int(destination),
         "from_chat_id": uid,
         "message_id": int(job["details_message_id"]),
     })
     if not result.get("ok"):
-        raise RuntimeError("Original Season Details copy failed for destination {}: {}".format(
+        raise _AutoUncertainDelivery("Original Season Details copy failed for destination {}: {}".format(
             destination, result.get("description") or "Telegram error"
         ))
     message_id = int((result.get("result") or {}).get("message_id") or 0)
@@ -1201,8 +1277,9 @@ def _run_delivery(tg, job):
                 "entities": copy.deepcopy(artifacts["episode_entities"]),
             }
             details_post = {
-                "text": artifacts["anime_text"],
-                "entities": copy.deepcopy(artifacts["anime_entities"]),
+                "photo": [{"file_id": job["cover_id"]}],
+                "caption": artifacts["anime_text"],
+                "caption_entities": copy.deepcopy(artifacts["anime_entities"]),
                 "reply_markup": markup,
             }
             _deliver_post(
@@ -1243,7 +1320,8 @@ def _run_job(tg, job):
                     return
                 continue
             if step == "change":
-                _run_change(tg, job)
+                if not _run_change(tg, job):
+                    return
                 continue
             if step == "filebots_ready":
                 if not _run_filebots(tg, job):
@@ -1253,12 +1331,13 @@ def _run_job(tg, job):
                 raise RuntimeError("File Bot generation is marked as already started; automatic replay is unsafe.")
             if step == "delivery":
                 _run_delivery(tg, job)
-                _panel(tg, job, "AUTO · COMPLETE\nAll Episodes were processed, stored by the existing File Bots, and posted to the existing /anime destination in order.")
+                _finish_panel(tg, job, "✨ All episodes were processed and posted in order.")
+                _delete_input(tg, uid, job.get("details_message_id"))
                 _cleanup_job(uid, job["job_id"])
                 return
             return
     except _AutoCancelled:
-        _panel(tg, job, "AUTO · CANCELLED\nThe current operation stopped. Temporary job data is being deleted.")
+        _finish_panel(tg, job, "Operation cancelled. Temporary job data is being deleted.")
         _cleanup_job(uid, job["job_id"])
     except _AutoUncertainDelivery as exc:
         job["step"] = "delivery_uncertain"
@@ -1290,7 +1369,7 @@ def _run_job(tg, job):
 def _start_worker(tg, job):
     uid = int(job["uid"])
     with _LOCK:
-        if uid in _RUNNING:
+        if uid in _RUNNING or job.get("cancel_requested") or uid in _CANCEL_REQUESTED:
             return False
         _RUNNING.add(uid)
         _CANCEL_REQUESTED.discard(uid)
@@ -1310,10 +1389,12 @@ def _cancel(tg, uid, job):
         running = uid in _RUNNING
         _CANCEL_REQUESTED.add(uid)
     if running:
-        _save_job(job, cancel_requested=True)
+        jobs, _ = _collections()
+        if jobs is not None:
+            jobs.update_one({"_id": job_id, "uid": uid}, {"$set": {"cancel_requested": True}})
         _panel(tg, job, "AUTO · CANCELLING\nStopping after the current Telegram operation. Temporary data will be removed.")
     else:
-        _panel(tg, job, "AUTO · CANCELLED\nTemporary job data is being deleted.")
+        _finish_panel(tg, job, "Job cancelled. Temporary job data is being deleted.")
         _cleanup_job(uid, job_id)
 
 
@@ -1448,7 +1529,11 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _panel(tg, job, "Season Details validation failed: " + str(exc))
             return True
         job["details_message_id"] = int(mid)
-        job["cover_id"] = str(cover_id)
+        try:
+            job["cover_id"] = str(_photo_cover(tg, uid, msg, cover_id))
+        except Exception:
+            tg("sendMessage", {"chat_id": uid, "text": "Cover conversion failed. Send Season Details as a photo with caption."})
+            return True
         job["anime_name"] = str(parsed.get("title") or "").strip()
         job["parsed_details"] = parsed
         job["step"] = "scanning"
@@ -1508,6 +1593,10 @@ def handle_callback(cq, tg, is_admin, admin_ids):
     job = _load_job(uid)
     if not job:
         return True
+    data, _, job_id = data.rpartition(":")
+    if (job_id != job.get("job_id") or int(chat.get("id") or 0) != uid
+            or int((cq.get("message") or {}).get("message_id") or 0) != int(job.get("panel_message_id") or 0)):
+        return True
     if data == "auto:cancel":
         _cancel(tg, uid, job)
         return True
@@ -1541,7 +1630,12 @@ def recover_pending(tg, is_admin, admin_ids):
         if not is_admin(uid):
             continue
         try:
+            for stale in jobs.find({"uid": uid, "status": "cleanup_pending"}):
+                _cleanup_job(uid, stale["_id"])
             job = jobs.find_one({"uid": int(uid), "status": "active"})
+            if job and job.get("cancel_requested"):
+                _cleanup_job(uid, job["_id"])
+                continue
         except Exception as exc:
             print(f"AUTO STARTUP RECOVERY READ ERROR uid={uid}: {exc}", flush=True)
             continue

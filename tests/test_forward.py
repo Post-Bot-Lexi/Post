@@ -257,17 +257,17 @@ class ForwardRangeTests(unittest.TestCase):
         self.assertTrue(calls[0][1]["reply_markup"]["inline_keyboard"][0][0]["_preserve_button_content"])
         forward._SOURCE_MARKUP_CACHE.clear()
 
-    def test_copy_retry_waits_are_short_without_changing_retry_count(self):
+    def test_copy_respects_long_flood_wait(self):
         forward._SOURCE_MARKUP_CACHE.clear()
         forward.cache_source_message({"chat": {"id": -100123, "type": "channel"}, "message_id": 88})
         calls = []
         def fake_tg(method, payload):
             calls.append(method)
-            return {"ok": False, "description": "temporary Telegram error"}
+            return {"ok": False, "error_code": 429, "parameters": {"retry_after": 72}}
         with patch.object(forward.time, "sleep") as sleep:
             copied, records = forward._send_range(fake_tg, -100123, 88, 88, -100456)
         self.assertEqual(calls, ["copyMessage"] * 4)
-        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 1, 1])
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [72, 72, 72])
         self.assertEqual(copied, 0)
         self.assertTrue(records[0]["halted"])
         forward._SOURCE_MARKUP_CACHE.clear()
@@ -287,7 +287,7 @@ class ForwardRangeTests(unittest.TestCase):
         self.assertEqual(copied, 0)
         self.assertFalse(records[0]["ok"])
         self.assertTrue(records[0]["halted"])
-        self.assertEqual([method for method, _ in calls], ["copyMessage"] * 4)
+        self.assertEqual([method for method, _ in calls], ["copyMessage"])
         forward._SOURCE_MARKUP_CACHE.clear()
 
     def test_copy_worker_uses_copy_wording_for_unexpected_failures(self):
@@ -415,7 +415,7 @@ class ForwardRangeTests(unittest.TestCase):
         self.assertEqual([item["ok"] for item in errors], [True, True, True])
         self.assertEqual(calls, [1, 2, 2, 3])
 
-    def test_copy_failure_retries_three_times_then_halts_without_skipping(self):
+    def test_copy_ambiguous_failure_halts_without_replaying(self):
         calls = []
 
         def fake_tg(method, payload):
@@ -430,15 +430,13 @@ class ForwardRangeTests(unittest.TestCase):
         self.assertEqual(copied, 1)
         self.assertEqual(calls, [
             ("copyMessage", 1),
-            ("copyMessage", 2), ("copyMessage", 2),
-            ("copyMessage", 2), ("copyMessage", 2),
+            ("copyMessage", 2),
         ])
-        self.assertEqual(sleeper.call_count, 3)
-        self.assertTrue(all(call.args == (1,) for call in sleeper.call_args_list))
+        sleeper.assert_not_called()
         self.assertEqual([item["source_message_id"] for item in records], [1, 2])
         self.assertTrue(records[-1]["halted"])
         self.assertFalse(records[-1]["skipped"])
-        self.assertIn("3 retries", records[-1]["error"])
+        self.assertIn("not confirmed", records[-1]["error"])
 
     def test_probe_failure_retries_three_times_then_stops_before_copy(self):
         calls = []

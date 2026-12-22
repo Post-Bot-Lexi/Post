@@ -570,7 +570,9 @@ def _send_range(tg, source_chat_id, first_id, last_id, destination_id, cancel_ev
                 retry_wait = 1
                 retry_after = (result.get("parameters") or {}).get("retry_after") if isinstance(result, dict) else None
                 try:
-                    retry_wait = max(1, min(30, int(retry_after or 1)))
+                    if retry_after is None and result.get("error_code") != 429:
+                        break
+                    retry_wait = max(1, int(retry_after or 1))
                 except (TypeError, ValueError):
                     retry_wait = 1
                 if cancel_event is not None:
@@ -587,7 +589,7 @@ def _send_range(tg, source_chat_id, first_id, last_id, destination_id, cancel_ev
                 "halted": True,
                 "destination_message_id": None,
                 "keyboard_status": "restored" if source_markup else "not_available",
-                "error": "Copy failed after 3 retries; range stopped here: " + last_error[:240],
+                "error": "Copy was not confirmed. Range stopped here: " + last_error[:240],
             })
             print(
                 f"FORWARD RANGE HALTED source={copy_chat_id} message={source_message_id} "

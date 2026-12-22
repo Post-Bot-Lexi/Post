@@ -18,18 +18,18 @@ def test_buttons_menu_has_no_duplicate_format_and_exposes_rich_buttons(monkeypat
     callbacks = [button.get("callback_data", "") for row in captured["rows"] for button in row]
     labels = [button.get("text", "") for row in captured["rows"] for button in row]
     assert not any(value.startswith("p_btn_style:") for value in callbacks)
-    assert not any("Format" in value for value in labels)
+    assert not any("ғᴏʀᴍᴀᴛ" in value for value in labels)
     assert any(value.startswith("p_buttons_rich_toggle:") for value in callbacks)
-    assert "Rich Buttons" in labels
+    assert "ʀɪᴄʜ ʙᴜᴛᴛᴏɴꜱ" in labels
     assert any(value.startswith("p_button_format:") for value in callbacks)
 
 
 
-def test_anime_releases_are_available_from_chat_menu_and_command():
+def test_retired_alarms_command_is_absent_from_both_menus():
     rows = bot.root_menu_rows(root_admin=True)
     callbacks = [button.get("callback_data") for row in rows for button in row]
-    assert "alarms" in callbacks
-    assert ("alarms", "Open anime releases and reminders") in bot.BOT_COMMANDS
+    assert "alarms" not in callbacks
+    assert "alarms" not in dict(bot.BOT_COMMANDS)
 
 
 
