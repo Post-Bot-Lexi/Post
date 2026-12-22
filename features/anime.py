@@ -582,7 +582,7 @@ def _animeT_starters_finish(tg, uid, state, none=False):
         state["step"] = "posts"
         state.setdefault("posts", [])
         _persist_state(uid, state)
-        _send_prompt(tg, uid, state, "Starter messages saved. Send up to 5 Anime posts. Save Process appears after the first post.", done=True, done_label="Save Process")
+        _send_prompt(tg, uid, state, "Send up to 5 Anime posts. Tap Save Process after the last post.", done=True, done_label="Save Process")
         return True
     _anime_queue_save_task(tg, uid, state)
     return True
@@ -4592,7 +4592,12 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _send_prompt(tg, uid, state, "Database save failed, so the original post was kept. Check MongoDB and send it again.")
                 return True
             _delete(tg, uid, mid)
-            _send_prompt(tg, uid, state, f"{len(state['posts'])} Messages saved. Send next post, or tap Done.", done=True, done_cancel=len(state['posts']) < _MAX_POSTS)
+            count = len(state["posts"])
+            label = "post" if count == 1 else "posts"
+            action = "Save Process" if state.get("queue_mode") else "Done"
+            next_action = f"Send another post or tap {action}." if count < _MAX_POSTS else f"Tap {action}."
+            _send_prompt(tg, uid, state, f"✨ {count} {label} saved. {next_action}", done=True,
+                         done_label=action, done_cancel=count < _MAX_POSTS)
             state["step"] = "posts"
             _persist_state(uid, state)
             return True

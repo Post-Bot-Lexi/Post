@@ -1394,7 +1394,8 @@ def _run_job(tg, job):
             return
     except _AutoCancelled:
         _finish_panel(tg, job, "Operation cancelled. Temporary job data is being deleted.")
-        _cleanup_job(uid, job["job_id"])
+        if _cleanup_job(uid, job["job_id"]):
+            _delete_input(tg, uid, job.get("details_message_id"))
     except _AutoUncertainDelivery as exc:
         job["step"] = "delivery_uncertain"
         job["last_error"] = str(exc)[:1800]
@@ -1447,7 +1448,8 @@ def _cancel(tg, uid, job):
         _CANCEL_REQUESTED.add(uid)
     for waiting in _active_jobs(uid):
         if waiting["job_id"] != job_id and waiting.get("step") == "queued":
-            _cleanup_job(uid, waiting["job_id"])
+            if _cleanup_job(uid, waiting["job_id"]):
+                _delete_input(tg, uid, waiting.get("details_message_id"))
     if running:
         jobs, _ = _collections()
         if jobs is not None:
@@ -1455,7 +1457,8 @@ def _cancel(tg, uid, job):
         _panel(tg, job, "AUTO · CANCELLING\nStopping after the current Telegram operation. Temporary data will be removed.")
     else:
         _finish_panel(tg, job, "Job cancelled. Temporary job data is being deleted.")
-        _cleanup_job(uid, job_id)
+        if _cleanup_job(uid, job_id):
+            _delete_input(tg, uid, job.get("details_message_id"))
 
 
 def handle_message(msg, tg, is_admin, admin_ids):

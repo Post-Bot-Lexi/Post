@@ -373,6 +373,9 @@ class TaskMessages(ChatHarness):
         self.message(3,text="Private test message")
         self.assertEqual(self.last,401)
         self.assertTrue(any(m=="editMessageText" and p["message_id"]==401 for m,p in self.calls))
+        last_edit = next(p for m,p in reversed(self.calls) if m == "editMessageText")
+        self.assertIn("Save Process", last_edit["text"])
+        self.assertEqual(last_edit["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "anime:done")
         self.check_controls()
 
     def _destination(self):
@@ -536,3 +539,31 @@ class TaskMessages(ChatHarness):
                          ["sendMessage","editMessageText","sendPhoto"])
         self.assertEqual(next(p["message_id"] for m,p in self.calls if m=="editMessageText"), 401)
         self.assertFalse(any(m.startswith("edit") and p["chat_id"] < 0 for m,p in self.calls))
+
+    def test_cancel_cleans_both_auto_inputs_only_after_acknowledgement(self):
+        self.message(10, text="/auto")
+        for mid in (11, 21):
+            self.forward(mid, mid)
+            self.forward(mid+1, mid+1)
+            self.message(mid+2, photo=[{"file_id":"pic"}], caption="Details")
+        self.calls.clear()
+        self.message(30, text="/cancel")
+        self.assertEqual(self.calls[0][0], "sendMessage")
+        self.assertIn("cancelled", self.calls[0][1]["text"])
+        deleted = {mid for method,p in self.calls if method=="deleteMessages" for mid in p["message_ids"]}
+        self.assertTrue({13, 23, 30, 401, 402}.issubset(deleted))
+        self.assertEqual(self.auto._active_jobs(self.uid), [])
+
+    def test_copy_cancel_deletes_inputs_but_not_channel_sources(self):
+        self._destination()
+        self.forward(4, 100)
+        self.forward(5, 102)
+        self.message(6, text="QA")
+        self.message(7, text="/done")
+        self.calls.clear()
+        self.message(8, text="/cancel")
+        self.assertEqual(self.calls[0][0], "sendMessage")
+        deleted = {mid for method,p in self.calls if method=="deleteMessages" for mid in p["message_ids"]}
+        self.assertIn(6, deleted)
+        self.assertFalse({100,101,102} & deleted)
+        self.assertTrue(all(p["chat_id"] == self.uid for method,p in self.calls if method.startswith("delete")))

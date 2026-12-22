@@ -722,7 +722,15 @@ def handle_message(msg, tg, is_admin, admin_ids):
             if cancel_event is not None:
                 cancel_event.set()
             if state.get("queue_mode") and not msg.get("superseding_workflow"):
+                # Only private direct inputs can be discarded here. A range
+                # references the original posts and must never be deleted.
+                inputs = {e["message_id"] for e in state.get("source_message_ids", []) if isinstance(e, dict)}
+                for task in copy_queue.tasks(uid):
+                    if task["source"] == uid and isinstance(task["first"], list):
+                        inputs.update(e["message_id"] for e in task["first"])
                 copy_queue.clear(uid)
+                for input_id in inputs:
+                    _delete(tg, uid, input_id)
             _cleanup(tg, uid, state, mid)
             # _cleanup intentionally preserves the active progress panel; cancel
             # the destination picker completely instead of leaving that panel behind.
