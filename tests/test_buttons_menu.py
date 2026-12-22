@@ -199,3 +199,19 @@ class ButtonModeTests(unittest.TestCase):
                 else:
                     self.assertEqual(button["url"],"https://example.org")
                 old = new
+
+    def test_embed_controls_only_after_url(self):
+        draft=bot.new_draft(123)
+        with patch.object(bot,"edit") as edit, patch.object(bot,"_prompt"):
+            bot._choose_post_media(123,123,4,draft)
+            self.assertIn("p_pickmedia:",str(edit.call_args))
+            self.assertNotIn("p_embed:",str(edit.call_args))
+            draft.update(embed_url="https://example.org/photo.jpg", title="QA")
+            bot._choose_post_media(123,123,4,draft)
+            self.assertIn("p_embed:",str(edit.call_args))
+            bot._set_embed_option(draft,"link")
+            for size in ("small","large"):
+                self.assertTrue(bot._set_embed_option(draft,size))
+                self.assertTrue(bot.publish_payload(draft,123)[1]["link_preview_options"]["prefer_"+size+"_media"])
+            draft.update(rich_title_format="html",rich_title_content="<p>Test</p>")
+            self.assertIn('Open media',bot.publish_payload(draft,123)[1]["rich_message"]["html"])
