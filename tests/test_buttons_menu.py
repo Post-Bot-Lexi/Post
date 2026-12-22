@@ -120,6 +120,15 @@ class ButtonModeTests(unittest.TestCase):
             self.assertIn("<video ",bot.publish_payload(draft,123)[1]["rich_message"]["html"])
             self.assertFalse(bot._embed_block('javascript:alert(1)'))
 
+    def test_channel_ephemeral_recipient(self):
+        cq=dict(id="query",data="ep:token",message={"chat":{"id":-100123,"type":"channel"}})
+        cq["from"]={"id":42}
+        with patch.object(bot,"_ephemeral_button_action_load",return_value=dict(text="Test")), patch.object(bot,"answer"), patch.object(bot,"_content_tg",side_effect=[dict(ok=False,error_code=400),dict(ok=True)]) as send:
+            bot._handle_ephemeral_button_callback(cq)
+            first,second=[c.args[1]["ephemeral_message_parameters"] for c in send.call_args_list]
+            self.assertEqual(first,dict(receiver_user_id=42,callback_query_id="query"))
+            self.assertEqual(second,dict(callback_query_id="query"))
+
     def test_preview_tap_returns_private_action(self):
         draft = bot.new_draft(123)
         draft.update(title="Test", buttons_mode="ephemeral", button_items=[dict(kind="callback", text="Tap", response_text="Hello")])
