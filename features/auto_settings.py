@@ -116,6 +116,7 @@ def _panel(ui, uid, state, screen, title, body, rows):
                 "text": text,
                 "parse_mode": "HTML",
                 "reply_markup": ui.kb(keyboard),
+                "_cleanup_after_edit": True,
             },
         )
     else:

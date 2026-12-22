@@ -377,3 +377,19 @@ class SettingsUI(ChatHarness):
             self.press("view")
             self.assertNotIn("invalid-secret", self.calls[-1][1]["text"])
             self.assertIn("Python", self.calls[-1][1]["text"])
+
+    def test_obsolete_preview_retired_after_successful_edit_without_queue(self):
+        self.open_field("Post Templates", "poster_caption")
+        self.press("preview")
+        preview_id = self.state()["preview"]["message_ids"][0]
+        panel_id = self.state()["mid"]
+        self.assertNotEqual(panel_id, preview_id)
+        self.calls.clear()
+        with patch.object(bot, "_schedule_private_transient_cleanup") as schedule:
+            self.press("group")
+            schedule.assert_not_called()
+        self.assertEqual(self.calls[0][0], "editMessageText")
+        self.assertNotIn("_cleanup_after_edit", self.calls[0][1])
+        self.assertEqual(self.calls[0][1]["message_id"], panel_id)
+        self.assertEqual(self.calls[1], ("deleteMessages", {"chat_id": self.uid, "message_ids": [preview_id]}))
+        self.assertEqual(self.state()["mid"], panel_id)
