@@ -89,7 +89,7 @@ def start(ui, uid, mid=None):
 def _collect(ui, uid, state):
     active = ui._active_panel_for_chat(uid)
     if active:
-        ui.edit(uid, active[1], "REPLACE MEDIA\n\nForward the original posts directly from their channels. Keep the channel tag visible.",
+        return ui.edit(uid, active[1], "REPLACE MEDIA\n\nForward the original posts directly from their channels. Keep the channel tag visible.",
                 [[ui.btn("Back", "rm:back"), ui.btn("Cancel", "rm:cancel", style="danger")]], uid=uid)
 
 
@@ -131,14 +131,24 @@ def receive(ui, uid, msg):
     state = _STATES.get(uid)
     if not state:
         return False
+    mid = int(msg.get("message_id") or 0)
     if not state.media:
         media = replacement(msg, ui.extract_media)
         if not media or msg.get("media_group_id"):
+            ui._track_transient(uid, mid)
             ui.send(uid, "Send a single supported media file, outside an album.")
             return True
         state.media = media
-        _collect(ui, uid, state)
+        result = _collect(ui, uid, state)
+        # The accepted file_id is sufficient. Retire only the owner's private
+        # upload after Telegram has actually displayed the next instruction.
+        if result and result.get("ok") and mid:
+            ui._delete_private_transient_ids(uid, [mid])
+        else:
+            state.media = {}
+            ui._track_transient(uid, mid)
         return True
+    ui._track_transient(uid, mid)
     try:
         key, payload = target(msg, state.media)
     except ValueError as error:

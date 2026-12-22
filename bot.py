@@ -7886,7 +7886,7 @@ def process_message(msg):
             TG_LOCAL.pending_command = {"uid": uid, "deferred": {mid} if mid else set(),
                                         "prompt_first": command in PROMPT_COMMANDS,
                                         "continuation": command == "/done"}
-        elif mid and _in_workflow(uid) and not any(
+        elif mid and uid not in replace_media._STATES and _in_workflow(uid) and not any(
                 uid in getattr(mod, "_STATES", {}) for mod in
                 (_auto_feature, _anime_feature, _ongoing_feature, _forward_feature, _allpromo_feature)):
             # Source messages still needed by copyMessage stay with their owning workflow.

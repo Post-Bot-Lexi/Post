@@ -148,6 +148,17 @@ class OwnerChat(ChatHarness):
         self.assertEqual(edits[0]["reply_markup"], keyboard)
         self.assertFalse(any(m.startswith("delete") and p.get("chat_id") == -10019 for m,p in self.calls))
 
+    def test_replace_media_cleans_the_private_upload_only_after_the_next_instruction(self):
+        self.message(1, text="/replace_media")
+        self.calls.clear()
+        self.forward(2, 123, photo=[{"file_id": "cover"}])
+        methods = [m for m,p in self.calls]
+        self.assertLess(methods.index("editMessageText"), methods.index("deleteMessages"))
+        self.assertEqual([(p["chat_id"], p["message_ids"]) for m,p in self.calls
+                          if m=="deleteMessages" and 2 in p["message_ids"]], [(self.uid, [2])])
+        self.assertFalse(any(m.startswith("delete") and p["chat_id"] < 0 for m,p in self.calls))
+        self.assertEqual(replace_media._STATES[self.uid].media["media"], "cover")
+
     def test_reject_copies_invalid_albums_and_long_captions(self):
         self.message(1, text="/replace_media")
         self.message(2, video={"file_id": "v"})
@@ -470,3 +481,22 @@ class TaskMessages(ChatHarness):
             self.assertEqual(self.last, expected)
             self.assertEqual(self.anime._anime_process_message_id(state), expected)
         self.assertNotIn("_new_task_report", self.calls[-1][1])
+
+    def test_real_season_template_and_same_message_until_start(self):
+        details = ("‣ Example Series\n\n──────────────────────\n"
+                   "➥ 𝐒ᴇᴀsᴏɴ: 01 Complete Series\n➥ 𝐄ᴘɪsᴏᴅᴇ: 500\n"
+                   "➥ 𝐀ᴜᴅɪᴏ: Hindi #Official\n➥ 𝐐ᴜᴀʟɪᴛʏ: Multi Quality\n"
+                   "──────────────────────\n\n◉ Presented By: @LexiAnime")
+        with patch.object(self.auto, "_CAPTION_PARSE", bot._caption_parse_input), \
+             patch.object(self.auto, "_CAPTION_BUILD", bot._caption_build_formats):
+            self.message(1, text="/auto")
+            self.forward(2, 5)
+            self.forward(3, 7)
+            self.message(4, photo=[{"file_id":"pic"}], caption=details)
+        jobs = self.auto._active_jobs(self.uid)
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["step"], "queued")
+        self.assertEqual(jobs[0]["parsed_details"]["episodes"], "500")
+        self.assertEqual(jobs[0]["panel_message_id"], 401)
+        self.assertEqual(self.last, 401)
+        self.check_controls()
