@@ -324,10 +324,6 @@ def _normalise(value):
     return re.sub(r"\s+", " ", _plain_font(value)).strip().casefold()
 
 
-def _identity(value):
-    return re.sub(r"[^a-z0-9]+", "", _normalise(value))
-
-
 def _message_text(message):
     return str((message or {}).get("text") or (message or {}).get("caption") or "")
 
@@ -409,35 +405,13 @@ def _season_number(value, cfg=None):
     if cfg:
         patterns += tuple(r"(?<![a-z0-9])" + re.escape(_normalise(prefix)) + r"[\s:._#=-]*(\d{1,3})\b"
                           for prefix in cfg["season_prefixes"])
+    # NFKC converts the trailing season in "Episode'- 2 S¹" to S1.
+    patterns += (r"\b(?:episode|ep)[:#._ '’‘-]*\d{1,4}\s+s(\d{1,3})\b",)
     for pattern in patterns:
         match = re.search(pattern, text, re.I)
         if match:
             return int(match.group(1))
     return None
-
-
-def _anime_name(value):
-    text = _plain_font(value)
-    for raw_line in text.splitlines():
-        line = re.sub(r"[*_~<>]", "", raw_line).strip()
-        line = re.sub(r"^[\s>‣▸▶➤•▪]+", "", line).strip()
-        if not line or re.fullmatch(r"[─━—–_=·.\s]+", line):
-            continue
-        line = re.sub(r"^[^\w]+", "", line)
-        normal = _normalise(line)
-        if re.search(r"(?i)\.(?:mkv|mp4|webm|avi)$|\bs\d+e\d+\b|(?:480|720|1080|2160)p\b|https?://", normal):
-            continue
-        if re.match(
-            r"^(season|episode|ep\b|audio\b|quality\b|status\b|release\b|genres?\b|studio\b|duration\b|presented\b)",
-            normal,
-        ):
-            continue
-        if re.match(r"^(?:#?official|hindi|japanese|english)\b", normal):
-            continue
-        line = re.sub(r"^(?:anime(?: name)?|title|name)\s*[:=-]\s*", "", line, flags=re.I)
-        line = re.split(r"\s+[|｜]\s+", line, maxsplit=1)[0].strip()
-        return line[:180]
-    return ""
 
 
 def _analyse_message(message, source_id, cfg=None):
@@ -447,7 +421,6 @@ def _analyse_message(message, source_id, cfg=None):
     episode = _episode_number(raw, cfg)
     quality = _quality(raw, cfg)
     season = _season_number(raw, cfg)
-    title = _anime_name(_message_text(message))
     minimal = {
         "message_id": int(source_id),
         "_change_source_message_id": int(source_id),
@@ -466,7 +439,6 @@ def _analyse_message(message, source_id, cfg=None):
         "quality": quality,
         "quality_order": (keys.index(quality) if quality in keys else 99),
         "season": season,
-        "anime_name": title,
         "message": minimal,
     }
 
@@ -522,7 +494,6 @@ def _store_source(job, analysed):
             "quality": str(analysed["quality"]),
             "quality_order": int(analysed["quality_order"]),
             "season": analysed.get("season"),
-            "anime_name": str(analysed.get("anime_name") or ""),
             "message": analysed["message"],
         },
     )
@@ -552,27 +523,12 @@ def _validate_source_metadata(job, analysed):
     if cfg:
         if not cfg["allow_video_documents"] and not video:
             return "This configuration requires native video."
-        if cfg["require_season"] and analysed.get("season") is None:
-            return "Season missing."
-        if cfg["require_title"] and not analysed.get("anime_name"):
-            return "Title missing."
     if short in {480, 720, 1080, 2160, *map(int, _keys(job))} and str(short) != quality:
         return "Video resolution disagrees with its quality label."
     expected_season = int((job.get("parsed_details") or {}).get("season") or 0)
     actual_season = analysed.get("season")
     if actual_season is not None and expected_season and int(actual_season) != expected_season:
         return "Season mismatch: source says {}, Season Details says {}.".format(actual_season, expected_season)
-    expected_name = _identity(job.get("anime_name") or "")
-    actual_name = _identity(analysed.get("anime_name") or "")
-    if cfg:
-        for pair in cfg["title_aliases"]:
-            alias, title = pair.split("=")
-            if actual_name == _identity(alias) and expected_name == _identity(title):
-                actual_name = expected_name
-    if actual_name and expected_name and actual_name != expected_name:
-        return "Anime name mismatch: source says '{}', Season Details says '{}'.".format(
-            analysed.get("anime_name"), job.get("anime_name")
-        )
     if not change._change_message_is_video(analysed["message"]):
         return "The supplied source is not a video."
     return ""

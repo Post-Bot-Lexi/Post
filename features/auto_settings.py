@@ -20,7 +20,7 @@ GROUPS = {
     "Destinations": config.DESTINATIONS,
     "File Bots": ("helpers", "metadata_batch", "prompt_timeout", "count_timeout", "forward_delay_ms"),
     "Processing": ("scan_batch", "scan_workers", "media_workers", "scan_progress", "episode_progress"),
-    "Validation": (*config.ALIASES, "require_title", "require_season"),
+    "Validation": ("episode_prefixes", "season_prefixes"),
     "Delivery": ("season_heading_enabled", "episode_heading_enabled"),
 }
 LABELS = {
@@ -371,9 +371,7 @@ def _prompt(ui, uid, state, mode):
             else "Send the pack name and sticker number, e.g. PackName 2."
         )
     if k in config.ALIASES or k == "helpers" or mode in ("q_aliases", "q_field_aliases"):
-        hint = "Send a comma-separated list." + (
-            " Use alias=title for each pair." if k == "title_aliases" else ""
-        )
+        hint = "Send a comma-separated list."
     if k in config.LIMITS:
         low, high, _ = config.LIMITS[k]
         hint = f"Send a whole number from {low} to {high}."
@@ -543,7 +541,7 @@ def _read_input(ui, uid, state, msg):
         return ui.send(
             uid,
             html.escape(
-                f"Title · {auto._anime_name(sample) or '—'}\nSeason · {auto._season_number(sample, cfg)}"
+                f"Season · {auto._season_number(sample, cfg)}"
                 f"\nEpisode · {auto._episode_number(sample, cfg)}\nQuality · {q or 'Unknown'}"
             ),
         )

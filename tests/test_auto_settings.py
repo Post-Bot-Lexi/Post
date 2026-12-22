@@ -29,6 +29,10 @@ class SettingsStore(TestCase):
         self.base = cfg.load(self.db)["settings"]
 
     def test_auto_episode_apostrophe_and_season_suffix(self):
+        # Old snapshots may still contain strict validation flags.
+        self.base.update(require_title=True, require_season=True)
+        job = {"auto_settings": self.base, "anime_name": "Mashle: Magic and Muscles",
+               "parsed_details": {"season": 1, "episodes": 12}}
         for episode in range(1, 13):
             for quality in ("480", "720", "1080"):
                 caption = (
@@ -36,8 +40,16 @@ class SettingsStore(TestCase):
                     f"‣Episode'- {episode} S¹\n‣Audio track'- Multi | 🤗\n"
                     f"‣Quality'- {quality}p | #Official\n༺━━━━━━━━━━━━━━༻\n[@ANIMEX_TOONS]"
                 )
-                item = auto._analyse_message({"caption": caption}, 19719, self.base)
+                item = auto._analyse_message({"caption": caption, "video": {"file_id": "v"}}, 19719, self.base)
                 self.assertEqual((item["episode"], item["quality"]), (episode, quality))
+                self.assertNotIn("anime_name", item)
+                self.assertEqual(item["season"], 1)
+                self.assertEqual(auto._validate_source_metadata(job, item), "")
+        item = auto._analyse_message({"caption": "Episode 3 720p", "video": {"file_id": "v"}}, 1, self.base)
+        self.assertIsNone(item["season"])
+        self.assertEqual(auto._validate_source_metadata(job, item), "")
+        item.update(anime_name="Old cached title", season=2)
+        self.assertIn("Season mismatch", auto._validate_source_metadata(job, item))
         self.assertEqual(auto._episode_display("Episode’- 007 S¹", 7), "007")
         self.assertIsNone(auto._episode_number("Episode'- 2 S¹ / Episode 3"))
         self.assertIsNone(auto._episode_number("Episode'- S¹ 720p"))
