@@ -5521,7 +5521,20 @@ def _handle_ephemeral_button_callback(cq):
     if result.get("ok"):
         if chat_type=="channel":
             print("EPHEMERAL CHANNEL ACCEPTED explicit_receiver=" + str("receiver_user_id" in payload["ephemeral_message_parameters"]),flush=True)
-        answer(callback_id)
+            # Some channel clients acknowledge the callback but hide the ephemeral bubble.
+            # Only the tapper sees this alert. Keep long or formatted actions in the bubble.
+            summary = custom_response if response_format=="plain" else ""
+            if markup and kind=="url":
+                summary = (summary + "\n" + url).strip()
+            elif markup and kind=="copy":
+                summary = (summary + "\n" + value).strip()
+            elif not custom_response:
+                summary = response
+            if not summary or len(summary.encode("utf-16-le")) > 400:
+                summary = "Private reply for " + label + ". If hidden, try Telegram mobile."
+            answer(callback_id,summary,True)
+        else:
+            answer(callback_id)
     else:
         answer(callback_id, "Private reply unavailable. Please try again.", True)
         print("EPHEMERAL BUTTON SEND ERROR", flush=True)
