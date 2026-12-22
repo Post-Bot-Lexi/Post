@@ -345,9 +345,14 @@ def load(collection):
         doc and doc.get("schema") == SCHEMA and doc.get("defaults_version") == DEFAULT_VERSION,
         "Unsupported stored settings version.",
     )
+    legacy = any(isinstance(doc["settings"].get(k), dict) for k in STICKERS)
     for entry in [doc, *doc["history"]]:
         clear_legacy_stickers(entry["settings"])
     validate(doc["settings"], allow_empty_destination=doc["revision"] == 0)
+    if legacy:
+        updated = collection.update_one(dict(key, revision=doc["revision"]),
+                                        {"$set": {"settings": doc["settings"], "history": doc["history"]}})
+        require(updated.matched_count == 1, "Settings changed. Open /auto_settings again.")
     return doc
 
 

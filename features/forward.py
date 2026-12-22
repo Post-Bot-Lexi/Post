@@ -690,11 +690,6 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 if chat.get("type") == "private" and cid:
                     tg("sendMessage", {"chat_id": cid, "text": "⛔ Only configured admins can use /copy_messages."})
                 return True
-            if state and state.get("step") == "finished" and state.get("token"):
-                _delete(tg, cid, mid)
-                _prompt(tg, uid, state, "Next task? Last: " + copy_queue.destination_label(state["destinations"]),
-                        {"inline_keyboard": copy_queue.choices(state["token"])})
-                return True
             if state:
                 cancel_event = state.get("cancel_event")
                 if cancel_event is not None:
@@ -704,6 +699,13 @@ def handle_message(msg, tg, is_admin, admin_ids):
             state = {"step": "destination", "queue_mode": True, "bot_messages": [], "destinations": [], "destination_ids": []}
             _STATES[uid] = state
             if copy_queue.restore(tg, uid, state):
+                return True
+            previous = copy_queue.last_destinations(uid)
+            if previous:
+                import secrets
+                state.update(step="choose_destination", token=secrets.token_hex(12), destinations=previous)
+                _prompt(tg, uid, state, "Next task? Last: " + copy_queue.destination_label(previous),
+                        {"inline_keyboard": copy_queue.choices(state["token"])})
                 return True
             _destination_prompt(
                 tg, uid, state,
@@ -1108,7 +1110,7 @@ def handle_callback(cq, tg, is_admin, admin_ids):
     with _LOCK:
         state = _STATES.get(uid) or {}
         data = cq.get("data", "")
-        if (state.get("step") not in ("queue_confirm", "finished") or not state.get("token")
+        if (state.get("step") not in ("queue_confirm", "finished", "choose_destination") or not state.get("token")
                 or message.get("message_id") != state.get("progress_message_id")):
             return False
         if data == "copyq:start:" + state["token"]:
