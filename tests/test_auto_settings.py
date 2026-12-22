@@ -28,6 +28,20 @@ class SettingsStore(TestCase):
         self.addCleanup(dest.stop)
         self.base = cfg.load(self.db)["settings"]
 
+    def test_auto_episode_apostrophe_and_season_suffix(self):
+        for episode in range(1, 13):
+            for quality in ("480", "720", "1080"):
+                caption = (
+                    "Title'- \n‣Mashle Magic\n"
+                    f"‣Episode'- {episode} S¹\n‣Audio track'- Multi | 🤗\n"
+                    f"‣Quality'- {quality}p | #Official\n༺━━━━━━━━━━━━━━༻\n[@ANIMEX_TOONS]"
+                )
+                item = auto._analyse_message({"caption": caption}, 19719, self.base)
+                self.assertEqual((item["episode"], item["quality"]), (episode, quality))
+        self.assertEqual(auto._episode_display("Episode’- 007 S¹", 7), "007")
+        self.assertIsNone(auto._episode_number("Episode'- 2 S¹ / Episode 3"))
+        self.assertIsNone(auto._episode_number("Episode'- S¹ 720p"))
+
     def test_defaults_and_reopen(self):
         self.assertEqual(self.base["processing"], list(change._FIXED_DESTINATIONS))
         self.assertEqual(self.base["delivery"], list(anime._FIXED_DESTINATIONS))

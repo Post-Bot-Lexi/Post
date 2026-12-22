@@ -335,7 +335,7 @@ def _message_text(message):
 def _episode_number(value, cfg=None):
     text = _normalise(value)
     matches = {int(m.group(1)) for m in re.finditer(
-        r"\b(?:(?:episode|ep)\s*(?:number|no\.?)?\s*[:#._ -]*|s\d{1,3}\s*e\s*)0*(\d{1,4})\b", text)}
+        r"\b(?:(?:episode|ep)\s*(?:number|no\.?)?\s*[:#._ '’‘-]*|s\d{1,3}\s*e\s*)0*(\d{1,4})\b", text)}
     if cfg:
         for prefix in cfg["episode_prefixes"]:
             matches.update(int(m[1]) for m in re.finditer(
@@ -348,7 +348,7 @@ def _episode_number(value, cfg=None):
 def _episode_display(value, episode):
     text = _normalise(value)
     patterns = (
-        r"\b(?:episode|ep)\s*(?:number|no\.?)?\s*[:#._ -]*(0*\d{1,4})\b",
+        r"\b(?:episode|ep)\s*(?:number|no\.?)?\s*[:#._ '’‘-]*(0*\d{1,4})\b",
         r"\bs\d{1,3}\s*e\s*(0*\d{1,4})\b",
     )
     for pattern in patterns:
