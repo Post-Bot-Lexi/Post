@@ -4163,7 +4163,7 @@ def _open_media_prompt(uid,chat_id,mid,d):
     pid = d["id"]
     items = _media_items_get(d)
     step = "media_replace" if items else "media"
-    _prompt(uid,"post",step,mid=mid,pid=pid,media_index=0,return_cb=f"p_open:{pid}")
+    _prompt(uid,"post",step,mid=mid,pid=pid,return_cb=f"p_open:{pid}", **({"media_index":0} if items else {}))
     rows = [[btn("Back", f"p_open:{pid}")]]
     if items or d.get("embed_url"):
         rows.insert(0, [btn("Remove Media", f"p_media_remove:{pid}")])
@@ -4172,7 +4172,7 @@ def _open_media_prompt(uid,chat_id,mid,d):
         hint = "Send replacement media. Existing media posts cannot be converted to embedded text in place."
     elif d.get("rich_title_content"):
         hint = "Paste a direct image or video URL to embed it in this rich post."
-    return edit(chat_id, mid, ("REPLACE MEDIA" if items or d.get("embed_url") else "ADD MEDIA") + "\n\n" + hint, rows)
+    return edit(chat_id, mid, ("REPLACE MEDIA #1" if items or d.get("embed_url") else "ADD MEDIA") + "\n\n" + hint, rows)
 
 def post_emojis_menu(chat_id, mid, d, page=1):
     text = (
@@ -5300,7 +5300,7 @@ def _ephemeral_button_action_store(token,button):
         )
         return True
     except Exception as exc:
-        print(f"EPHEMERAL BUTTON STORE ERROR token={token}: {exc}",flush=True)
+        print(f"EPHEMERAL BUTTON STORE ERROR: {type(exc).__name__}",flush=True)
         return False
 
 
@@ -5315,7 +5315,7 @@ def _ephemeral_button_action_load(token):
         button=record.get("button") if isinstance(record,dict) else None
         return copy.deepcopy(button) if isinstance(button,dict) else None
     except Exception as exc:
-        print(f"EPHEMERAL BUTTON LOAD ERROR token={token}: {exc}",flush=True)
+        print(f"EPHEMERAL BUTTON LOAD ERROR: {type(exc).__name__}",flush=True)
         return None
 
 
@@ -6679,7 +6679,7 @@ def _publish_new(uid,d,target,preview_chat_id=None,count_value=None,update_count
 def _ephemeral_destination_error(target):
     info=tg("getChat",{"chat_id":target})
     if not info.get("ok"):
-        return "Could not verify the destination for Ephemeral Buttons. Use Inline mode or check the bot's group access."
+        return "Could not verify the destination for Ephemeral Buttons. Use Normal mode or check the bot's group access."
     chat_type=str((info.get("result") or {}).get("type") or "")
     if (info.get("result") or {}).get("is_direct_messages") or chat_type not in {"group","supergroup","private","channel"}:
         return "Ephemeral buttons are unavailable in channel direct messages."
@@ -6696,7 +6696,7 @@ def _execute_publish_confirmation(uid,chat_id,d):
             error=_ephemeral_destination_error(target)
             if error:
                 _clear_session(uid)
-                return panel_send(uid,chat_id,error,[[btn("Switch to Inline",f"p_buttons_mode_toggle:{d['id']}",style="primary")],[btn("Back",f"p_open:{d['id']}")]])
+                return panel_send(uid,chat_id,error,[[btn("Switch to Normal",f"p_buttons_mode_toggle:{d['id']}",style="primary")],[btn("Back",f"p_open:{d['id']}")]])
     if not 1<=len(targets)<=10:
         _clear_session(uid); return panel_send(uid,chat_id,"Set between 1 and 10 valid destinations before publishing.",[[btn("Back",f"p_dest:{d['id']}")]])
     if not publish_payload(d,str(targets[0].get("resolved") or targets[0].get("id") or ""),preview=True):

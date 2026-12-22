@@ -138,3 +138,23 @@ class ButtonModeTests(unittest.TestCase):
              patch.object(bot,"_delete_builder_preview_messages") as delete:
             bot._builder_preview_refresh(123,123,dict(id="new",title="New"))
             delete.assert_called_once_with(123,[10,11],123)
+
+    def test_published_ephemeral_action_survives_worker_change(self):
+        from types import SimpleNamespace
+        from core.mongo_storage import _MemoryCollection
+        db = {"b2_ephemeral_button_actions": _MemoryCollection()}
+        draft = bot.new_draft(123)
+        draft.update(title="Show", buttons_mode="ephemeral", embed_url="https://example.org/a.png",
+                     button_items=[dict(kind="copy",text="Get",copy_text="Hidden")])
+        with patch.object(bot, "supabase", SimpleNamespace(raw_db=db)):
+            method, payload = bot.publish_payload(draft,-1001)
+        self.assertEqual(method, "sendRichMessage")
+        self.assertNotIn("Hidden", str(payload))
+        token = payload["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        with patch.object(bot, "supabase", SimpleNamespace(raw_db=db)), patch.object(bot, "answer") as ack, \
+             patch.object(bot, "_content_tg",return_value={"ok":True}) as send:
+            bot._handle_ephemeral_button_callback(dict(data=token,id="query",message={"chat":{"id":-1001,"type":"channel"}}))
+            body = send.call_args.args[1]
+            self.assertEqual(body["reply_markup"]["inline_keyboard"][0][0]["copy_text"]["text"],"Hidden")
+            self.assertEqual(body["ephemeral_message_parameters"],{"callback_query_id":"query"})
+            ack.assert_called_once_with("query")
