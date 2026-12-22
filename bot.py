@@ -7710,7 +7710,6 @@ def _callback_impl(cq):
             if cover_file_id and not is_video_media:
                 send(cid, "The selected media is no longer a video. Reopen /edit.")
                 return
-            )
             cover_changed=bool(cover_file_id and cover_file_id != original_cover_file_id)
             # If the media file and cover are unchanged, edit only caption/buttons.
             # This avoids replacing media when the user only changes the caption.
