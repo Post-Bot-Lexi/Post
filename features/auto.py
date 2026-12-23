@@ -42,11 +42,6 @@ def _keys(job):
     return policy.keys(job.get("auto_settings"))
 
 
-def _boundary(first):
-    cfg = policy.load(_SETTINGS)["settings"]
-    return cfg["qualities"][0 if first else -1]["name"]
-
-
 _SMALL_CAPS = str.maketrans({
     "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e", "ғ": "f",
     "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j", "ᴋ": "k", "ʟ": "l",
@@ -157,8 +152,10 @@ def _active_jobs(uid):
 
 def _current_job(uid):
     saved = _active_jobs(uid)
-    running = next((j for j in saved if j["step"] not in _SCAN_STOPS | {"queued"}), None)
-    return running or next((j for j in saved if j["step"] in _SCAN_STOPS), saved[-1] if saved else None)
+    # Jobs waiting for phase two must never hide the interrupted task on restart.
+    interrupted = next((j for j in saved if j["step"] not in {"queued", "filebots_ready"}), None)
+    ready = next((j for j in saved if j["step"] == "filebots_ready"), None)
+    return interrupted or ready or (saved[-1] if saved else None)
 
 
 def _queue_controls(tg, job):
@@ -166,7 +163,7 @@ def _queue_controls(tg, job):
     count = len(_active_jobs(job["uid"]))
     return _panel(tg, job, f"AUTO · TASK {job.get('queue_index', count)}\n"
                   f"✨ {label} saved. {count} queued.\n"
-                  "Forward the next FIRST video to add a task, or tap Start to run all queued tasks in order.",
+                  "Forward the next FIRST video or tap Start. All tasks finish /change before link generation and delivery.",
                   [[{"text": "Start", "callback_data": "auto:start"}]])
 
 
@@ -260,7 +257,7 @@ def _claim(job, key, kind):
         return True
     except Exception as exc:
         saved = _get_item(job_id, key)
-        if kind == "processed" and saved and saved.get("kind") == "retry_authorized":
+        if kind in {"processed", "delivery"} and saved and saved.get("kind") == "retry_authorized" and saved.get("operation") == kind:
             if items.update_one({"_id": key, "job_id": job_id, "kind": "retry_authorized"},
                                 {"$set": {"kind": "pending"}}).matched_count:
                 return True
@@ -712,6 +709,14 @@ def _panel(tg, job, text, rows=None):
     rows = [[button for button in row if button.get("callback_data") != "auto:cancel"]
             for row in copy.deepcopy(rows or [])]
     rows = [row for row in rows if row]
+    if job.get("step") in _LINK_ERRORS and not rows and text.startswith("AUTO · PAUSED"):
+        rows = _link_options()
+    if (job.get("step") in {"delivery_uncertain", "change_uncertain", "configuration_failed"}
+            and not text.startswith(("AUTO · CONFIRM", "AUTO · TASK"))
+            and not any(b.get("callback_data", "").startswith("auto:clear:") for row in rows for b in row)):
+        if job["step"] == "delivery_uncertain" and next(_iter_items(job["job_id"], {"kind": "pending", "operation": "delivery"}), None):
+            rows.append([_action("Check & Retry Post", "redeliver")])
+        rows.append([_action("Skip This Task", "omit")])
     if job.get("step") in _UNSAFE_REPLAY and not rows and job.get("status") == "active" and not text.startswith("AUTO · TASK"):
         rows.append([_action("Remove All Saved Tasks", "remove")])
     for row in rows:
@@ -988,40 +993,10 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
         _panel(tg, job, "AUTO · SCAN BLOCKED\n\n" + job["last_error"],
                [_scan_actions()])
         return False
-    if first_item.get("quality") != _keys(job)[0] or last_item.get("quality") != _keys(job)[-1]:
-        job["step"] = "scan_failed"
-        job["last_error"] = (
-            f"Range boundaries must be First Episode {cfg['qualities'][0]['name']} and Last Episode {cfg['qualities'][-1]['name']}. "
-            "Detected First={}p, Last={}p.".format(first_item.get("quality"), last_item.get("quality"))
-        )
-        job["last_error"] += _show_bad_sources(tg, job, [mid for mid, item, quality in
-            ((start_id, first_item, keys[0]), (end_id, last_item, keys[-1])) if item["quality"] != quality])
-        _save_job(job)
-        _panel(tg, job, "AUTO · SCAN BLOCKED\n\n" + job["last_error"],
-               [_scan_actions()])
-        return False
-    first_episode = int(first_item["episode"])
-    last_episode = int(last_item["episode"])
-    out_of_range = [
-        int(item.get("episode") or 0)
-        for item in _iter_items(job["job_id"], {"kind": "source"}, projection={"episode": 1})
-        if int(item.get("episode") or 0) < first_episode
-        or int(item.get("episode") or 0) > last_episode
-    ]
-    if out_of_range:
-        job["step"] = "scan_failed"
-        job["last_error"] = (
-            "Source range contains episode numbers outside its First/Last boundaries: "
-            + ", ".join(map(str, sorted(set(out_of_range))[:20]))
-        )
-        job["last_error"] += _show_bad_sources(tg, job, [i["source_id"] for i in
-            _iter_items(job["job_id"], {"kind": "source"}) if i["episode"] in set(out_of_range)])
-        _save_job(job)
-        _panel(tg, job, "AUTO · SCAN BLOCKED\n\n" + job["last_error"],
-               [_scan_actions()])
-        return False
-    if last_episode < first_episode:
-        raise RuntimeError("Last Episode number is smaller than First Episode number.")
+    # Message IDs bound the scan only. Captions determine the episode span and slots.
+    episodes = {int(row["episode"]) for row in
+                _iter_items(job["job_id"], {"kind": "source"}, projection={"episode": 1})}
+    first_episode, last_episode = min(episodes), max(episodes)
     total = int((job.get("parsed_details") or {}).get("episodes") or 0)
     if total and last_episode - first_episode + 1 > total:
         raise RuntimeError("The selected range exceeds the episode count in the Season Details.")
@@ -1029,19 +1004,19 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
         raise RuntimeError("The detected episode count is too large.")
     job["first_episode"] = first_episode
     job["last_episode"] = last_episode
-    job["first_episode_display"] = _episode_display(
-        _message_text(first_item.get("message") or {}), first_episode
-    )
-    job["last_episode_display"] = _episode_display(
-        _message_text(last_item.get("message") or {}), last_episode
-    )
+    job["first_episode_display"] = str(first_episode).zfill(2)
+    job["last_episode_display"] = str(last_episode).zfill(2)
     job["scan_ignored"] = ignored
     missing, duplicates = _missing_qualities(job)
     if duplicates:
         job["step"] = "scan_failed"
-        job["last_error"] = "Duplicate source qualities detected: " + "; ".join(
-            "Episode {} {}".format(ep, "/".join(qualities)) for ep, qualities in duplicates[:20]
-        )
+        def describe(entries):
+            return "; ".join("Episode {:02d} {}".format(ep, "/".join(
+                q["name"] for q in cfg["qualities"] if q["key"] in qualities))
+                for ep, qualities in entries[:20])
+        job["last_error"] = "Duplicate source qualities: " + describe(duplicates)
+        if missing:
+            job["last_error"] += "\nMissing qualities: " + describe(missing)
         repeated = {(ep, q) for ep, qualities in duplicates for q in qualities}
         job["last_error"] += _show_bad_sources(tg, job, [i["source_id"] for i in
             _iter_items(job["job_id"], {"kind": "source"}) if (i["episode"], i["quality"]) in repeated])
@@ -1274,6 +1249,9 @@ def _run_change(tg, job):
                  if _keys(job) == policy.DEFAULT_KEYS and not cfg["video_cover"] and not cfg["video_caption"]
                  else f"All {len(captions)} qualities use the selected cover and video caption."),
             )
+    # Verify every processing chat's saved receipts before marking this task ready.
+    for dest in destinations:
+        _processed_ids_for_filebots(job, dest)
     job["step"] = "filebots_ready"
     job["change_progress"] = total
     if not _save_job(job):
@@ -1294,7 +1272,23 @@ def _processed_ids_for_filebots(job, source_destination):
                 len(records), expected
             )
         )
-    return [int(item["destination_message_id"]) for item in records]
+    keys = _keys(job)
+    sources = {int(r["source_id"]): (int(r["episode"]), r["quality"]) for r in
+               _iter_items(job["job_id"], {"kind": "source"},
+                           projection={"source_id": 1, "episode": 1, "quality": 1})}
+    ids = []
+    for index, row in enumerate(records):
+        offset, slot = divmod(index, len(keys))
+        pair = (int(job["first_episode"]) + offset, keys[slot])
+        source_id = int(row["source_id"])
+        if (sources.get(source_id) != pair or (row["episode"], row["quality"]) != pair
+                or row["quality_order"] != slot
+                or row["_id"] != _processed_key(job["job_id"], source_id, source_destination)):
+            raise RuntimeError("Saved /change receipt does not match the task, episode and quality.")
+        ids.append(int(row["destination_message_id"]))
+    if len(set(ids)) != expected or any(mid <= 0 for mid in ids):
+        raise RuntimeError("Duplicate or invalid /change destination message IDs.")
+    return ids
 
 
 def _map_filebot_payloads(job, expected_total):
@@ -1356,7 +1350,9 @@ def _run_filebots(tg, job):
         return False
     helpers = _settings(job)["helpers"]
     group = "the existing five helper bots" if len(helpers) == 5 else f"{len(helpers)} configured helper bots"
-    _panel(tg, job, f"AUTO · FILE BOTS\nSending {expected} exact processed message IDs to {group}…")
+    _panel(tg, job, "AUTO · FILE BOTS\n" + (
+        f"Checking existing links for {expected} videos without forwarding files…" if job.get("recheck")
+        else f"Sending {expected} exact processed message IDs to {group}…"))
 
     def status(message):
         _check_cancel(uid)
@@ -1374,12 +1370,28 @@ def _run_filebots(tg, job):
         ):
             raise RuntimeError("Could not temporarily save a generated File Bot link.")
 
+    def checkpoint(allocation, before, last):
+        _check_cancel(uid)
+        window = {"allocation": allocation, "bounds": [before + 1, last] if last and last > before else None}
+        if not _save_job(job, link_window=window):
+            raise RuntimeError("Cannot store the File Bot assignment.")
+        print(f"AUTO LINK WINDOW job={job['job_id']} first={before + 1} last={last} count={expected}", flush=True)
+
     try:
+        options = dict(_settings(job))
+        if job.get("recheck"):
+            if not (job.get("link_window") or {}).get("bounds"):
+                raise RuntimeError("Select the existing link range first.")
+            options["_recheck"] = job["link_window"]
+        else:
+            options["_checkpoint"] = checkpoint
+        _, items = _collections()
+        items.delete_many({"job_id": job["job_id"], "kind": "filebot"})
         result = asyncio.run(run_ids(
             source_destination,
             message_ids,
             status,
-            payload_callback=persist_payload, cfg=_settings(job),
+            payload_callback=persist_payload, cfg=options,
         ))
         _check_cancel(uid)
         generated_ids = result[4] if isinstance(result, (list, tuple)) and len(result) > 4 else []
@@ -1391,12 +1403,13 @@ def _run_filebots(tg, job):
     except Exception as exc:
         job["step"] = "filebots_interrupted"
         job["last_error"] = str(exc)[:1800]
+        print(f"AUTO FILE BOT ERROR job={job['job_id']} {type(exc).__name__}: {str(exc)[:240]}", flush=True)
         _save_job(job)
         _panel(
             tg, job,
             "AUTO · FILE BOT STAGE INTERRUPTED\n\n" + job["last_error"] +
-            "\n\nAutomatic replay is blocked because helper bots may already have stored some files. Cancel this temporary job after checking the File Bot output.",
-            [[{"text": "CANCEL TEMPORARY JOB", "callback_data": "auto:cancel"}]],
+            "\n\nRetry reads existing links. Regenerate resends files only after confirmation.",
+            _link_options(),
         )
         return False
     job["step"] = "delivery"
@@ -1602,21 +1615,27 @@ def _caption_fake_buttons():
 def _next_task(tg, uid, start=False):
     _check_cancel(uid)
     saved = _active_jobs(uid)
-    if any(j["step"] not in _SCAN_STOPS | {"queued"} for j in saved):
+    if not saved:
+        return None
+    # A stopped scan is a barrier until the owner repairs, retries or explicitly skips it.
+    blocked = next((j for j in saved if j["step"] not in {"queued", "filebots_ready"}), None)
+    if blocked:
+        _STATES[uid] = blocked["job_id"]
+        if blocked["step"] in _SCAN_STOPS:
+            _recovery_panel(tg, blocked)
         return None
     queued = next((j for j in saved if j["step"] == "queued"), None)
     if queued:
         if _advance_queue(tg, queued, start=start):
-            print(f"AUTO QUEUE ADVANCED job={queued['job_id']} remaining={len(saved)}", flush=True)
+            print(f"AUTO CHANGE QUEUE job={queued['job_id']}", flush=True)
             return queued
-    elif saved:
-        # Bring the first unresolved scan back to the bottom of the owner's chat.
-        pending = saved[0]
-        previous = _STATES.get(uid)
-        _STATES[uid] = pending["job_id"]
-        if start or len(saved) > 1 or pending["job_id"] != previous:
-            _recovery_panel(tg, pending)
-    return None
+        return None
+    # Every remaining job has durable /change receipts. Publish in original queue order.
+    ready = saved[0]
+    _STATES[uid] = ready["job_id"]
+    if start:
+        _start_worker(tg, ready)
+    return ready
 
 
 
@@ -1658,7 +1677,7 @@ def _run_job(tg, job):
                 except _AutoCancelled:
                     raise
                 except Exception as exc:
-                    # No publishing has begun. Only advance after persisting the failed scan.
+                    # No publishing has begun. Preserve the task for an explicit retry.
                     if job.get("step") not in {"scanning", "scan_failed", "missing"}:
                         raise
                     if not _save_job(job, step="scan_failed", last_error=str(exc)[:1500]):
@@ -1666,13 +1685,8 @@ def _run_job(tg, job):
                     scanned = False
                     _panel(tg, job, "AUTO · SCAN BLOCKED\n" + job["last_error"], [_scan_actions()])
                 if not scanned:
-                    if job.get("step") not in _SCAN_STOPS:
-                        return
-                    print(f"AUTO SCAN DEFERRED job={job['job_id']} step={job['step']}", flush=True)
-                    following = _next_task(tg, uid)
-                    if not following:
-                        return
-                    job = following
+                    print(f"AUTO QUEUE PAUSED job={job['job_id']} step={job['step']}", flush=True)
+                    return
                 continue
             if step == "change":
                 with telegram_limits.operation(lambda: _check_cancel(uid)):
@@ -1680,6 +1694,12 @@ def _run_job(tg, job):
                         return
                 continue
             if step == "filebots_ready":
+                following = _next_task(tg, uid)
+                if not following:
+                    return
+                job = following
+                if job["step"] == "scanning":
+                    continue
                 with telegram_limits.operation(lambda: _check_cancel(uid)):
                     if not _run_filebots(tg, job):
                         return
@@ -1746,6 +1766,8 @@ def _run_job(tg, job):
                 [{"text": "RESUME", "callback_data": "auto:resume"}],
                 [{"text": "CANCEL", "callback_data": "auto:cancel"}],
             ]
+            if job["step"] in {"change", "delivery", "filebots_ready"}:
+                rows.append([_action("Skip This Task", "omit")])
         _panel(tg, job, "AUTO · PAUSED\n\n" + job["last_error"], rows)
     finally:
         with _LOCK:
@@ -1871,11 +1893,6 @@ def handle_message(msg, tg, is_admin, admin_ids):
             tg("sendMessage", {"chat_id": cid, "text": "MongoDB temporary storage is unavailable. /auto was not started."})
             _delete_input(tg, cid, mid)
             return True
-        try:
-            first_name = _boundary(True)
-        except Exception:
-            tg("sendMessage", {"chat_id": cid, "text": "Could not load /auto settings. Try again later."})
-            return True
         job_id = secrets.token_hex(12)
         job = {
             "job_id": job_id,
@@ -1892,7 +1909,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
         _STATES[int(uid)] = job_id
         _panel(
             tg, job,
-            f"AUTO · STEP 1/3\nForward the FIRST {first_name} Episode video from the source channel, or send its Telegram message link.",
+            "AUTO · STEP 1/3\nForward the FIRST video in the range (any labelled quality), or send its Telegram link.",
         )
         _delete_input(tg, cid, mid)
         return True
@@ -1909,6 +1926,16 @@ def handle_message(msg, tg, is_admin, admin_ids):
     if command:
         return False
 
+    if job["step"] in _LINK_ERRORS and job.get("await_bounds") and uid not in _RUNNING:
+        match = re.fullmatch(r"(\d{1,10})[ ,\-]+(\d{1,10})", text)
+        if not match or not 0 < int(match[1]) <= int(match[2]) < int(match[1]) + 20000:
+            _panel(tg, job, "AUTO · Send two valid generated post IDs, e.g. 501 536.", [[_action("Back", "back")]])
+            return True
+        window = dict(job.get("link_window") or {}, bounds=[int(match[1]), int(match[2])])
+        if _save_job(job, step="filebots_ready", link_window=window, recheck=True, await_bounds=False, last_error=""):
+            _delete_input(tg, uid, mid)
+            _start_worker(tg, job)
+        return True
     check = job.get("copy_check")
     if check and check[3] and uid not in _RUNNING and cid == uid:
         pending = _pending_copy(job)
@@ -1945,18 +1972,13 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _panel(tg, job, "Could not resolve the FIRST source message. Forward it from its original channel or paste its Telegram link.")
             _delete_input(tg, cid, mid)
             return True
-        try:
-            last_name = _boundary(False)
-        except Exception:
-            _panel(tg, job, "Could not load /auto settings. Try again later.")
-            return True
         job["source_chat_id"] = int(source_chat)
         job["first_id"] = int(source_id)
         job["step"] = "last"
         _save_job(job)
         _panel(
             tg, job,
-            "AUTO · STEP 2/3\nFIRST saved: message {}.\nNow forward the LAST {} Episode video from the SAME source channel, or send its Telegram link.".format(source_id, last_name),
+            f"AUTO · STEP 2/3\nFIRST saved: message {source_id}.\nForward the LAST video from the same channel (any labelled quality), or send its Telegram link.",
         )
         _delete_input(tg, cid, mid)
         return True
@@ -2093,6 +2115,81 @@ def _scan_actions():
     return [_action("Retry Scan", "retry"), _action("Skip This Task", "skip")]
 
 
+_LINK_ERRORS = {"filebots_started", "filebots_interrupted"}
+
+
+def _link_options():
+    return [[_action("Retry Existing Links", "recheck")],
+            [_action("Select Link Range", "bounds"), _action("Regenerate", "regen")],
+            [_action("Skip This Task", "omit")]]
+
+
+def _error_action(tg, job, data):
+    uid = int(job["uid"])
+    step = job["step"]
+    if data == "auto:back":
+        if job.get("decision") or job.get("await_bounds"):
+            _save_job(job, decision=None, await_bounds=False)
+        return False
+    if data.startswith("auto:agree:"):
+        decision = job.get("decision")
+        if not decision or decision[1:] != [step, data.split(":")[-1]]:
+            return True
+        action = decision[0]
+        if action == "omit":
+            notice = "Task skipped. Already sent messages were kept."
+            if _save_job(job, step="skipped", status="completed", decision=None,
+                         report_text=notice, reported=False):
+                _archive(tg, job, notice)
+                _finish_queue(tg, uid)
+                _next_task(tg, uid, start=True)
+        elif action == "regen" and step in _LINK_ERRORS:
+            if _save_job(job, step="filebots_ready", decision=None, recheck=False,
+                         await_bounds=False, link_window=None, last_error=""):
+                _start_worker(tg, job)
+        elif action == "redeliver" and step == "delivery_uncertain":
+            _, items = _collections()
+            pending = list(_iter_items(job["job_id"], {"kind": "pending", "operation": "delivery"}))
+            if len(pending) != 1:
+                return True
+            guard = {"_id": pending[0]["_id"], "job_id": job["job_id"], "kind": "pending", "operation": "delivery"}
+            if items.update_one(guard, {"$set": {"kind": "retry_authorized"}}).matched_count:
+                if _save_job(job, step="delivery", decision=None, last_error=""):
+                    _start_worker(tg, job)
+        return True
+    if data == "auto:omit" or (data == "auto:regen" and step in _LINK_ERRORS) or (
+            data == "auto:redeliver" and step == "delivery_uncertain"):
+        if step in {"queued", "first", "last", "details"}:
+            return True
+        action = data.split(":")[1]
+        token = secrets.token_hex(6)
+        warning = {"omit": "Skip only this task? Existing posts will remain.",
+                   "regen": "Send all processed files to the helpers again? This may create duplicate links.",
+                   "redeliver": "Check the destination first. Retry only if this post is missing."}[action]
+        if action == "redeliver":
+            pending = list(_iter_items(job["job_id"], {"kind": "pending", "operation": "delivery"}))
+            if len(pending) != 1:
+                return True
+            warning += "\nDestination and part: " + pending[0]["_id"].split(":delivery:")[-1]
+        if _save_job(job, decision=[action, step, token], await_bounds=False):
+            _panel(tg, job, "AUTO · CONFIRM\n" + warning,
+                   [[_action("Confirm", "agree:" + token)], [_action("Back", "back")]])
+        return True
+    if step not in _LINK_ERRORS or data not in {"auto:recheck", "auto:bounds"}:
+        return False
+    window = job.get("link_window") or {}
+    if data == "auto:bounds" or not window.get("bounds"):
+        if _save_job(job, await_bounds=True, decision=None):
+            _panel(tg, job, "AUTO · EXISTING LINKS\nSend the first and last generated message IDs "
+                   f"from the configured links channel {_settings(job)['links_channel']} as two numbers, e.g. 501 536. "
+                   "Select only this task's posts. No files will be sent.",
+                   [[_action("Back", "back")]])
+    elif _save_job(job, step="filebots_ready", recheck=True, await_bounds=False, decision=None, last_error=""):
+        _start_worker(tg, job)
+    return True
+
+
+
 
 
 def _pending_copy(job):
@@ -2189,14 +2286,21 @@ def _recovery_panel(tg, job):
     if job.get("last_error"):
         lines.append(str(job["last_error"])[:900])
     rows = []
-    if step in _UNSAFE_REPLAY:
+    if step in _LINK_ERRORS:
+        lines.append("Recheck the existing links or select their message IDs. Regenerate only if necessary.")
+        rows.extend(_link_options())
+    elif step in _UNSAFE_REPLAY:
         lines.append("Delivery may already have occurred. Automatic replay is blocked to avoid duplicates.")
+    elif step == "scanning":
+        rows.extend([[_action("Continue", "resume")], _scan_actions()])
     elif step in _SCAN_STOPS:
         if step in {"missing", "missing_input"}:
             rows.append([_action("Add Missing Quality", "missing:add")])
         rows.append(_scan_actions())
     else:
         lines.append(_INPUT_STEPS.get(step, "Continue from the last saved checkpoint."))
+        if step in {"change", "delivery", "filebots_ready"}:
+            rows.append([_action("Skip This Task", "omit")])
         rows.append([_action("Continue", "start" if step == "queued" else "resume")])
     rows.append([_action("Remove All Saved Tasks", "remove")])
     old_panel = job.get("panel_message_id")
@@ -2210,7 +2314,7 @@ def _recovery_panel(tg, job):
 
 def _scan_action(tg, job, action):
     uid = int(job["uid"])
-    if job["step"] not in _SCAN_STOPS:
+    if job["step"] not in _SCAN_STOPS | {"scanning"}:
         return
     jobs, _ = _collections()
     guard = {"_id": job["_id"], "uid": uid, "status": "active", "step": job["step"],
@@ -2256,6 +2360,8 @@ def handle_callback(cq, tg, is_admin, admin_ids):
                 _copy_check(tg, job, pending, confirm=data.startswith("auto:absent:"))
         return True
     if uid in _RUNNING and data != "auto:cancel":
+        return True
+    if _error_action(tg, job, data):
         return True
     if data.startswith(("auto:proof:", "auto:absent:", "auto:check:", "auto:send:")):
         _, action, token = data.split(":")

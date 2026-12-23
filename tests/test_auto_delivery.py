@@ -239,3 +239,45 @@ class AutoDeliveryTests(unittest.TestCase):
                       "Episode 1 720p https://t.me/LexiAnimeBot?start=a https://t.me/LexiAnimeBot?start=b"):
             with self.assertRaises(RuntimeError):
                 links._verified_payloads({"LexiAnimeBot": [1]}, metadata, [SimpleNamespace(id=55, message=value)])
+
+
+class LinkRecoveryTests(unittest.TestCase):
+    def post(self, mid, token="abc", quality=480):
+        return SimpleNamespace(id=mid, message=f"Episode 1 {quality}p https://t.me/LexiAnimeBot?start={token}")
+
+    def test_duplicate_and_conflicting_outputs(self):
+        alloc = {"LexiAnimeBot": [101, 102]}
+        metadata = {101: "Episode 1 480p", 102: "Episode 1 720p"}
+        pair = [self.post(41), self.post(42)]
+        with self.assertRaisesRegex(RuntimeError, "720"):
+            links._verified_payloads(alloc, metadata, pair)
+        with self.assertRaisesRegex(RuntimeError, "conflicting"):
+            links._verified_payloads(alloc, metadata, pair + [self.post(43, "other")])
+        with self.assertRaisesRegex(RuntimeError, "reused"):
+            links._verified_payloads(alloc, metadata, pair + [self.post(43, quality=720)])
+
+    def test_recheck_never_contacts_helpers(self):
+        import asyncio
+        post = self.post
+
+        class Reader:
+            async def get_entity(self, chat):
+                return chat
+
+            async def get_messages(self, chat, ids):
+                return [SimpleNamespace(id=i, message="Episode 1 480p", media=True, action=None) for i in ids]
+
+            async def iter_messages(self, chat, **kw):
+                self.query = chat, kw
+                yield post(41)
+                yield post(42)
+
+        for allocation in (None, {"LexiAnimeBot": [101]}):
+            client, saved = Reader(), []
+            cfg = auto.policy.defaults()
+            cfg.update(helpers=["LexiAnimeBot"], _recheck={"bounds": [41, 42], "allocation": allocation})
+            result = asyncio.run(links._run(client, -3, 101, 101, -4, lambda t: None,
+                                            saved.append, exact_ids=[101], cfg=cfg))
+            self.assertEqual(client.query, (-4, dict(min_id=40, max_id=43, reverse=True)))
+            self.assertEqual(result[4], [41])
+            self.assertEqual([p["source_id"] for p in saved], [101])

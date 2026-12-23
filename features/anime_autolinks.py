@@ -67,7 +67,7 @@ def helper_link(url, names=HELPER_BOTS):
     return None
 
 
-def _verified_payloads(allocation, metadata, messages, cfg=None):
+def _verified_payloads(allocation, metadata, messages, cfg=None, manual=False):
     """Strict /auto matching. Neither helper response order nor URL payloads imply an episode."""
     from features import auto, auto_config
     expected = {}
@@ -75,12 +75,13 @@ def _verified_payloads(allocation, metadata, messages, cfg=None):
         for mid in ids:
             caption = metadata[mid]
             episode, quality = auto._episode_number(caption, cfg), auto._quality(caption, cfg)
-            key = (bot, episode, quality)
+            key = (None if manual else bot, episode, quality)
             if not episode or quality not in auto_config.keys(cfg) or key in expected:
                 raise RuntimeError("The processed video does not have a unique episode and quality.")
             expected[key] = mid, auto._season_number(caption, cfg)
     verified = []
-    seen = set()
+    seen = {}
+    matched = {}
     for message in messages:
         raw = set(_message_urls(message))
         links = {helper_link(url, allocation) for url in raw if "?start=" in url.lower()}
@@ -91,18 +92,32 @@ def _verified_payloads(allocation, metadata, messages, cfg=None):
         bot, url = links.pop()
         text = re.sub(r"(?:https?://|tg://|(?:www\.)?t\.me/)[^\s<>]+", "", _message_text(message), flags=re.I)
         episode, quality = auto._episode_number(text, cfg), auto._quality(text, cfg)
-        item = expected.pop((bot, episode, quality), None)
-        if item is None or url in seen:
-            raise RuntimeError("Unmatched or duplicate File Bot post. Each link needs an episode and quality.")
+        key = (None if manual else bot, episode, quality)
+        if key not in expected:
+            raise RuntimeError(f"Post {message.id}: unexpected helper or missing/unmatched labels "
+                               f"({bot}, episode {episode}, quality {quality}).")
+        if url in seen and seen[url] != key:
+            raise RuntimeError(f"Post {message.id}: same URL reused for different episodes or qualities.")
+        item = expected[key]
         source_id, season = item
         supplied = auto._season_number(text, cfg)
         if supplied is not None and season is not None and season != supplied:
             raise RuntimeError("File Bot season differs from the source video.")
-        seen.add(url)
+        if key in matched:
+            previous_url, previous_id = matched[key]
+            if previous_url != url:
+                raise RuntimeError(f"Posts {previous_id} and {message.id}: conflicting links for "
+                                   f"episode {episode}, quality {quality}. Correct the output and retry.")
+            log.warning("AUTO identical File Bot reply ignored posts=%s,%s source=%s", previous_id, message.id, source_id)
+            continue
+        matched[key] = url, message.id
+        seen[url] = key
         verified.append({"message_id": int(message.id), "source_id": source_id, "episode": episode,
                          "quality": quality, "url": url, "text": _message_text(message)})
-    if expected:
-        raise RuntimeError(f"{len(expected)} processed videos have no verified links.")
+    missing = expected.keys() - matched.keys()
+    if missing:
+        labels = ", ".join(f"E{ep} {q}p" for _, ep, q in list(missing)[:12])
+        raise RuntimeError(f"{len(missing)} processed videos have no verified links: {labels}")
     return verified
 
 
@@ -299,6 +314,29 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
     if not messages:
         raise RuntimeError("No usable messages were found in the selected source range.")
 
+    recovery = options.get("_recheck")
+    if exact_ids is not None and recovery:
+        first, last = recovery["bounds"]
+        if not 0 < first <= last or last - first >= 20000:
+            raise RuntimeError("Select a valid generated link range.")
+        allocation = recovery.get("allocation")
+        manual = not allocation
+        if manual:
+            allocation = {bot: [] for bot in bots}
+            allocation[bots[0]] = messages
+        if sorted(mid for ids in allocation.values() for mid in ids) != sorted(messages):
+            raise RuntimeError("Saved helper allocation differs from the processed message IDs.")
+        outputs = [m async for m in client.iter_messages(
+            links_channel, min_id=first - 1, max_id=last + 1, reverse=True)]
+        verified = _verified_payloads(allocation, source_metadata, outputs, cfg, manual=manual)
+        ids = sorted({item["message_id"] for item in verified})
+        if len(ids) != len(messages):
+            raise RuntimeError("Generated message IDs do not match the processed videos.")
+        for item in verified:
+            await asyncio.to_thread(payload_callback, item)
+        return links_channel, ids[0], ids[-1], links_channel, ids, []
+
+
     # Snapshot the dedicated output channel before any bot can generate links.
     before = await client.get_messages(links_channel, limit=1)
     before_id = int(before[0].id) if before else 0
@@ -345,6 +383,9 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
         minimum = min(len(allocation[bot]) for bot in responders)
         choices = [bot for bot in responders if len(allocation[bot]) == minimum]
         allocation[random.choice(choices)].append(message)
+    checkpoint = options.get("_checkpoint") if exact_ids is not None else None
+    if checkpoint:
+        await asyncio.to_thread(checkpoint, allocation, before_id, None)
     for bot in responders:
         if not allocation[bot]:
             await client.send_message(bot, "/cancel")
@@ -358,7 +399,7 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
             continue
         expected = len(assigned)
         last_error = None
-        for attempt in range(MAX_COUNT_RETRIES + 1):
+        for attempt in range(1 if exact_ids is not None else MAX_COUNT_RETRIES + 1):
             if attempt:
                 sent_at, prompt = await _start_collecting(client, bot, prompt_timeout)
                 if prompt is None:
@@ -374,7 +415,7 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
                                                         options.get("count_timeout", COUNT_TIMEOUT))
                 if panel is None or actual != expected:
                     last_error = RuntimeError(f"{bot}: expected {expected}, panel count was {actual!r}")
-                    await progress(f"{bot}: count mismatch ({actual}/{expected}); retry {attempt + 1}.")
+                    await progress(f"{bot}: count mismatch ({actual}/{expected}).")
                     continue
                 button = None
                 for row in (getattr(panel, "buttons", None) or []):
@@ -409,6 +450,8 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
 
     latest = await client.get_messages(links_channel, limit=1)
     output_last_id = int(latest[0].id) if latest else 0
+    if checkpoint:
+        await asyncio.to_thread(checkpoint, allocation, before_id, output_last_id)
     generated_ids = []
     generated_payloads = []
     received_by_bot = {bot: 0 for bot, _, _ in ready}
