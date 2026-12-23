@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from core.mongo_storage import _MemoryCollection
 from features import auto
@@ -28,7 +28,8 @@ class SequenceTests(unittest.TestCase):
         if "_id" not in self.job:
             self.assertTrue(auto._save_job(self.job, last_id=100 + len(captions)))
         with patch.object(auto, "_inspect_one", inspect), patch.object(auto, "_panel"):
-            return auto._scan_range(None, self.job)
+            self.tg = Mock(return_value={"ok": True})
+            return auto._scan_range(self.tg, self.job)
 
     def pairs(self):
         return [(row["episode"], row["quality"]) for row in
@@ -90,3 +91,25 @@ class SequenceTests(unittest.TestCase):
         self.assertFalse(self.scan(["Episode 1 480p", "Episode 1 1080p"]))
         self.assertEqual(self.job["step"], "missing")
         self.assertEqual(self.job["missing_count"], 1)
+
+    def test_typo_forwards_only_bad_original_and_accepts_upload(self):
+        self.assertFalse(self.scan(["Episode 1 480p", "Episode 1 730p", "Episode 1 1080p"]))
+        self.tg.assert_called_once_with("forwardMessage", {"chat_id": 56, "from_chat_id": -5,
+                                                          "message_id": 102, "disable_notification": True})
+        self.assertEqual(self.job["step"], "missing")
+        upload = {"video": {"file_id": "replacement"}, "message_id": 101}
+        self.assertEqual(auto._scan_extra_message(self.tg, self.job, upload), "")
+        self.assertEqual(auto._missing_qualities(self.job), ([], []))
+        self.assertIn((1, "720"), self.pairs())
+
+    def test_multiple_missing_require_labels(self):
+        self.assertFalse(self.scan(["Episode 1 480p", "Episode 2 1080p"]))
+        upload = {"video": {"file_id": "replacement"}, "message_id": 105}
+        self.assertIn("caption", auto._scan_extra_message(self.tg, self.job, upload))
+        upload["caption"] = "Episode 2 720p"
+        self.assertEqual(auto._scan_extra_message(self.tg, self.job, upload), "")
+        self.assertIn((2, "720"), self.pairs())
+
+    def test_duplicate_forwards_both_candidates(self):
+        self.assertFalse(self.scan(["Episode 1 480p", "Episode 1 720p", "Episode 1 720p", "Episode 1 1080p"]))
+        self.assertEqual([c.args[1]["message_id"] for c in self.tg.call_args_list], [102, 103])
