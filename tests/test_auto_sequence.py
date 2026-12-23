@@ -113,3 +113,43 @@ class SequenceTests(unittest.TestCase):
     def test_duplicate_forwards_both_candidates(self):
         self.assertFalse(self.scan(["Episode 1 480p", "Episode 1 720p", "Episode 1 720p", "Episode 1 1080p"]))
         self.assertEqual([c.args[1]["message_id"] for c in self.tg.call_args_list], [102, 103])
+
+    def mob_sample(self):
+        self.job["parsed_details"]["season"] = "03"
+        pairs = [(e, q) for e in range(1, 11) for q in (480, 720, 1080)]
+        pairs[13], pairs[14] = pairs[14], pairs[13]
+        pairs += [(12, 480), (11, 720), (11, 1080), (12, 1080), (12, 720), (12, 480)]
+        return [f"MOB PSYCHO 100\n• Season: 03\n• Episode: {e:02d}\n• Audio track: Hindi\n• Quality: {q}p"
+                for e, q in pairs]
+
+    def test_mob_missing_and_duplicate_together(self):
+        self.assertFalse(self.scan(self.mob_sample()))
+        self.assertEqual(self.job["step"], "scan_failed")
+        self.assertIn("Episode 11 480p", self.job["last_error"])
+        self.assertIn("Episode 12 480p", self.job["last_error"])
+        self.assertEqual([c.args[1]["message_id"] for c in self.tg.call_args_list], [131, 136])
+
+    def test_mob_corrected_with_last_480_and_unordered_episodes(self):
+        captions = self.mob_sample()
+        captions[30] = captions[30].replace("Episode: 12", "Episode: 11")
+        captions[0], captions[18] = captions[18], captions[0]
+        self.assertTrue(self.scan(captions))
+        self.assertEqual((self.job["first_episode"], self.job["last_episode"]), (1, 12))
+        self.assertEqual(auto._missing_qualities(self.job), ([], []))
+
+    def test_first_and_last_missing_slots(self):
+        self.assertFalse(self.scan(["Episode 1 1080p", "Episode 1 720p", "Episode 2 480p"]))
+        self.assertEqual(self.job["step"], "missing")
+        self.assertEqual(auto._missing_qualities(self.job)[0], [(1, ["480"]), (2, ["720", "1080"])])
+
+    def test_receipts_reject_mismatch_and_duplicate_ids(self):
+        self.assertTrue(self.scan(["Episode 1 720p", "Episode 1 1080p", "Episode 1 480p"]))
+        for src, q, mid in [(101, "720", 29), (102, "1080", 48), (103, "480", 12)]:
+            self.assertTrue(auto._mark_processed(self.job, -99, src, mid, q))
+        self.assertEqual(auto._processed_ids_for_filebots(self.job, -99), [12, 29, 48])
+        auto._mark_processed(self.job, -99, 101, 48, "720")
+        with self.assertRaises(RuntimeError):
+            auto._processed_ids_for_filebots(self.job, -99)
+        auto._mark_processed(self.job, -99, 101, 29, "480")
+        with self.assertRaises(RuntimeError):
+            auto._processed_ids_for_filebots(self.job, -99)
