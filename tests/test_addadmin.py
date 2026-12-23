@@ -28,9 +28,14 @@ class AddAdminTests(unittest.TestCase):
         self.assertIn("manage_welcome_messages", mtproto_admin._CHANNEL_RIGHTS)
         self.assertIn("manage_welcome_messages", mtproto_admin._GROUP_RIGHTS)
 
-    def test_mtproto_right_lists_include_manage_ranks(self):
-        self.assertIn("manage_ranks", mtproto_admin._CHANNEL_RIGHTS)
-        self.assertIn("manage_ranks", mtproto_admin._GROUP_RIGHTS)
+    def test_rank_permission_only_when_delegable_in_groups(self):
+        select = mtproto_admin._requested_rights
+        supported = {"manage_ranks"}
+        self.assertNotIn("manage_ranks", select(True, True, None, supported))
+        self.assertNotIn("manage_ranks", select(False, True, None, set()))
+        self.assertNotIn("manage_ranks", select(False, False, None, supported))
+        self.assertIn("manage_ranks", select(False, True, None, supported))
+        self.assertIn("add_admins", select(True, False, None, set()))
 
     def test_mtproto_receives_names_not_ids(self):
         state = {"chat_id": -100123, "user_ids": ["alpha_user", "beta_user"], "bot_ids": ["bot_user"]}
