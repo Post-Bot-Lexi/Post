@@ -122,3 +122,29 @@ class DeliveryTests(unittest.TestCase):
             else:
                 self.assertEqual((data["type"], data["cover"]), ("video", "new-photo"))
                 self.assertEqual(data["media"], "original" if i == 1 else "another")
+
+    def test_twenty_two_tasks_with_optional_blocked_second_scan(self):
+        for blocked in (False, True, "exception"):
+            for i in range(1, 23):
+                self.jobs.insert_one(dict(uid=self.uid, _id=str(i), job_id=str(i), queue_index=i,
+                                          status="active", step="queued"))
+            sent = []
+            def scan(tg, job):
+                if blocked and job["queue_index"] == 2:
+                    if blocked == "exception":
+                        raise RuntimeError("Invalid episode range")
+                    auto._save_job(job, step="scan_failed")
+                    return False
+                return auto._save_job(job, step="delivery")
+            with (patch.object(auto, "_start_worker", side_effect=lambda tg, j: auto._run_job(tg, j) or True),
+                  patch.object(auto, "_scan_range", side_effect=scan),
+                  patch.object(auto, "_run_delivery", side_effect=lambda tg, j: sent.append(j["queue_index"]))):
+                self.assertTrue(auto._begin_queue(self.tg, self.uid))
+                self.assertEqual(sent, [i for i in range(1, 23) if not blocked or i != 2])
+                if blocked:
+                    pending = auto._load_job(self.uid)
+                    self.assertEqual(pending["job_id"], "2")
+                    blocked = False
+                    auto._scan_action(self.tg, pending, "auto:retry")
+                self.assertEqual(sorted(sent), list(range(1, 23)))
+                self.assertFalse(auto._active_jobs(self.uid))

@@ -157,7 +157,8 @@ def _active_jobs(uid):
 
 def _current_job(uid):
     saved = _active_jobs(uid)
-    return next((j for j in saved if j.get("step") != "queued"), saved[-1] if saved else None)
+    running = next((j for j in saved if j["step"] not in _SCAN_STOPS | {"queued"}), None)
+    return running or next((j for j in saved if j["step"] in _SCAN_STOPS), saved[-1] if saved else None)
 
 
 def _queue_controls(tg, job):
@@ -1528,15 +1529,55 @@ def _caption_fake_buttons():
     return copy.deepcopy(_CAPTION_BUTTONS) if isinstance(_CAPTION_BUTTONS, dict) else None
 
 
+def _next_task(tg, uid, start=False):
+    _check_cancel(uid)
+    saved = _active_jobs(uid)
+    if any(j["step"] not in _SCAN_STOPS | {"queued"} for j in saved):
+        return None
+    queued = next((j for j in saved if j["step"] == "queued"), None)
+    if queued:
+        if _advance_queue(tg, queued, start=start):
+            print(f"AUTO QUEUE ADVANCED job={queued['job_id']} remaining={len(saved)}", flush=True)
+            return queued
+    elif saved:
+        # Bring the first unresolved scan back to the bottom of the owner's chat.
+        pending = saved[0]
+        previous = _STATES.get(uid)
+        _STATES[uid] = pending["job_id"]
+        if start or len(saved) > 1 or pending["job_id"] != previous:
+            _recovery_panel(tg, pending)
+    return None
+
+
+
 def _run_job(tg, job):
     uid = int(job["uid"])
     try:
         while True:
             _check_cancel(uid)
             step = str(job.get("step") or "")
+            print(f"AUTO STAGE job={job['job_id']} task={job.get('queue_index')} step={step}", flush=True)
             if step == "scanning":
-                if not _scan_range(tg, job):
-                    return
+                try:
+                    scanned = _scan_range(tg, job)
+                except _AutoCancelled:
+                    raise
+                except Exception as exc:
+                    # No publishing has begun. Only advance after persisting the failed scan.
+                    if job.get("step") not in {"scanning", "scan_failed", "missing"}:
+                        raise
+                    if not _save_job(job, step="scan_failed", last_error=str(exc)[:1500]):
+                        raise
+                    scanned = False
+                    _panel(tg, job, "AUTO · SCAN BLOCKED\n" + job["last_error"], [_scan_actions()])
+                if not scanned:
+                    if job.get("step") not in _SCAN_STOPS:
+                        return
+                    print(f"AUTO SCAN DEFERRED job={job['job_id']} step={job['step']}", flush=True)
+                    following = _next_task(tg, uid)
+                    if not following:
+                        return
+                    job = following
                 continue
             if step == "change":
                 with telegram_limits.operation(lambda: _check_cancel(uid)):
@@ -1560,6 +1601,13 @@ def _run_job(tg, job):
                     raise RuntimeError("Could not checkpoint completion. Resume to verify delivery receipts.")
                 notice = "✨ Posted episodes {}–{} in order.".format(
                     job.get("first_episode", "?"), job.get("last_episode", "?"))
+                remaining = _active_jobs(uid)
+                if remaining:
+                    waiting = sum(j["step"] in _SCAN_STOPS for j in remaining)
+                    notice += f"\nQueue: {len(remaining) - waiting} pending · {waiting} need attention."
+                else:
+                    notice += "\nAll tasks in the queue have finished."
+                print(f"AUTO TASK DELIVERED job={job['job_id']} remaining={len(remaining)}", flush=True)
                 if job.get("pin_failures"):
                     notice += "\nPin failed in " + ", ".join(job["pin_failures"]) + ". Check pin permissions."
                 try:
@@ -1571,13 +1619,10 @@ def _run_job(tg, job):
                 _delete_input(tg, uid, job.get("details_message_id"))
                 _cleanup_job(uid, job["job_id"])
                 _check_cancel(uid)
-                remaining = _active_jobs(uid)
-                if not remaining or remaining[0].get("step") != "queued":
+                following = _next_task(tg, uid)
+                if not following:
                     return
-                job = remaining[0]
-                if not _advance_queue(tg, job):
-                    return
-                print(f"AUTO QUEUE ADVANCED job={job['job_id']} remaining={len(remaining)}", flush=True)
+                job = following
                 continue
             return
     except _AutoCancelled:
@@ -1954,7 +1999,7 @@ def _scan_action(tg, job, action):
     try:
         _finish_panel(tg, job, "Skipped this task. No videos were processed.")
     finally:
-        _begin_queue(tg, uid)
+        _next_task(tg, uid, start=True)
 
 
 

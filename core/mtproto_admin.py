@@ -23,13 +23,21 @@ _CHANNEL_RIGHTS = (
     "change_info", "post_messages", "edit_messages", "delete_messages",
     "ban_users", "invite_users", "add_admins", "anonymous", "manage_call",
     "other", "post_stories", "edit_stories", "delete_stories",
-    "manage_direct_messages", "manage_welcome_messages", "manage_ranks",
+    "manage_direct_messages", "manage_welcome_messages",
 )
 _GROUP_RIGHTS = (
     "change_info", "delete_messages", "ban_users", "invite_users",
     "pin_messages", "add_admins", "anonymous", "manage_call", "other",
     "manage_topics", "manage_welcome_messages", "manage_ranks",
 )
+
+
+def _requested_rights(broadcast, creator, actor_rights, supported):
+    allowed = _CHANNEL_RIGHTS if broadcast else _GROUP_RIGHTS
+    # Member tags are group-only and not exposed by every MTProto layer.
+    return tuple(name for name in allowed if name != "manage_ranks" or (
+        name in supported and (creator or getattr(actor_rights, name, False))
+    ))
 
 
 def _ensure_loop():
@@ -107,7 +115,8 @@ async def _promote(chat_id, target_names, bot_names, user_refs):
     if not actor_is_creator and not (actor_rights and getattr(actor_rights, "add_admins", False)):
         return ["MTProto account must be the owner or an administrator with Add Administrators / Promote Members permission."]
 
-    allowed = _CHANNEL_RIGHTS if getattr(chat, "broadcast", False) else _GROUP_RIGHTS
+    supported = set(inspect.signature(types.ChatAdminRights).parameters)
+    allowed = _requested_rights(getattr(chat, "broadcast", False), actor_is_creator, actor_rights, supported)
     if actor_is_creator:
         granted = {name: (name != "anonymous") for name in allowed}
     else:
@@ -116,7 +125,6 @@ async def _promote(chat_id, target_names, bot_names, user_refs):
     if not granted.get("add_admins"):
         return ["MTProto account does not have the permission to delegate Promote Members."]
 
-    supported = set(inspect.signature(types.ChatAdminRights).parameters)
     missing = set(allowed) - {"anonymous"} - granted.keys()
     unsupported = set(granted) - supported
     if missing or unsupported:
