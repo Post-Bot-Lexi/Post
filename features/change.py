@@ -1,4 +1,5 @@
 """Combined caption + cover workflow started with /change."""
+from core import delivery_pin
 import html
 from features import destination_picker as _destination_picker
 import os
@@ -222,6 +223,7 @@ def _queue_progress_persist(uid, task):
             {"_id": f"{int(uid)}:{task_id}", "uid": int(uid)},
             {"$set": {
                 "task.change_delivery_cursors": dict(task.get("change_delivery_cursors") or {}),
+                "task.first_delivery_ids": dict(task.get("first_delivery_ids") or {}),
                 "updated_at": time.time(),
             }},
         )
@@ -942,7 +944,7 @@ def _telegram_with_retry(call, *args, **kwargs):
         time.sleep(_telegram_retry_delay(result, attempt))
         attempt += int(not is_flood_wait)
 
-def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption, entities, count_start, token="", cover_id=None, metadata_chat_id=None, start_ordinal=1, source_message_override=None, quality_shift=0, quality_start=0, quality_final=3, progress_callback=None, quality_stage_override=None, round_count=False, resume_after_id=0, completed_before=0):
+def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption, entities, count_start, token="", cover_id=None, metadata_chat_id=None, start_ordinal=1, source_message_override=None, quality_shift=0, quality_start=0, quality_final=3, progress_callback=None, quality_stage_override=None, round_count=False, resume_after_id=0, completed_before=0, pin_state=None):
     """Copy in ascending message-ID order; stop at the first unavailable or failed item."""
     copied = max(0, int(completed_before or 0))
     skipped = missing = ignored = 0
@@ -1137,6 +1139,8 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
         copied += 1
         if delivered_mid:
             delivered_message_ids.append(int(delivered_mid))
+            if pin_state is not None and copied == 1:
+                delivery_pin.first(tg, pin_state, destination, delivered_mid)
         if callable(progress_callback):
             try:
                 progress_callback(copied, skipped, source_mid)
@@ -1269,6 +1273,7 @@ def _copy_multiple_quality_rounds(tg, uid, state, source_chat, first_id, last_id
                         source_message_override=(dict(post, _auto_caption_above=True)
                                                  if state.get("auto_caption_above") else post),
                         quality_stage_override=stage,
+                        pin_state=state if delivery_callback is None else None,
                         round_count=True,
                     )
                     if callable(delivery_callback):
@@ -2202,6 +2207,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 outcome = _copy_change_range(
                     tg, cid, mid, mid, int(destination),
                     caption, entities, int(state.get("count") or 0), token=token,
+                    pin_state=state,
                     cover_id=state.get("cover_id"), metadata_chat_id=uid,
                     start_ordinal=(
                         (int(state.get("quality_count") or 0) % max(1, int(state.get("quality_shift") or 1))) + 1
@@ -2468,6 +2474,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                         start_ordinal=range_args["start_ordinal"],
                         resume_after_id=int(cursor.get("message_id") or first_id - 1),
                         completed_before=int(cursor.get("copied") or 0),
+                        pin_state=state,
                         progress_callback=_make_range_progress(int(destination)),
                     )
                 with ThreadPoolExecutor(max_workers=min(8, len(destinations))) as executor:
@@ -2638,6 +2645,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 result = _telegram_http_post(API.format(token) + "/sendDocument", data=payload, timeout=180).json()
             if not result.get("ok"):
                 raise RuntimeError(result.get("description", "Telegram could not return the updated file"))
+            delivery_pin.first(tg, state, payload["chat_id"], (result.get("result") or {}).get("message_id"))
             with _LOCK:
                 state = _STATES.get(uid)
                 if state:

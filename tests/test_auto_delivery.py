@@ -110,6 +110,8 @@ class AutoDeliveryTests(unittest.TestCase):
 
         def telegram(method, payload):
             if payload["chat_id"] == -1003:
+                if method == "pinChatMessage":
+                    return {"ok": True}
                 sent.append((method, payload))
             return {"ok": True, "result": {"message_id": payload.get("message_id") or len(sent)}}
 
@@ -145,6 +147,9 @@ class AutoDeliveryTests(unittest.TestCase):
         with patch.object(anime, "_wait_destination_send_slot"):
             for _ in range(2):
                 self.assertTrue(auto._run_delivery(telegram, self.job))
+        self.assertEqual(sent.pop(1), ("pinChatMessage", {
+            "chat_id": -1003, "message_id": 1, "disable_notification": True,
+        }))
         self.assertEqual([m for m,p in sent], ["sendMessage", "copyMessage", "sendSticker",
                                              "sendMessage", "sendPhoto", "sendSticker"])
         photo = sent[4][1]

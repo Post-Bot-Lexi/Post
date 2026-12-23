@@ -14,6 +14,7 @@ from test_auto_delivery import UniqueCollection
 
 def simulate(cfg=None, start=1):
     uploads, posts = [], []
+    pins = []
     keys = auto.policy.keys(cfg) if cfg else ("480", "720", "1080")
     job = dict(
         job_id="round",
@@ -57,6 +58,9 @@ def simulate(cfg=None, start=1):
     def telegram(method, payload):
         if payload["chat_id"] < 0:
             assert payload["chat_id"] == -1003
+            if method == "pinChatMessage":
+                pins.append(payload)
+                return {"ok": True}
             posts.append([method, payload])
         return {"ok": True, "result": {"message_id": payload.get("message_id") or len(posts) + 500}}
 
@@ -95,6 +99,7 @@ def simulate(cfg=None, start=1):
         assert auto._map_filebot_payloads(job, len(ids))
         assert auto._run_delivery(telegram, job)
         assert auto._run_delivery(telegram, job)
+    assert pins == [{"chat_id": -1003, "message_id": 501, "disable_notification": True}]
     return sorted(uploads, key=lambda x: (x["chat_id"], x["video"])), posts
 
 

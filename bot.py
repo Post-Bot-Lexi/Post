@@ -55,6 +55,7 @@ from urllib.parse import parse_qsl, urlsplit
 import requests
 from requests.adapters import HTTPAdapter
 from flask import Flask, request, jsonify, send_file, Response, stream_with_context
+from core import delivery_pin
 from core import scheduled_task_queue as _scheduled_task_queue, telegram_limits
 from features import alarm_clock as _alarm_clock
 
@@ -592,11 +593,10 @@ def _telegram_request(method, payload):
                 method == "deleteMessage"
                 or method in _DESTINATION_DELIVERY_METHODS
                 or method in {"editMessageText", "editMessageCaption", "editMessageMedia", "editMessageReplyMarkup"}
-                # Caption builder may pin its first delivered format, silently,
-                # and only in the configured caption destination.
+                # Allow scoped delivery pins and the existing caption destination.
                 or (
                     method == "pinChatMessage"
-                    and target_id == _CAPTION_DESTINATION
+                    and (target_id == _CAPTION_DESTINATION or delivery_pin.allowed(target_id, payload.get("message_id")))
                     and payload.get("disable_notification") is True
                 )
             )
