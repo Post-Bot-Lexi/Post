@@ -76,13 +76,29 @@ class DeliveryTests(unittest.TestCase):
         with (patch.object(auto, "_start_worker", side_effect=lambda tg, j: auto._run_job(tg, j) or True),
               patch.object(auto, "_scan_range", side_effect=advance),
               patch.object(auto, "_run_delivery", side_effect=lambda tg, j: sent.append(j["job_id"])),
-              patch.object(auto, "_finish_panel", side_effect=[TimeoutError(), {"ok": False}]),
+              patch.object(auto, "_finish_panel", side_effect=[TimeoutError(), {"ok": False}, {"ok": True}, {"ok": True}]),
               patch.object(self.items, "delete_many", side_effect=[OSError(), None])):
             self.assertTrue(auto._begin_queue(self.tg, self.uid))
             self.assertFalse(auto._begin_queue(self.tg, self.uid))
         self.assertEqual(sent, ["1", "2"])
         self.assertEqual(auto._active_jobs(self.uid), [])
-        self.assertEqual(self.jobs.find_one({"_id": "1"})["status"], "cleanup_pending")
+        self.assertEqual(len(list(self.jobs.find({"uid": self.uid, "status": "cleanup_pending"}))), 1)
+
+    def test_completed_data_kept_through_last_report(self):
+        self.seed()
+        auto._put_item("1", "item", {"kind": "source"})
+        seen = []
+        def report(tg, job, notice):
+            seen.append(bool(auto._get_item("1", "item")))
+            return {"ok": True}
+        with (patch.object(auto, "_start_worker", side_effect=lambda tg, j: auto._run_job(tg, j) or True),
+              patch.object(auto, "_scan_range", side_effect=lambda tg, j: auto._save_job(j, step="delivery")),
+              patch.object(auto, "_run_delivery", return_value=True),
+              patch.object(auto, "_finish_panel", side_effect=report)):
+            auto._begin_queue(self.tg, self.uid)
+        self.assertEqual(seen, [True, True])
+        self.assertIsNone(auto._get_item("1", "item"))
+        self.assertIsNone(self.jobs.find_one({"uid": self.uid}))
 
     def test_validation_stop_preserves_queue(self):
         self.seed()

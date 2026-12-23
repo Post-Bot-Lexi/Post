@@ -34,7 +34,6 @@ class AutoDeliveryTests(unittest.TestCase):
         auto._STATES[44] = "a"
 
     def setup_reset(self):
-        self.addCleanup(auto._CHECKS.pop, 44, None)
         self.video = {"video": {"file_id": "v", "file_unique_id": "same"}, "caption": "Episode 1 480p"}
         auto._store_source(self.job, auto._analyse_message(self.video, 20265))
         self.sent = auto._processed_key("a", 20265, -1001)
@@ -51,6 +50,31 @@ class AutoDeliveryTests(unittest.TestCase):
                               "message": {"chat": {"type": "private", "id": 44}, "message_id": 10}},
                              self.tg, lambda u: True, {44})
         return data
+
+    def test_stale_not_posted_reopens_confirmation_from_database(self):
+        self.setup_reset()
+        auto._STATES.clear()
+        with patch.object(auto, "_start_worker") as start:
+            self.tap_check(data="auto:absent:oldtoken:a")
+            start.assert_not_called()
+            self.assertIn("Confirmed Missing", str(self.tg.call_args))
+            auto._STATES.clear()
+            self.tap_check()
+            start.assert_called_once()
+
+    def test_details_survive_deleted_input(self):
+        for kind in ("photo", "document"):
+            post = {"caption": "Series", "caption_entities": [{"type": "bold", "offset": 0, "length": 6}],
+                    kind: [{"file_id": "image"}] if kind == "photo" else {"file_id": "image"}}
+            self.job["details_payload"] = auto._details_payload(post, "image")
+            self.assertTrue(auto._save_job(self.job))
+            tg = Mock(return_value={"ok": True, "result": {"message_id": 99}})
+            dest = -1001 if kind == "photo" else -1002
+            auto._deliver_details_copy(tg, auto._load_job(44), dest)
+            method, body = tg.call_args_list[0].args
+            self.assertEqual(method, "send" + kind.title())
+            self.assertEqual(body[kind], "image")
+            self.assertEqual(body["caption_entities"], post["caption_entities"])
 
     def test_reset_retry_only_pending_destination_once(self):
         self.setup_reset()

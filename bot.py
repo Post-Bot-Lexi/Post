@@ -6825,6 +6825,9 @@ def callback(cq):
     old = getattr(TG_LOCAL, "private_uid", None)
     TG_LOCAL.private_uid = uid
     try:
+        if is_admin(uid) and _auto_feature and (data.startswith(("admin_feature:", "settings_feature:"))
+                or data in {"as:open", "post", "font", "users", "nonuser_message"}):
+            _auto_feature.clear_saved(tg, uid)
         if data.startswith("as:"):
             from features import auto_settings
             return auto_settings.callback(sys.modules[__name__], cq)
@@ -6837,7 +6840,7 @@ def callback(cq):
             return
         if data in {"root", "settings", "ui:exit"}:
             if is_admin(uid):
-                _cancel_user_feature_workflows(uid, cid, skip_auto=data == "settings")
+                _cancel_user_feature_workflows(uid, cid)
             if data == "ui:exit":
                 cq = dict(cq, data=PAGE_PARENTS.get(cid, "root"))
                 data = cq["data"]
@@ -8046,6 +8049,9 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False, skip_auto=Fa
                     _change_feature, _auto_feature, _ongoing_feature, _allpromo_feature, _addadmin_feature):
         if skip_auto and feature is _auto_feature:
             continue
+        if feature is _auto_feature and feature:
+            feature.clear_saved(tg, uid)
+            continue
         handler = getattr(feature, "handle_message", None) if feature else None
         if not callable(handler):
             continue
@@ -8121,6 +8127,8 @@ def process_message(msg):
             # Source messages still needed by copyMessage stay with their owning workflow.
             _track_transient(uid, mid)
         editor = _session(uid) if not command else {}
+        if command in {"/auto_settings", "/done"} and is_admin(uid) and _auto_feature:
+            _auto_feature.clear_saved(tg, uid)
         if command == "/auto_settings" or (editor.get("flow") == "auto_settings" and editor.get("waiting")):
             from features import auto_settings
             return auto_settings.message(sys.modules[__name__], msg, command)
@@ -8202,7 +8210,7 @@ def _process_message_impl(msg):
             _cancel_user_feature_workflows(
                 uid, cid,
                 notify=False,
-                skip_auto=(incoming_command in {"/auto", "/settings"}),
+                skip_auto=incoming_command == "/auto",
                 explicit=incoming_command in {"/cancel", "/stop", "/reset"},
             )
             current_state = {}

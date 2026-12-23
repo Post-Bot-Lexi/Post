@@ -12,7 +12,7 @@ class RecoveryTests(unittest.TestCase):
         self.calls = []
         for p in (patch.object(auto, "_collections", return_value=(self.jobs, self.items)),
                   patch.object(auto, "_STATES", {}), patch.object(auto, "_RUNNING", set()),
-                  patch.object(auto, "_REMOVALS", {}), patch.object(auto, "_CANCEL_REQUESTED", set())):
+                  patch.object(auto, "_CANCEL_REQUESTED", set())):
             p.start()
             self.addCleanup(p.stop)
 
