@@ -1315,7 +1315,7 @@ def _save_delivery(job, destination, part, message_id):
 def _pin_final(tg, job, destination, part, message_id=None):
     first = int(job.get("first_episode") or 1)
     if first == 1:
-        preferred = "starter-details"
+        preferred = "starter-season" if _settings(job)["season_heading_enabled"] else "starter-details"
     else:
         suffix = "episode-number" if _settings(job)["episode_heading_enabled"] else "anime-template"
         preferred = f"{first}:{suffix}"

@@ -42,6 +42,14 @@ def target(msg, media):
     if len(caption) > 1024:
         raise ValueError("This post exceeds the 1,024 character caption limit. It was not queued.")
     data = dict(media, caption=caption)
+    if media["type"] == "photo":
+        if msg.get("video") is not None:
+            video_id = (msg.get("video") or {}).get("file_id")
+            if not video_id:
+                raise ValueError("Cannot change the cover without the original video ID.")
+            data.update(type="video", media=video_id, cover=media["media"])
+        elif not msg.get("photo") or msg.get("live_photo"):
+            raise ValueError("Forward a Telegram video or photo for this image batch.")
     entities = msg.get("entities" if msg.get("text") else "caption_entities")
     if entities:
         data["caption_entities"] = copy.deepcopy(entities)
@@ -74,7 +82,7 @@ def start(ui, uid, mid=None):
     clear(uid)
     state = Batch()
     _STATES[uid] = state
-    title = "REPLACE MEDIA\n\nSend one photo, video, live photo, animation, audio file or document."
+    title = "REPLACE MEDIA\n\nSend one photo to replace photos and change video covers in the same batch.\n\nFor other replacements, send a video, live photo, animation, audio file or document."
     rows = [[ui.btn("Back", "root")]] if mid and ui.PAGE_PARENTS.get(uid) else None
     if mid and not rows:
         result = ui.tg("editMessageText", {"chat_id": uid, "message_id": mid,
@@ -89,7 +97,9 @@ def start(ui, uid, mid=None):
 def _collect(ui, uid, state):
     active = ui._active_panel_for_chat(uid)
     if active:
-        return ui.edit(uid, active[1], "REPLACE MEDIA\n\nForward the original posts directly from their channels. Keep the channel tag visible.",
+        note = ("Forward videos and photos together. Only the video covers and photos will change."
+                if state.media.get("type") == "photo" else "Forward the original posts.")
+        return ui.edit(uid, active[1], f"REPLACE MEDIA\n\n{note} Forward directly from channels with the channel tag visible.",
                 [[ui.btn("Back", "rm:back"), ui.btn("Cancel", "rm:cancel", style="danger")]], uid=uid)
 
 
@@ -113,9 +123,13 @@ def _schedule(ui, uid, state):
             count = len(state.posts)
             posts = "post" if count == 1 else "posts"
             chats = "channel" if channels == 1 else "channels"
+            info = "Replacement type: " + state.media["type"].replace("_", " ")
+            if state.media["type"] == "photo":
+                covers = sum("cover" in p["media"] for p in state.posts.values())
+                info = f"Video covers: {covers} · Photos: {count - covers}"
             result = ui.command_panel_send(
                 uid, uid, f"REPLACE MEDIA\n\n{count} unique {posts} in {channels} {chats}.\n"
-                f"Replacement type: {state.media['type'].replace('_', ' ')}.\n"
+                f"{info}\n"
                 "Forward more posts or tap Replace to edit the originals.", rows, direct=False)
             if result.get("ok"):
                 state.panel = int(result["result"]["message_id"])
