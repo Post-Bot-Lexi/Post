@@ -1928,15 +1928,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
     if command:
         return False
 
-    if job["step"] in _LINK_ERRORS and job.get("await_bounds") and uid not in _RUNNING:
-        match = re.fullmatch(r"(\d{1,10})[ ,\-]+(\d{1,10})", text)
-        if not match or not 0 < int(match[1]) <= int(match[2]) < int(match[1]) + 20000:
-            _panel(tg, job, "AUTO · Send two valid generated post IDs, e.g. 501 536.", [[_action("Back", "back")]])
-            return True
-        window = dict(job.get("link_window") or {}, bounds=[int(match[1]), int(match[2])])
-        if _save_job(job, step="filebots_ready", link_window=window, recheck=True, await_bounds=False, last_error=""):
-            _delete_input(tg, uid, mid)
-            _start_worker(tg, job)
+    if job["step"] in _LINK_ERRORS and job.get("await_bounds") and uid not in _RUNNING and cid == uid:
+        _accept_link_bounds(tg, job, msg)
         return True
     check = job.get("copy_check")
     if check and check[3] and uid not in _RUNNING and cid == uid:
@@ -2126,12 +2119,66 @@ def _link_options():
             [_action("Skip This Task", "omit")]]
 
 
+def _link_bounds_text(job, notice=""):
+    first = job.get("link_first_input")
+    channel = _settings(job)["links_channel"]
+    instruction = (f"First post saved (ID {first}). Now forward the LAST generated post "
+                   "or paste its Telegram post link." if first else
+                   "Forward the FIRST generated post or paste its Telegram post link. "
+                   "Then send the LAST generated post.")
+    return (f"AUTO · EXISTING LINKS\n{instruction}\n\n"
+            f"Use only this task's posts from links channel {channel}. "
+            "You can also send both numeric IDs together, e.g. 501 536. "
+            "No files will be sent." + ("\n\n" + notice if notice else ""))
+
+
+def _accept_link_bounds(tg, job, msg):
+    """Resolve original channel IDs, keeping the first boundary durable."""
+    uid = int(job["uid"])
+    text = str(msg.get("text") or "").strip()
+    rows = [[_action("Back", "back")]]
+    forwarded = msg.get("forward_origin") or msg.get("forward_from_chat") or msg.get("forward_from")
+    pair = None if forwarded else re.fullmatch(r"(\d{1,10})[ ,\-]+(\d{1,10})", text)
+    if pair:
+        first, last = map(int, pair.groups())
+    else:
+        channel, post_id = change._forwarded_source_message(msg, tg)
+        if not post_id or channel != int(_settings(job)["links_channel"]):
+            _panel(tg, job, _link_bounds_text(job, "Use a forwarded post or post link from the configured links channel."), rows)
+            return
+        if not 0 < post_id <= 9999999999:
+            _panel(tg, job, _link_bounds_text(job, "Invalid post ID. Try again."), rows)
+            return
+        first = job.get("link_first_input")
+        if not first:
+            if _save_job(job, link_first_input=int(post_id)):
+                _delete_input(tg, uid, msg.get("message_id"))
+                _panel(tg, job, _link_bounds_text(job), rows)
+            else:
+                _panel(tg, job, _link_bounds_text(job, "Could not save the first post. Try again."), rows)
+            return
+        last = int(post_id)
+        if last == first:
+            _panel(tg, job, _link_bounds_text(job, "The first post is already saved. Send the last post, or use an explicit numeric pair for a single-post range."), rows)
+            return
+    if not 0 < first <= last < first + 20000:
+        _panel(tg, job, _link_bounds_text(job, "Invalid range: the last ID must be at least the first ID, within 20,000 posts."), rows)
+        return
+    window = dict(job.get("link_window") or {}, bounds=[first, last])
+    if _save_job(job, step="filebots_ready", link_window=window, recheck=True,
+                 await_bounds=False, link_first_input=None, last_error=""):
+        _delete_input(tg, uid, msg.get("message_id"))
+        _start_worker(tg, job)
+    else:
+        tg("sendMessage", {"chat_id": uid, "text": "Could not save the link range. Reopen /auto and try again."})
+
+
 def _error_action(tg, job, data):
     uid = int(job["uid"])
     step = job["step"]
     if data == "auto:back":
         if job.get("decision") or job.get("await_bounds"):
-            _save_job(job, decision=None, await_bounds=False)
+            _save_job(job, decision=None, await_bounds=False, link_first_input=None)
         return False
     if data.startswith("auto:agree:"):
         decision = job.get("decision")
@@ -2147,7 +2194,7 @@ def _error_action(tg, job, data):
                 _next_task(tg, uid, start=True)
         elif action == "regen" and step in _LINK_ERRORS:
             if _save_job(job, step="filebots_ready", decision=None, recheck=False,
-                         await_bounds=False, link_window=None, last_error=""):
+                         await_bounds=False, link_first_input=None, link_window=None, last_error=""):
                 _start_worker(tg, job)
         elif action == "redeliver" and step == "delivery_uncertain":
             _, items = _collections()
@@ -2173,20 +2220,18 @@ def _error_action(tg, job, data):
             if len(pending) != 1:
                 return True
             warning += "\nDestination and part: " + pending[0]["_id"].split(":delivery:")[-1]
-        if _save_job(job, decision=[action, step, token], await_bounds=False):
+        if _save_job(job, decision=[action, step, token], await_bounds=False, link_first_input=None):
             _panel(tg, job, "AUTO · CONFIRM\n" + warning,
                    [[_action("Confirm", "agree:" + token)], [_action("Back", "back")]])
         return True
     if step not in _LINK_ERRORS or data not in {"auto:recheck", "auto:bounds"}:
         return False
     window = job.get("link_window") or {}
-    if data == "auto:bounds" or not window.get("bounds"):
-        if _save_job(job, await_bounds=True, decision=None):
-            _panel(tg, job, "AUTO · EXISTING LINKS\nSend the first and last generated message IDs "
-                   f"from the configured links channel {_settings(job)['links_channel']} as two numbers, e.g. 501 536. "
-                   "Select only this task's posts. No files will be sent.",
-                   [[_action("Back", "back")]])
-    elif _save_job(job, step="filebots_ready", recheck=True, await_bounds=False, decision=None, last_error=""):
+    if data == "auto:bounds" or job.get("await_bounds") or not window.get("bounds"):
+        first = job.get("link_first_input") if job.get("await_bounds") and data != "auto:bounds" else None
+        if _save_job(job, await_bounds=True, decision=None, link_first_input=first):
+            _panel(tg, job, _link_bounds_text(job), [[_action("Back", "back")]])
+    elif _save_job(job, step="filebots_ready", recheck=True, await_bounds=False, link_first_input=None, decision=None, last_error=""):
         _start_worker(tg, job)
     return True
 
@@ -2293,7 +2338,10 @@ def _recovery_panel(tg, job):
         lines.append(str(job["last_error"])[:900])
     rows = []
     if step in _LINK_ERRORS:
-        lines.append("Recheck the existing links or select their message IDs. Regenerate only if necessary.")
+        if job.get("await_bounds"):
+            lines.append(_link_bounds_text(job))
+        else:
+            lines.append("Recheck the existing links or select their post range. Regenerate only if necessary.")
         rows.extend(_link_options())
     elif step in _UNSAFE_REPLAY:
         lines.append("Delivery may already have occurred. Automatic replay is blocked to avoid duplicates.")
