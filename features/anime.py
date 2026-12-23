@@ -1073,6 +1073,10 @@ def _anime_queue_recover_active(tg, uid, state):
             int(state["auto_source_first_id"]), int(state["auto_source_last_id"]),
         )
         worker = _anime_auto_range_worker
+    elif step == "links_range_scanning" and state.get("range_rescanning"):
+        args = (tg, int(uid), state, int(state["bulk_range_first_id"]), int(state["bulk_range_last_id"]),
+                int(state["bulk_source_chat_id"]), state.get("range_exact_source_ids"), None)
+        worker = _anime_links_range_worker
     elif step == "links_range_scanning" and (
         state.get("auto_link_payloads") or state.get("range_exact_source_ids")
     ):
@@ -2404,6 +2408,19 @@ def _manual_range_link_target(state, metadata):
     return int(episode), quality, ""
 
 
+def _retry_source(state):
+    chat = state.get("bulk_source_chat_id") or state.get("auto_link_source_chat")
+    first = state.get("bulk_range_first_id") or state.get("auto_link_first_id")
+    last = state.get("bulk_range_last_id") or state.get("auto_link_last_id")
+    exact = state.get("range_exact_source_ids") or state.get("range_scan_exact_ids") or state.get("auto_link_exact_ids")
+    if not (chat and first and last) or (state.get("auto_generated_links") and not exact):
+        return None
+    if state.get("range_delivery_cursor") or state.get("round_deliveries") or state.get("range_processing"):
+        return None
+    return int(chat), int(first), int(last), exact
+
+
+
 def _anime_range_panel(tg, uid, state, notice=None):
     report, episodes, complete, missing = _anime_range_report_text(state)
     if notice:
@@ -2412,6 +2429,8 @@ def _anime_range_panel(tg, uid, state, notice=None):
     if complete and state.get("step") in {"range_ready", "range_incomplete"}:
         buttons.append([{"text":"Done","callback_data":"anime:range_done"}])
     elif state.get("step") == "range_incomplete":
+        if _retry_source(state):
+            buttons.append([{"text": "Retry Scan", "callback_data": "anime:rescan"}])
         if state.get("range_manual_mode"):
             if state.get("range_episode_links"):
                 buttons.append([{"text":"Finish Manual Links","callback_data":"anime:range_manual_done"}])
@@ -2424,7 +2443,7 @@ def _anime_range_panel(tg, uid, state, notice=None):
             [{"text":"Confirm Skip","callback_data":"anime:range_skip_confirm"}],
             [{"text":"Continue Adding Links","callback_data":"anime:range_skip_cancel"}],
         ])
-    payload = {"chat_id":int(uid), "text":report,
+    payload = {"chat_id":int(uid), "text":report[:3900],
                "reply_markup":{"inline_keyboard":buttons}}
     panel_id = int(state.get("range_panel_id") or 0)
     if panel_id:
@@ -2530,13 +2549,12 @@ def _anime_links_range_worker(tg, uid, state, first_id, last_id, source_chat_id,
                     batch_by_id = _anime_generated_links_load(uid, state, batch)
                 except Exception as exc:
                     with _LOCK:
-                        state["step"] = "auto_error"
-                        state["auto_error"] = f"Generated link database read failed: {exc}"
+                        if _get_state(uid) is not state or state.get("step") != "links_range_scanning":
+                            return
+                        state["step"] = "range_incomplete"
+                        state["range_scan_issues"] = ["Generated link database read failed."]
                         _persist_state(uid, state)
-                    tg("sendMessage", {
-                        "chat_id": int(uid),
-                        "text": "Generated link recovery stopped because MongoDB could not read the saved link batch. The links remain saved; check MongoDB and retry.",
-                    })
+                    _anime_range_panel(tg, uid, state, "Retry Scan reads the original generated messages.")
                     return
             else:
                 batch_by_id = {source_id: direct_by_id.get(source_id) for source_id in batch}
@@ -2580,6 +2598,7 @@ def _anime_links_range_worker(tg, uid, state, first_id, last_id, source_chat_id,
     with _LOCK:
         if _get_state(uid) is not state or state.get("step") != "links_range_scanning":
             return
+        state.pop("range_rescanning", None)
         state["range_episode_links"] = links_by_episode
         state["range_scan_failed_ids"] = failed_ids
         state["range_scan_issues"] = issues
@@ -2918,6 +2937,8 @@ def _bulk_prompt(tg, uid, state, ready=False, notice=None):
     )
     markup = {"inline_keyboard": []}
     if ready:        markup["inline_keyboard"].append([{"text": "Done", "callback_data": "anime:bulk_done"}])
+    if ready and state.get("step") == "bulk_collect" and _retry_source(state):
+        markup["inline_keyboard"].append([{"text": "Retry Scan", "callback_data": "anime:bulk_rescan"}])
     markup["inline_keyboard"].append([{"text": "Cancel", "callback_data": "anime:cancel"}])
     mid = int(state.get("bulk_prompt_id") or 0)
     if mid:
@@ -3836,6 +3857,34 @@ def handle_callback(cq, tg, is_admin, admin_ids):
             state["step"] = "bulk_processing"
             _persist_state(uid, state)
             _bulk_process(tg, uid, state)
+            return True
+        if data in {"anime:rescan", "anime:bulk_rescan"}:
+            bulk = data == "anime:bulk_rescan"
+            panel = state.get("bulk_prompt_id" if bulk else "range_panel_id")
+            if cid != uid or not mid or mid != panel or state.get("queue_recovery_pending"):
+                return True
+            source = _retry_source(state)
+            if not source or state.get("step") != ("bulk_collect" if bulk else "range_incomplete"):
+                return True
+            chat_id, first, last, exact = source
+            if bulk:
+                _bulk_apply_source_range(tg, uid, state, first, last, chat_id)
+                return True
+            # Read only the saved link messages. Never regenerate files or replay starters.
+            previous = dict(state)
+            state.update(step="links_range_scanning", range_rescanning=True, range_manual_mode=False,
+                         bulk_source_chat_id=chat_id, bulk_range_first_id=first, bulk_range_last_id=last,
+                         range_exact_source_ids=exact)
+            if not _persist_state(uid, state):
+                state.clear()
+                state.update(previous)
+                _anime_range_panel(tg, uid, state, "Could not save the retry. No scan started.")
+                return True
+            tg("editMessageText", {"chat_id": uid, "message_id": mid, "text": "Rechecking this process's source links…",
+                                   "reply_markup": {"inline_keyboard": []}})
+            threading.Thread(target=_anime_links_range_worker,
+                             args=(tg, uid, state, first, last, chat_id, exact, None),
+                             daemon=True, name=f"anime-rescan-{uid}").start()
             return True
         if data == "anime:bulk_retry" and state.get("step") == "bulk_paused":
             state["step"] = "bulk_processing"
