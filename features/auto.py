@@ -20,6 +20,7 @@ try:
 except Exception:
     MongoClient = None
 
+from core import delivery_pin
 from core import telegram_limits
 from features import anime, change, auto_config as policy
 
@@ -164,7 +165,7 @@ def _queue_controls(tg, job):
     count = len(_active_jobs(job["uid"]))
     return _panel(tg, job, f"AUTO · TASK {job.get('queue_index', count)}\n"
                   f"✨ {label} saved. {count} queued.\n"
-                  "Forward the next FIRST video to add a task, or tap Start.",
+                  "Forward the next FIRST video to add a task, or tap Start to run all queued tasks in order.",
                   [[{"text": "Start", "callback_data": "auto:start"}]])
 
 
@@ -200,7 +201,7 @@ def _load_job(uid):
     job_id = _STATES.get(int(uid))
     try:
         if job_id:
-            job = jobs.find_one({"_id": str(job_id), "uid": int(uid)})
+            job = jobs.find_one({"_id": str(job_id), "uid": int(uid), "status": "active"})
             if job:
                 return job
         job = _current_job(uid)
@@ -1311,10 +1312,27 @@ def _save_delivery(job, destination, part, message_id):
     )
 
 
+def _pin_final(tg, job, destination, part, message_id=None):
+    first = int(job.get("first_episode") or 1)
+    if first == 1:
+        preferred = "starter-details"
+    else:
+        suffix = "episode-number" if _settings(job)["episode_heading_enabled"] else "anime-template"
+        preferred = f"{first}:{suffix}"
+    if part != preferred or str(destination) in job.get("first_delivery_ids", {}):
+        return
+    if not message_id:
+        message_id = (_delivery_record(job, destination, part) or {}).get("message_id")
+    if delivery_pin.first(tg, job, destination, message_id) is not None:
+        _save_job(job)
+
+
+
 def _deliver_post(tg, job, destination, part, post, ordinal):
     uid = int(job["uid"])
     _check_cancel(uid)
     if not _claim(job, _delivery_key(job["job_id"], destination, part), "delivery"):
+        _pin_final(tg, job, destination, part)
         return True
     key = _delivery_key(job["job_id"], destination, part)
     with telegram_limits.operation(lambda: _check_cancel(uid), _wait_checkpoint(job, key)):
@@ -1337,6 +1355,7 @@ def _deliver_post(tg, job, destination, part, post, ordinal):
         raise _AutoUncertainDelivery(
             "{} was delivered, but its temporary checkpoint could not be saved. Do not replay automatically.".format(part)
         )
+    _pin_final(tg, job, destination, part, message_id)
     return True
 
 
@@ -1345,6 +1364,7 @@ def _deliver_details_copy(tg, job, destination):
     uid = int(job["uid"])
     _check_cancel(uid)
     if not _claim(job, _delivery_key(job["job_id"], destination, part), "delivery"):
+        _pin_final(tg, job, destination, part)
         return True
     key = _delivery_key(job["job_id"], destination, part)
     with telegram_limits.operation(lambda: _check_cancel(uid), _wait_checkpoint(job, key)):
@@ -1362,6 +1382,7 @@ def _deliver_details_copy(tg, job, destination):
         raise _AutoUncertainDelivery("Season Details copied without a returned Message ID.")
     if not _save_delivery(job, destination, part, message_id):
         raise _AutoUncertainDelivery("Season Details was copied but its checkpoint could not be saved.")
+    _pin_final(tg, job, destination, part, message_id)
     return True
 
 
@@ -1486,19 +1507,31 @@ def _run_job(tg, job):
             if step == "delivery":
                 _run_delivery(tg, job)
                 _check_cancel(uid)
-                report = _finish_panel(tg, job, "✨ Posted episodes {}–{} in order.".format(
-                    job.get("first_episode", "?"), job.get("last_episode", "?")))
-                if not report.get("ok"):
-                    raise RuntimeError("Could not update the delivery report.")
+                # Commit completion before best-effort reporting and temporary cleanup.
+                if not _save_job(job, step="completed", status="cleanup_pending"):
+                    job["status"] = "active"
+                    job["step"] = "delivery"
+                    raise RuntimeError("Could not checkpoint completion. Resume to verify delivery receipts.")
+                notice = "✨ Posted episodes {}–{} in order.".format(
+                    job.get("first_episode", "?"), job.get("last_episode", "?"))
+                if job.get("pin_failures"):
+                    notice += "\nPin failed in " + ", ".join(job["pin_failures"]) + ". Check pin permissions."
+                try:
+                    report = _finish_panel(tg, job, notice)
+                    if not report.get("ok") and "message is not modified" not in str(report.get("description")).lower():
+                        print(f"AUTO REPORT FAILED job={job['job_id']}", flush=True)
+                except Exception as exc:
+                    print(f"AUTO REPORT FAILED job={job['job_id']}: {type(exc).__name__}", flush=True)
                 _delete_input(tg, uid, job.get("details_message_id"))
-                if not _cleanup_job(uid, job["job_id"]):
-                    return
+                _cleanup_job(uid, job["job_id"])
+                _check_cancel(uid)
                 remaining = _active_jobs(uid)
                 if not remaining or remaining[0].get("step") != "queued":
                     return
                 job = remaining[0]
                 if not _advance_queue(tg, job):
                     return
+                print(f"AUTO QUEUE ADVANCED job={job['job_id']} remaining={len(remaining)}", flush=True)
                 continue
             return
     except _AutoCancelled:

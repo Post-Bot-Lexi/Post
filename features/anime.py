@@ -1,4 +1,5 @@
 """Repeated multi-post publishing with per-round inline-button URL updates."""
+from core import delivery_pin
 import copy
 import concurrent.futures
 import html
@@ -756,6 +757,8 @@ def _animeT_deliver_saved_starters(tg, uid, task):
         for index, starter in enumerate(starters):
             key = f"{destination_id}:{index}"
             if (ledger.get(key) or {}).get("sent"):
+                if ledger[key].get("message_id"):
+                    task.setdefault("first_delivery_ids", {}).setdefault(str(destination_id), ledger[key]["message_id"])
                 continue
             try:
                 content = starter.get("content")
@@ -773,20 +776,11 @@ def _animeT_deliver_saved_starters(tg, uid, task):
                 else:
                     sent_mid = int(((sent.get("result") or {}).get("message_id") or 0))
                     ledger[key] = {"sent": True, "message_id": sent_mid}
-                    # Pin only the first starter for each destination. Later starter
-                    # messages must never replace this pin.
-                    if index == 0 and sent_mid:
-                        pinned = tg("pinChatMessage", {
-                            "chat_id": destination_id,
-                            "message_id": sent_mid,
-                            "disable_notification": True,
-                        })
-                        if not isinstance(pinned, dict) or not pinned.get("ok"):
-                            pin_error = str((pinned or {}).get("description") or "pin failed")
-                            errors.append(f"{destination_id}: first starter delivered but could not be pinned: {pin_error}")
-                            print(f"ANIMET FIRST STARTER PIN ERROR uid={uid} destination={destination_id} message_id={sent_mid}: {pin_error}", flush=True)
-                        else:
-                            ledger[key]["pinned"] = True
+                    pinned = delivery_pin.first(tg, task, destination_id, sent_mid)
+                    if pinned:
+                        ledger[key]["pinned"] = True
+                    elif pinned is False:
+                        errors.append(f"{destination_id}: first starter delivered but could not be pinned")
                 _persist_state(uid, task)
             except Exception as exc:
                 print(f"ANIMET STARTER SEND ERROR uid={uid} destination={destination_id}: {exc}", flush=True)
@@ -1760,6 +1754,7 @@ def _send_multiple_qualities_round(tg, uid, state):
                     "message_id": message_id, "destination_id": destination_id,
                     "post_index": post_index, "quality_stage": stage,
                 }
+                delivery_pin.first(tg, state, destination_id, message_id)
                 if not _persist_state(uid, state):
                     delivery_failed = True
                     stage_failed = True
@@ -1971,6 +1966,7 @@ def _send_round(tg, uid, state):
                 "message_id": message_id, "destination_id": destination_id,
                 "post_index": post_index,
             }
+            delivery_pin.first(tg, state, destination_id, message_id)
             if not _persist_state(uid, state):
                 delivery_failed = True
                 post_failed = True
@@ -3242,6 +3238,7 @@ def _bulk_process(tg, uid, state):
                     "episode": episode,
                     "post_index": post_index,
                 }
+                delivery_pin.first(tg, state, destination_id, deliveries[delivery_key]["message_id"])
                 sent_count += 1
                 state["bulk_progress"] = {
                     "episode": episode, "post_index": post_index,
@@ -3333,6 +3330,7 @@ def _bulk_process_without_links(tg, uid, state):
                 continue
             payload = result.get("result") or {}
             deliveries[key] = {"message_id": int(payload.get("message_id") or 0), "destination_id": destination_id, "post_index": post_index}
+            delivery_pin.first(tg, state, destination_id, deliveries[key]["message_id"])
             sent += 1
         if failed:
             tg("sendMessage", {"chat_id": uid, "text": "⏸ Bulk delivery paused.\n\n" + state["bulk_last_error"], "reply_markup": {"inline_keyboard": [[{"text": "Retry", "callback_data": "anime:bulk_retry"}], [{"text": "Cancel", "callback_data": "anime:cancel"}]]}})
