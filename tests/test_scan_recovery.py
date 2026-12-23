@@ -78,6 +78,70 @@ class RecoveryTests(unittest.TestCase):
             start.assert_called_once()
             self.assertEqual(start.call_args.args[1]["link_window"]["bounds"], [41, 42])
 
+    def test_forwarded_link_boundaries_resume_and_preserve_queue(self):
+        cfg = auto.policy.defaults()
+        channel = int(cfg["links_channel"])
+        self.seed("a", "filebots_interrupted", auto_settings=cfg,
+                  link_window={"bounds": None, "allocation": {"LexiAnimeBot": [101]}})
+        self.seed("b", "queued", 2)
+        self.recover()
+        def forward(post_id, chat_id=channel):
+            return auto.handle_message({
+                "from": {"id": 44}, "chat": {"type": "private", "id": 44},
+                "message_id": 601 + post_id, "text": "Episode 1 480p",
+                "forward_origin": {"type": "channel", "chat": {"id": chat_id},
+                                   "message_id": post_id}}, self.tg, lambda u: True, {44})
+        with patch.object(auto, "_start_worker") as start:
+            self.tap("auto:bounds:a")
+            forward(41, -100999)
+            self.assertIsNone(self.jobs.find_one({"_id": "a"}).get("link_first_input"))
+            forward(41)
+            self.assertEqual(self.jobs.find_one({"_id": "a"})["link_first_input"], 41)
+            self.assertIn("LAST", self.calls[-1][1]["text"])
+            auto._STATES.clear()
+            self.calls.clear()
+            self.recover()
+            self.assertIn("First post saved (ID 41)", self.calls[0][1]["text"])
+            forward(40)
+            forward(20041)
+            forward(42, -100999)
+            start.assert_not_called()
+            forward(42)
+            start.assert_called_once()
+            job = start.call_args.args[1]
+            self.assertTrue(job["recheck"])
+            self.assertFalse(job["await_bounds"])
+            self.assertIsNone(job["link_first_input"])
+            self.assertEqual(job["link_window"], {"bounds": [41, 42],
+                                                   "allocation": {"LexiAnimeBot": [101]}})
+            self.assertEqual(self.jobs.find_one({"_id": "b"})["step"], "queued")
+
+    def test_sequential_post_links_and_legacy_forward(self):
+        cfg = auto.policy.defaults()
+        channel = int(cfg["links_channel"])
+        self.seed("a", "filebots_started", auto_settings=cfg, await_bounds=True)
+        def send(**fields):
+            return auto.handle_message({
+                "from": {"id": 44}, "chat": {"type": "private", "id": 44},
+                "message_id": 601, **fields}, self.tg, lambda u: True, {44})
+        with patch.object(auto, "_start_worker") as start:
+            send(text="https://t.me/c/999/41")
+            send(text=f"https://t.me/c/{str(channel)[4:]}/41")
+            self.assertEqual(self.jobs.find_one({"_id": "a"})["link_first_input"], 41)
+            start.assert_not_called()
+            send(text="501 536", forward_from_chat={"id": channel},
+                 forward_from_message_id=42)
+            start.assert_called_once()
+            self.assertEqual(start.call_args.args[1]["link_window"]["bounds"], [41, 42])
+
+    def test_back_clears_partial_link_range(self):
+        self.seed("a", "filebots_interrupted", await_bounds=True, link_first_input=41)
+        self.recover()
+        self.tap("auto:back:a")
+        saved = self.jobs.find_one({"_id": "a"})
+        self.assertFalse(saved["await_bounds"])
+        self.assertIsNone(saved["link_first_input"])
+
     def test_legacy_queue_exposes_blocker_after_change_and_continues_after_recheck(self):
         self.seed("ten", "filebots_ready", 10)
         self.seed("thirteen", "filebots_interrupted", 13, link_window={"bounds": [41, 42]})
