@@ -1480,11 +1480,16 @@ def _deliver_details_copy(tg, job, destination):
         return True
     key = _delivery_key(job["job_id"], destination, part)
     with telegram_limits.operation(lambda: _check_cancel(uid), _wait_checkpoint(job, key)):
-        result = change._telegram_with_retry(tg, "copyMessage", {
-            "chat_id": int(destination),
-            "from_chat_id": uid,
-            "message_id": int(job["details_message_id"]),
-        })
+        details = job.get("details_payload")
+        if details:
+            method = "sendPhoto" if "photo" in details else "sendDocument"
+            result = change._telegram_with_retry(tg, method, dict(details, chat_id=int(destination)))
+        else:
+            # Pre-upgrade tasks still reference their original DM.
+            result = change._telegram_with_retry(tg, "copyMessage", {
+                "chat_id": int(destination), "from_chat_id": uid,
+                "message_id": int(job["details_message_id"]),
+            })
     if not result.get("ok"):
         raise _AutoUncertainDelivery("Original Season Details copy failed for destination {}: {}".format(
             destination, result.get("description") or "Telegram error"
@@ -1659,14 +1664,9 @@ def _run_job(tg, job):
             if step == "delivery":
                 _run_delivery(tg, job)
                 _check_cancel(uid)
-                # Commit completion before best-effort reporting and temporary cleanup.
-                if not _save_job(job, step="completed", status="cleanup_pending"):
-                    job["status"] = "active"
-                    job["step"] = "delivery"
-                    raise RuntimeError("Could not checkpoint completion. Resume to verify delivery receipts.")
                 notice = "✨ Posted episodes {}–{} in order.".format(
                     job.get("first_episode", "?"), job.get("last_episode", "?"))
-                remaining = _active_jobs(uid)
+                remaining = [j for j in _active_jobs(uid) if j["job_id"] != job["job_id"]]
                 if remaining:
                     waiting = sum(j["step"] in _SCAN_STOPS for j in remaining)
                     notice += f"\nQueue: {len(remaining) - waiting} pending · {waiting} need attention."
@@ -1675,14 +1675,12 @@ def _run_job(tg, job):
                 print(f"AUTO TASK DELIVERED job={job['job_id']} remaining={len(remaining)}", flush=True)
                 if job.get("pin_failures"):
                     notice += "\nPin failed in " + ", ".join(job["pin_failures"]) + ". Check pin permissions."
-                try:
-                    report = _finish_panel(tg, job, notice)
-                    if not report.get("ok") and "message is not modified" not in str(report.get("description")).lower():
-                        print(f"AUTO REPORT FAILED job={job['job_id']}", flush=True)
-                except Exception as exc:
-                    print(f"AUTO REPORT FAILED job={job['job_id']}: {type(exc).__name__}", flush=True)
-                _delete_input(tg, uid, job.get("details_message_id"))
-                _cleanup_job(uid, job["job_id"])
+                if not _save_job(job, step="completed", status="completed", report_text=notice, reported=False):
+                    job.update(status="active", step="delivery")
+                    raise RuntimeError("Could not checkpoint completion. Resume to verify delivery receipts.")
+                _archive(tg, job, notice)
+                if not remaining:
+                    _finish_queue(tg, uid)
                 _check_cancel(uid)
                 following = _next_task(tg, uid)
                 if not following:
@@ -1726,8 +1724,13 @@ def _run_job(tg, job):
         _panel(tg, job, "AUTO · PAUSED\n\n" + job["last_error"], rows)
     finally:
         with _LOCK:
+            cancelled = uid in _CANCEL_REQUESTED
             _RUNNING.discard(uid)
             _CANCEL_REQUESTED.discard(uid)
+        if cancelled:
+            jobs, _ = _collections()
+            for stale in list(jobs.find({"uid": uid, "status": "cleanup_pending"})):
+                _cleanup_job(uid, stale["_id"])
 
 
 def _start_worker(tg, job):
@@ -1746,25 +1749,70 @@ def _start_worker(tg, job):
     return True
 
 
-def _cancel(tg, uid, job):
+def _archive(tg, job, notice):
+    """Keep a durable report until the entire owner's queue is done."""
+    jobs, _ = _collections()
+    uid = int(job["uid"])
+    key = {"_id": job["job_id"], "uid": uid, "status": "completed"}
+    try:
+        report = _finish_panel(tg, job, notice)
+        if report.get("ok") or "message is not modified" in str(report.get("description")).lower():
+            jobs.update_one(key, {"$set": {"reported": True}})
+        else:
+            print(f"AUTO REPORT PENDING job={job['job_id']}", flush=True)
+    except Exception as exc:
+        print(f"AUTO REPORT PENDING job={job['job_id']}: {type(exc).__name__}", flush=True)
+
+
+def _finish_queue(tg, uid):
+    jobs, _ = _collections()
+    if jobs is None or _active_jobs(uid):
+        return
+    done = list(jobs.find({"uid": int(uid), "status": "completed"}))
+    for task in done:
+        if not task.get("reported"):
+            _archive(tg, task, task["report_text"])
+    if any(not task.get("reported") for task in jobs.find({"uid": int(uid), "status": "completed"})):
+        return
+    for task in done:
+        if _cleanup_job(uid, task["job_id"]):
+            _delete_input(tg, uid, task.get("details_message_id"))
+
+
+def clear_saved(tg, uid):
+    """Fence an in-flight worker and remove only this owner's temporary Auto records."""
+    jobs, _ = _collections()
+    if jobs is None:
+        return
     uid = int(uid)
-    job_id = str(job["job_id"])
     with _LOCK:
         running = uid in _RUNNING
-        _CANCEL_REQUESTED.add(uid)
-    for waiting in _active_jobs(uid):
-        if waiting["job_id"] != job_id and waiting.get("step") == "queued":
-            if _cleanup_job(uid, waiting["job_id"]):
-                _delete_input(tg, uid, waiting.get("details_message_id"))
-    if running:
-        jobs, _ = _collections()
-        if jobs is not None:
-            jobs.update_one({"_id": job_id, "uid": uid}, {"$set": {"cancel_requested": True}})
-        _panel(tg, job, "AUTO · CANCELLING\nStopping after the current Telegram operation. Temporary data will be removed.")
-    else:
-        _finish_panel(tg, job, "Job cancelled. Temporary job data is being deleted.")
-        if _cleanup_job(uid, job_id):
-            _delete_input(tg, uid, job.get("details_message_id"))
+        if running:
+            _CANCEL_REQUESTED.add(uid)
+        _STATES.pop(uid, None)
+    for task in list(jobs.find({"uid": uid})):
+        if running and task["status"] == "active" and task["step"] != "queued":
+            jobs.update_one({"_id": task["_id"], "uid": uid},
+                            {"$set": {"cancel_requested": True, "status": "cleanup_pending"}})
+        elif _cleanup_job(uid, task["job_id"]):
+            _delete_input(tg, uid, task.get("details_message_id"))
+
+
+def _cancel(tg, uid, job):
+    clear_saved(tg, uid)
+    _finish_panel(tg, job, "Auto queue cancelled. Temporary tasks removed.")
+
+
+def _details_payload(msg, cover_id):
+    kind = "photo" if msg.get("photo") else "document"
+    payload = {kind: str(cover_id), "caption": _message_text(msg)}
+    for key in ("caption_entities", "has_spoiler", "show_caption_above_media"):
+        if msg.get(key):
+            payload[key] = copy.deepcopy(msg[key])
+    if msg.get("has_media_spoiler"):
+        payload["has_spoiler"] = True
+    return payload
+
 
 
 def handle_message(msg, tg, is_admin, admin_ids):
@@ -1834,7 +1882,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
     if command:
         return False
 
-    check = _CHECKS.get(uid)
+    check = job.get("copy_check")
     if check and check[3] and uid not in _RUNNING and cid == uid:
         pending = _pending_copy(job)
         if pending and pending[0] == check[0]:
@@ -1937,7 +1985,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
         except Exception as exc:
             _panel(tg, job, "Season Details validation failed: " + str(exc))
             return True
-        job["details_message_id"] = int(mid)
+        job["details_payload"] = _details_payload(msg, cover_id)
         try:
             job["cover_id"] = str(_photo_cover(tg, uid, msg, cover_id))
         except Exception:
@@ -1965,6 +2013,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if not _save_job(job, step="queued"):
             _panel(tg, job, "Could not save this task. Send the details again.")
             return True
+        _delete_input(tg, uid, mid)
         _queue_controls(tg, job)
         return True
 
@@ -1999,7 +2048,6 @@ def handle_message(msg, tg, is_admin, admin_ids):
     return True
 
 
-_REMOVALS = {}
 _SCAN_STOPS = {"scan_failed", "missing", "missing_input"}
 _UNSAFE_REPLAY = {"change_uncertain", "filebots_started", "filebots_interrupted", "delivery_uncertain"}
 _INPUT_STEPS = {
@@ -2018,7 +2066,6 @@ def _scan_actions():
     return [_action("Retry Scan", "retry"), _action("Skip This Task", "skip")]
 
 
-_CHECKS = {}
 
 
 def _pending_copy(job):
@@ -2041,7 +2088,11 @@ def _copy_check(tg, job, pending, notice="", confirm=False, accept=False):
     key, dest, item = pending
     uid = int(job["uid"])
     token = secrets.token_hex(6)
-    _CHECKS[uid] = (key, token, confirm, accept)
+    job["copy_check"] = [key, token, confirm, accept]
+    jobs, _ = _collections()
+    if not jobs.update_one({"_id": job["job_id"], "uid": uid, "status": "active", "step": job["step"]},
+                           {"$set": {"copy_check": job["copy_check"]}}).matched_count:
+        return tg("sendMessage", {"chat_id": uid, "text": "Could not save the delivery check. Reopen /auto."})
     text = (f"AUTO · DELIVERY CHECK\nEpisode {item['episode']} · {item['quality']}p"
             f"\nSource {item['source_id']} → destination {dest}\n\n")
     if confirm:
@@ -2050,7 +2101,11 @@ def _copy_check(tg, job, pending, notice="", confirm=False, accept=False):
     else:
         text += notice or "Check whether this video was posted. Other confirmed deliveries will be kept."
         rows = [[_action("Already Posted", "proof:" + token)], [_action("Not Posted", "absent:" + token)]]
-    return _panel(tg, job, text, rows)
+    result = _panel(tg, job, text, rows)
+    if not result.get("ok") and job.get("panel_message_id"):
+        job["panel_message_id"] = 0
+        result = _panel(tg, job, text, rows)
+    return result
 
 
 def _resolve_copy(tg, job, pending, mid=None):
@@ -2065,7 +2120,7 @@ def _resolve_copy(tg, job, pending, mid=None):
                       quality_order=item["quality_order"])
     if not items.update_one(guard, {"$set": values}).matched_count:
         return
-    _CHECKS.pop(uid, None)
+    job["copy_check"] = None
     following = _pending_copy(job)
     if following:
         _copy_check(tg, job, following)
@@ -2143,14 +2198,13 @@ def _scan_action(tg, job, action):
             job.update(reset)
             _start_worker(tg, job)
         return
-    if not jobs.update_one(guard, {"$set": {"status": "cleanup_pending"}}).matched_count:
+    notice = "Skipped this task. No videos were processed."
+    if not jobs.update_one(guard, {"$set": {"status": "completed", "step": "skipped",
+                                            "reported": False, "report_text": notice}}).matched_count:
         return
-    _cleanup_job(uid, job["job_id"])
-    _delete_input(tg, uid, job.get("details_message_id"))
-    try:
-        _finish_panel(tg, job, "Skipped this task. No videos were processed.")
-    finally:
-        _next_task(tg, uid, start=True)
+    _archive(tg, job, notice)
+    _finish_queue(tg, uid)
+    _next_task(tg, uid, start=True)
 
 
 
@@ -2169,15 +2223,17 @@ def handle_callback(cq, tg, is_admin, admin_ids):
     if (job_id != job.get("job_id") or int(chat.get("id") or 0) != uid
             or int((cq.get("message") or {}).get("message_id") or 0) != int(job.get("panel_message_id") or 0)):
         return True
-    if data != "auto:remove" and not data.startswith("auto:clear:"):
-        _REMOVALS.pop(uid, None)
     if uid in _RUNNING and data != "auto:cancel":
         return True
     if data.startswith(("auto:proof:", "auto:absent:", "auto:check:", "auto:send:")):
         _, action, token = data.split(":")
-        check = _CHECKS.get(uid)
+        check = job.get("copy_check")
         pending = _pending_copy(job)
-        if not pending or not check or check[:2] != (pending[0], token):
+        if not pending:
+            return True
+        if not check or check[:2] != [pending[0], token]:
+            # A stale or pre-upgrade button may reopen the check, never authorize a send.
+            _copy_check(tg, job, pending, confirm=action == "absent")
             return True
         if action == "send" and check[2]:
             _resolve_copy(tg, job, pending)
@@ -2192,20 +2248,20 @@ def handle_callback(cq, tg, is_admin, admin_ids):
     if data == "auto:remove":
         token = secrets.token_hex(6)
         ids = [j["job_id"] for j in _active_jobs(uid)]
-        _REMOVALS[uid] = (token, ids)
+        if not _save_job(job, removal=[token, ids]):
+            return True
         _panel(tg, job, f"AUTO · Remove all {len(ids)} saved tasks?\nPublished posts will stay unchanged.",
                [[_action("Confirm Remove All", "clear:" + token)], [_action("Back", "back")]])
         return True
     if data == "auto:back":
+        _save_job(job, removal=None)
         _recovery_panel(tg, job)
         return True
     if data.startswith("auto:clear:"):
         saved = _active_jobs(uid)
-        if _REMOVALS.pop(uid, None) != (data.split(":")[-1], [j["job_id"] for j in saved]):
+        if job.get("removal") != [data.split(":")[-1], [j["job_id"] for j in saved]]:
             return True
-        for task in saved:
-            if _cleanup_job(uid, task["job_id"]):
-                _delete_input(tg, uid, task.get("details_message_id"))
+        clear_saved(tg, uid)
         remaining = _current_job(uid)
         if remaining:
             _recovery_panel(tg, remaining)
@@ -2252,6 +2308,7 @@ def recover_pending(tg, is_admin, admin_ids):
         try:
             for stale in jobs.find({"uid": uid, "status": "cleanup_pending"}):
                 _cleanup_job(uid, stale["_id"])
+            _finish_queue(tg, uid)
             job = _current_job(uid)
             if job and job.get("cancel_requested"):
                 _cleanup_job(uid, job["_id"])

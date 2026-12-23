@@ -365,7 +365,6 @@ class SettingsUI(ChatHarness):
                 if i == 2:
                     doc = cfg.load(auto._SETTINGS)
                     cfg.save(auto._SETTINGS, self.uid, 0, dict(doc["settings"], scan_batch=23))
-        self.message(100, text="/auto_settings")
         tasks = auto._active_jobs(self.uid)
         self.assertEqual([j["settings_revision"] for j in tasks], [0, 1])
         self.assertEqual([j["auto_settings"]["scan_batch"] for j in tasks], [16, 23])
@@ -375,7 +374,9 @@ class SettingsUI(ChatHarness):
         auto._STATES.clear()
         auto.recover_pending(bot.tg, bot.is_admin, bot.ADMIN_IDS)
         self.assertEqual(auto._load_job(self.uid)["auto_settings"]["scan_batch"], 23)
-        self.assertTrue(auto._cleanup_job(self.uid, tasks[0]["job_id"]))
+        self.assertTrue(all(task["details_payload"]["caption"] == details for task in tasks))
+        self.message(100, text="/auto_settings")
+        self.assertEqual(auto._active_jobs(self.uid), [])
         self.assertEqual(cfg.load(auto._SETTINGS)["revision"], 1)
 
     def test_media_and_sticker_previews_are_private_drafts(self):
