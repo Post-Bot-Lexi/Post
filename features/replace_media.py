@@ -48,8 +48,8 @@ def target(msg, media):
             if not video_id:
                 raise ValueError("Cannot change the cover without the original video ID.")
             data.update(type="video", media=video_id, cover=media["media"])
-        elif not msg.get("photo") or msg.get("live_photo"):
-            raise ValueError("Forward a Telegram video or photo for this image batch.")
+        elif not (msg.get("photo") or msg.get("text")) or msg.get("live_photo"):
+            raise ValueError("Forward a Telegram video, photo or text post for this image batch.")
     entities = msg.get("entities" if msg.get("text") else "caption_entities")
     if entities:
         data["caption_entities"] = copy.deepcopy(entities)
@@ -97,7 +97,7 @@ def start(ui, uid, mid=None):
 def _collect(ui, uid, state):
     active = ui._active_panel_for_chat(uid)
     if active:
-        note = ("Forward videos and photos together. Only the video covers and photos will change."
+        note = ("Forward videos to change their covers, photos to replace them, or text posts to add the photo."
                 if state.media.get("type") == "photo" else "Forward the original posts.")
         return ui.edit(uid, active[1], f"REPLACE MEDIA\n\n{note} Forward directly from channels with the channel tag visible.",
                 [[ui.btn("Back", "rm:back"), ui.btn("Cancel", "rm:cancel", style="danger")]], uid=uid)
