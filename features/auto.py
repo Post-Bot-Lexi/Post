@@ -355,8 +355,19 @@ def _episode_display(value, episode):
     return str(int(episode)).zfill(2)
 
 
+def _quality_text(value):
+    # Fold decimal scripts and formatting marks only in the detection copy.
+    raw = "".join(str(unicodedata.decimal(ch)) if ch.isdecimal() else ch
+                  for ch in _plain_font(value)
+                  if unicodedata.category(ch) not in {"Cf", "Mn", "Me"})
+    # Cyrillic er, Greek rho and decorative P forms only after a resolution.
+    return re.sub(r"(?<!\d)(\d{3,4})[ \t]*[pPрРρΡϱᑭ🅿🅟🄿ᵖᴘ](?![a-zA-Z0-9])",
+                  r"\1p", raw)
+
+
+
 def _quality(value, cfg=None):
-    raw = _plain_font(value)
+    raw = _quality_text(value)
     fields = re.findall(r"(?im)^[^\w\n]*quality[ \t]*[:=\-][ \t]*([^\r\n]*)", raw)
     if len(fields) > 1:
         return None
@@ -425,7 +436,7 @@ def _unlabelled(analysed):
     if analysed["episode"] is not None or analysed["quality"] is not None:
         return False
     # Conflicting or malformed labels must not be mistaken for absent metadata.
-    raw = _normalise(_source_text(analysed["message"]))
+    raw = _normalise(_quality_text(_source_text(analysed["message"])))
     return not re.search(r"\b(?:episode|ep|quality|s\d+e\d+|\d{3,4}p|4k)\b", raw)
 
 
@@ -698,6 +709,8 @@ def _panel(tg, job, text, rows=None):
     rows = [[button for button in row if button.get("callback_data") != "auto:cancel"]
             for row in copy.deepcopy(rows or [])]
     rows = [row for row in rows if row]
+    if job.get("step") in _UNSAFE_REPLAY and not rows and job.get("status") == "active" and not text.startswith("AUTO · TASK"):
+        rows.append([_action("Remove All Saved Tasks", "remove")])
     for row in rows:
         for button in row:
             button["callback_data"] += ":" + job["job_id"]
@@ -925,8 +938,8 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
         _panel(
             tg, job,
             "AUTO · SCAN BLOCKED\n\n" + job["last_error"] +
-            "\n\nNo /change processing was started. Cancel and correct the source range.",
-            [[{"text": "CANCEL", "callback_data": "auto:cancel"}]],
+            "\n\nCorrect the source and retry the full scan, or skip only this task.",
+            [_scan_actions()],
         )
         return False
     first_item = _get_item(job["job_id"], _source_key(job["job_id"], start_id))
@@ -936,7 +949,7 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
         job["last_error"] = "The exact First or Last message was not a readable episode video."
         _save_job(job)
         _panel(tg, job, "AUTO · SCAN BLOCKED\n\n" + job["last_error"],
-               [[{"text": "CANCEL", "callback_data": "auto:cancel"}]])
+               [_scan_actions()])
         return False
     if first_item.get("quality") != _keys(job)[0] or last_item.get("quality") != _keys(job)[-1]:
         job["step"] = "scan_failed"
@@ -946,7 +959,7 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
         )
         _save_job(job)
         _panel(tg, job, "AUTO · SCAN BLOCKED\n\n" + job["last_error"],
-               [[{"text": "CANCEL", "callback_data": "auto:cancel"}]])
+               [_scan_actions()])
         return False
     first_episode = int(first_item["episode"])
     last_episode = int(last_item["episode"])
@@ -964,7 +977,7 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
         )
         _save_job(job)
         _panel(tg, job, "AUTO · SCAN BLOCKED\n\n" + job["last_error"],
-               [[{"text": "CANCEL", "callback_data": "auto:cancel"}]])
+               [_scan_actions()])
         return False
     if last_episode < first_episode:
         raise RuntimeError("Last Episode number is smaller than First Episode number.")
@@ -991,7 +1004,7 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
         _save_job(job)
         _panel(tg, job, "AUTO · SCAN BLOCKED\n\n" + job["last_error"] +
                "\nDuplicate versions are not guessed or silently discarded.",
-               [[{"text": "CANCEL", "callback_data": "auto:cancel"}]])
+               [_scan_actions()])
         return False
     if missing:
         job["step"] = "missing"
@@ -1011,7 +1024,7 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
              ", ".join(q["name"] for q in cfg["qualities"])) + " versions are present.",
             [
                 [{"text": "ADD MISSING QUALITY", "callback_data": "auto:missing:add"}],
-                [{"text": "CANCEL", "callback_data": "auto:cancel"}],
+                _scan_actions(),
             ],
         )
         return False
@@ -1585,10 +1598,14 @@ def _run_job(tg, job):
         )
     except Exception as exc:
         print(f"AUTO PIPELINE ERROR uid={uid} job={job.get('job_id')}: {type(exc).__name__}: {exc}", flush=True)
+        if job.get("step") == "scanning":
+            job["step"] = "scan_failed"
         job["last_error"] = "{}: {}".format(type(exc).__name__, exc)[:2200]
         _save_job(job)
         if job.get("step") in {"change_uncertain", "filebots_started", "filebots_interrupted", "delivery_uncertain"}:
             rows = [[{"text": "CANCEL TEMPORARY JOB", "callback_data": "auto:cancel"}]]
+        elif job["step"] == "scan_failed":
+            rows = [_scan_actions()]
         else:
             rows = [
                 [{"text": "RESUME", "callback_data": "auto:resume"}],
@@ -1653,21 +1670,13 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return True
         existing = _load_job(uid)
         if existing:
-            # Reopening by slash command starts a fresh view. Prior reports are
-            # retired only after Telegram accepts the replacement.
-            existing["panel_message_id"] = 0
-            if existing.get("step") == "queued":
+            if uid in _RUNNING:
+                tg("sendMessage", {"chat_id": uid, "text": "The /auto queue is already running."})
+            elif existing.get("step") == "queued":
+                existing["panel_message_id"] = 0
                 _queue_controls(tg, existing)
-                _delete_input(tg, cid, mid)
-                return True
-            _panel(
-                tg, existing,
-                "An /auto job is already active at stage: {}.\nResume it or cancel its temporary data before starting another job.".format(existing.get("step")),
-                [
-                    [{"text": "RESUME", "callback_data": "auto:resume"}],
-                    [{"text": "CANCEL", "callback_data": "auto:cancel"}],
-                ],
-            )
+            else:
+                _recovery_panel(tg, existing)
             _delete_input(tg, cid, mid)
             return True
         jobs, items = _collections()
@@ -1832,7 +1841,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             job["last_error"] = str(exc)
             _save_job(job)
             _panel(tg, job, "AUTO · CONFIGURATION BLOCKED\n\n" + str(exc)[:2200],
-                   [[{"text": "CANCEL", "callback_data": "auto:cancel"}]])
+                   [[_action("Retry Setup", "resume")], [_action("Remove All Saved Tasks", "remove")]])
             return True
         if not _save_job(job, step="queued"):
             _panel(tg, job, "Could not save this task. Send the details again.")
@@ -1843,7 +1852,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
     if job.get("step") == "missing_input":
         error = _scan_extra_message(tg, job, msg)
         if error:
-            _panel(tg, job, "Missing quality was not added:\n" + error + "\n\nSend the correct missing source video.")
+            _panel(tg, job, "Missing quality was not added:\n" + error + "\n\nSend the correct missing source video.", [_scan_actions()])
             _delete_input(tg, cid, mid)
             return True
         missing, duplicates = _missing_qualities(job)
@@ -1860,7 +1869,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 tg, job,
                 "Missing quality saved.\n\nStill missing:\n" + preview +
                 "\n\nSend the next missing source video. Processing starts automatically when complete.",
-                [[{"text": "CANCEL", "callback_data": "auto:cancel"}]],
+                [_scan_actions()],
             )
             return True
         job["step"] = "change"
@@ -1869,6 +1878,80 @@ def handle_message(msg, tg, is_admin, admin_ids):
         _start_worker(tg, job)
         return True
     return True
+
+
+_REMOVALS = {}
+_SCAN_STOPS = {"scan_failed", "missing", "missing_input"}
+_UNSAFE_REPLAY = {"change_uncertain", "filebots_started", "filebots_interrupted", "delivery_uncertain"}
+_INPUT_STEPS = {
+    "first": "Forward the first video or send its Telegram link.",
+    "last": "Forward the last video from the same channel or send its link.",
+    "details": "Send the original Season Details post with its cover.",
+    "configuration_failed": "Correct /auto_settings, then send the Season Details post again.",
+}
+
+
+def _action(label, action):
+    return {"text": label, "callback_data": "auto:" + action}
+
+
+def _scan_actions():
+    return [_action("Retry Scan", "retry"), _action("Skip This Task", "skip")]
+
+
+def _recovery_panel(tg, job):
+    uid = int(job["uid"])
+    saved = _active_jobs(uid)
+    step = job["step"]
+    lines = ["AUTO · RECOVERY", f"Saved tasks: {len(saved)}",
+             f"Current task: #{job.get('queue_index', 1)} · {job.get('anime_name') or 'New season'}",
+             f"Stage: {step}"]
+    if step == "queued" and saved:
+        lines.append("Start with #" + str(saved[0].get("queue_index", 1)) + " and run the queue in order.")
+    if job.get("first_id"):
+        lines.append(f"Source: {job['first_id']}–{job.get('last_id', '?')}")
+    if job.get("last_error"):
+        lines.append(str(job["last_error"])[:900])
+    rows = []
+    if step in _UNSAFE_REPLAY:
+        lines.append("Delivery may already have occurred. Automatic replay is blocked to avoid duplicates.")
+    elif step in _SCAN_STOPS:
+        if step in {"missing", "missing_input"}:
+            rows.append([_action("Add Missing Quality", "missing:add")])
+        rows.append(_scan_actions())
+    else:
+        lines.append(_INPUT_STEPS.get(step, "Continue from the last saved checkpoint."))
+        rows.append([_action("Continue", "start" if step == "queued" else "resume")])
+    rows.append([_action("Remove All Saved Tasks", "remove")])
+    job["panel_message_id"] = 0
+    return _panel(tg, job, "\n".join(lines), rows)
+
+
+def _scan_action(tg, job, action):
+    uid = int(job["uid"])
+    if job["step"] not in _SCAN_STOPS:
+        return
+    jobs, _ = _collections()
+    guard = {"_id": job["_id"], "uid": uid, "status": "active", "step": job["step"],
+             "panel_message_id": job["panel_message_id"], "cancel_requested": {"$ne": True}}
+    if action == "auto:retry":
+        # Restart from the original boundaries, including all earlier batches.
+        reset = dict(step="scanning", scan_done=0, scan_sources=0, scan_ignored=0,
+                     scan_mode="", scan_gap=None, scan_issues=[], last_error="", missing_count=0,
+                     first_episode=None, last_episode=None, first_episode_display="", last_episode_display="")
+        if jobs.update_one(guard, {"$set": reset}).matched_count:
+            job.update(reset)
+            _start_worker(tg, job)
+        return
+    if not jobs.update_one(guard, {"$set": {"status": "cleanup_pending"}}).matched_count:
+        return
+    _cleanup_job(uid, job["job_id"])
+    _delete_input(tg, uid, job.get("details_message_id"))
+    try:
+        _finish_panel(tg, job, "Skipped this task. No videos were processed.")
+    finally:
+        _begin_queue(tg, uid)
+
 
 
 def handle_callback(cq, tg, is_admin, admin_ids):
@@ -1886,29 +1969,59 @@ def handle_callback(cq, tg, is_admin, admin_ids):
     if (job_id != job.get("job_id") or int(chat.get("id") or 0) != uid
             or int((cq.get("message") or {}).get("message_id") or 0) != int(job.get("panel_message_id") or 0)):
         return True
+    if data not in {"auto:remove"} and not data.startswith("auto:clear:"):
+        _REMOVALS.pop(uid, None)
+    if uid in _RUNNING and data != "auto:cancel":
+        return True
+    if data in {"auto:retry", "auto:skip"}:
+        _scan_action(tg, job, data)
+        return True
+    if data == "auto:remove":
+        token = secrets.token_hex(6)
+        ids = [j["job_id"] for j in _active_jobs(uid)]
+        _REMOVALS[uid] = (token, ids)
+        _panel(tg, job, f"AUTO · Remove all {len(ids)} saved tasks?\nPublished posts will stay unchanged.",
+               [[_action("Confirm Remove All", "clear:" + token)], [_action("Back", "back")]])
+        return True
+    if data == "auto:back":
+        _REMOVALS.pop(uid, None)
+        _recovery_panel(tg, job)
+        return True
+    if data.startswith("auto:clear:"):
+        saved = _active_jobs(uid)
+        if _REMOVALS.pop(uid, None) != (data.split(":")[-1], [j["job_id"] for j in saved]):
+            return True
+        for task in saved:
+            if _cleanup_job(uid, task["job_id"]):
+                _delete_input(tg, uid, task.get("details_message_id"))
+        remaining = _current_job(uid)
+        if remaining:
+            _recovery_panel(tg, remaining)
+        else:
+            _STATES.pop(uid, None)
+            _finish_panel(tg, job, "All saved /auto tasks removed.")
+        return True
     if data == "auto:start" and job.get("step") == "queued":
         _begin_queue(tg, uid)
         return True
     if data == "auto:cancel":
         _cancel(tg, uid, job)
         return True
-    if data == "auto:missing:add" and job.get("step") == "missing":
+    if data == "auto:missing:add" and job.get("step") in {"missing", "missing_input"}:
         job["step"] = "missing_input"
         _save_job(job)
-        _panel(tg, job, "Forward one missing Episode/Quality video from the same source channel. Bot will identify the Episode and Quality automatically.")
+        _panel(tg, job, "AUTO · Forward one missing video from the same source channel.", [_scan_actions()])
         return True
     if data == "auto:resume":
-        if job.get("step") in {"change_uncertain", "filebots_started", "filebots_interrupted", "delivery_uncertain"}:
-            _panel(
-                tg, job,
-                "Automatic resume is blocked at this stage to prevent duplicate File Bot storage or duplicate posts.\nCheck the last operation, then Cancel this temporary job if it must be restarted.",
-                [[{"text": "CANCEL TEMPORARY JOB", "callback_data": "auto:cancel"}]],
-            )
-            return True
-        if job.get("step") in {"scan_failed", "configuration_failed"}:
-            _panel(tg, job, "This job has a validation/configuration error and cannot safely resume. Cancel it after correcting the source or configuration.")
-            return True
-        _start_worker(tg, job)
+        step = job["step"]
+        if step in _INPUT_STEPS:
+            if step == "configuration_failed" and not _save_job(job, step="details"):
+                return True
+            _panel(tg, job, "AUTO · CONTINUE\n" + _INPUT_STEPS[step])
+        elif step in {"scanning", "change", "filebots_ready", "delivery"}:
+            _start_worker(tg, job)
+        else:
+            _recovery_panel(tg, job)
         return True
     return True
 
@@ -1927,35 +2040,15 @@ def recover_pending(tg, is_admin, admin_ids):
             job = _current_job(uid)
             if job and job.get("cancel_requested"):
                 _cleanup_job(uid, job["_id"])
-                continue
+                job = _current_job(uid)
         except Exception as exc:
             print(f"AUTO STARTUP RECOVERY READ ERROR uid={uid}: {exc}", flush=True)
             continue
         if not job:
             continue
         _STATES[int(uid)] = str(job.get("job_id") or job.get("_id"))
-        if job.get("step") == "queued":
-            _queue_controls(tg, job)
-            continue
-        if job.get("step") in {"change_uncertain", "filebots_started", "filebots_interrupted", "delivery_uncertain"}:
-            rows = [[{"text": "CANCEL TEMPORARY JOB", "callback_data": "auto:cancel"}]]
-            note = (
-                "The last stage may already have stored files or sent a message. "
-                "Automatic replay is blocked to prevent duplicates."
-            )
-        elif job.get("step") in {"scan_failed", "configuration_failed"}:
-            rows = [[{"text": "CANCEL", "callback_data": "auto:cancel"}]]
-            note = "This job has a validation/configuration error. Correct the cause and start a new /auto job."
-        elif job.get("step") == "missing":
-            rows = [
-                [{"text": "ADD MISSING QUALITY", "callback_data": "auto:missing:add"}],
-                [{"text": "CANCEL", "callback_data": "auto:cancel"}],
-            ]
-            note = "The saved scan is waiting for the listed missing qualities."
-        else:
-            rows = [
-                [{"text": "RESUME", "callback_data": "auto:resume"}],
-                [{"text": "CANCEL", "callback_data": "auto:cancel"}],
-            ]
-            note = "Temporary /auto work was recovered after restart. Resume from its saved checkpoint."
-        _panel(tg, job, "AUTO · RECOVERY\nStage: {}\n\n{}".format(job.get("step"), note), rows)
+        try:
+            if uid not in _RUNNING:
+                _recovery_panel(tg, job)
+        except Exception as exc:
+            print(f"AUTO RECOVERY PANEL ERROR uid={uid}: {type(exc).__name__}", flush=True)
