@@ -542,13 +542,11 @@ def _validate_source_metadata(job, analysed):
     if count and (end - start + 1 > count or (start == 1 and episode > count)):
         return "Episode range exceeds the Season Details count."
     video = analysed["message"].get("video") or {}
-    short = min(int(video.get("width") or 0), int(video.get("height") or 0))
+    # Quality comes from the caption or the configured sequence, independent of video dimensions.
     cfg = job.get("auto_settings")
     if cfg:
         if not cfg["allow_video_documents"] and not video:
             return "This configuration requires native video."
-    if short in {480, 720, 1080, 2160, *map(int, _keys(job))} and str(short) != quality:
-        return "Video resolution disagrees with its quality label."
     expected_season = int((job.get("parsed_details") or {}).get("season") or 0)
     actual_season = analysed.get("season")
     if actual_season is not None and expected_season and int(actual_season) != expected_season:

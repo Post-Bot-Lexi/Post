@@ -71,9 +71,16 @@ class SequenceTests(unittest.TestCase):
         self.assertFalse(self.scan([""] * 5))
         self.assertIn("Incomplete sequence", self.job["last_error"])
 
-    def test_conflicting_resolution(self):
-        self.assertFalse(self.scan([""] * 3, [480, 1080, 720]))
-        self.assertIn("resolution", self.job["last_error"])
+    def test_sequence_ignores_video_dimensions(self):
+        self.assertTrue(self.scan([""] * 3, [360, 1080, 720]))
+        self.assertEqual(self.pairs(), [(1, "480"), (1, "720"), (1, "1080")])
+
+    def test_quality_grouped_season_uses_captions_over_dimensions(self):
+        pairs = [(e, q) for q in ("480", "720", "1080") for e in range(1, 13)]
+        captions = [f"🍿 ᴇᴘɪꜱᴏᴅᴇ - {e:02d} (s2)\n🎬 Qᴜᴀʟɪᴛʏ - {q}ᴘ" for e, q in pairs]
+        self.assertTrue(self.scan(captions, [360, 720] * 6 + [480] * 12 + [720] * 12))
+        self.assertEqual(self.pairs(), pairs)
+        self.assertEqual(self.job["step"], "change")
 
     def test_partial_labels(self):
         self.assertFalse(self.scan(["480p", "720p", "1080p"]))
