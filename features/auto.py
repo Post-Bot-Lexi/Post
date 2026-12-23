@@ -854,9 +854,31 @@ def _scan_range(tg, job):
         return _scan_batches(tg, job, executor, cfg, start_id, end_id)
 
 
+def _show_bad_sources(tg, job, ids):
+    """Leave exact problem posts in the owner's DM, independent of scan probes."""
+    failed = []
+    for mid in dict.fromkeys(ids):
+        _check_cancel(job["uid"])
+        try:
+            result = tg("forwardMessage", {"chat_id": int(job["uid"]),
+                        "from_chat_id": int(job["source_chat_id"]), "message_id": int(mid),
+                        "disable_notification": True})
+            if result.get("ok"):
+                continue
+        except Exception:
+            pass
+        failed.append(str(mid))
+    if failed:
+        return "\nCould not forward source IDs: " + ", ".join(failed[:30])
+    return ""
+
+
+
 def _scan_batches(tg, job, executor, cfg, start_id, end_id):
     uid = int(job["uid"])
     issues = list(job.get("scan_issues", []))
+    bad_ids = list(job.get("bad_source_ids", []))
+    repairable = job.get("repairable_scan", not issues)
     ignored = int(job.get("scan_ignored", 0))
     source_count = int(job.get("scan_sources", 0))
     # Older checkpoints contain only explicitly identified sources.
@@ -880,6 +902,8 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
                     gap = gap or source_id
                     ignored += 1
                     continue
+                bad_ids.append(source_id)
+                repairable = False
                 if change._telegram_source_message_unforwardable(error):
                     issues.append("Message {} cannot be inspected because Telegram blocks forwarding.".format(source_id))
                     continue
@@ -894,6 +918,8 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
             detected = "sequence" if _unlabelled(analysed) else "labels"
             mode = mode or detected
             if mode != detected:
+                bad_ids.append(source_id)
+                repairable = False
                 issues.append(f"Message {source_id}: mixed labelled and unlabelled videos. "
                               "Sequence mode requires the entire range to be unlabelled.")
                 continue
@@ -903,6 +929,10 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
                 analysed.update(episode=episode_index + 1, quality=keys[slot], quality_order=slot)
             validation_error = _validate_source_metadata(job, analysed)
             if validation_error:
+                bad_ids.append(source_id)
+                if (source_id in (start_id, end_id) or not analysed["episode"]
+                        or analysed["quality"] in keys or detected != "labels"):
+                    repairable = False
                 issues.append("Message {}: {}".format(source_id, validation_error))
                 continue
             if not _store_source(job, analysed):
@@ -911,9 +941,10 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
         job["scan_done"] = min(end_id - start_id + 1, batch_start + len(batch) - start_id)
         issues = issues[:12]
         job.update(scan_issues=issues, scan_sources=source_count, scan_ignored=ignored,
-                   scan_mode=mode, scan_gap=gap)
+                   scan_mode=mode, scan_gap=gap, bad_source_ids=bad_ids, repairable_scan=repairable)
         jobs, _ = _collections()
         progress = {k: job[k] for k in ("scan_done", "scan_issues", "scan_sources", "scan_ignored", "scan_mode", "scan_gap")}
+        progress.update(bad_source_ids=bad_ids, repairable_scan=repairable)
         progress["updated_at"] = datetime.now(timezone.utc)
         if not jobs.update_one({"_id": job["_id"], "uid": uid, "status": "active", "step": "scanning",
                                 "cancel_requested": {"$ne": True}}, {"$set": progress}).matched_count:
@@ -930,9 +961,10 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
         if source_count % len(keys):
             order = " → ".join(row["name"] for row in cfg["qualities"])
             issues.append(f"Incomplete sequence: {source_count} videos. Each episode needs {order}.")
-    if issues:
+    detail = _show_bad_sources(tg, job, bad_ids)
+    if issues and not (bad_ids and repairable and mode == "labels"):
         job["step"] = "scan_failed"
-        job["last_error"] = "\n".join(issues[:12])
+        job["last_error"] = "\n".join(issues[:12]) + detail
         _save_job(job)
         _panel(
             tg, job,
@@ -944,8 +976,10 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
     first_item = _get_item(job["job_id"], _source_key(job["job_id"], start_id))
     last_item = _get_item(job["job_id"], _source_key(job["job_id"], end_id))
     if not first_item or not last_item:
-        job["step"] = "scan_failed"
         job["last_error"] = "The exact First or Last message was not a readable episode video."
+        job["last_error"] += _show_bad_sources(tg, job, [mid for mid, item in
+            ((start_id, first_item), (end_id, last_item)) if not item])
+        job["step"] = "scan_failed"
         _save_job(job)
         _panel(tg, job, "AUTO · SCAN BLOCKED\n\n" + job["last_error"],
                [_scan_actions()])
@@ -956,6 +990,8 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
             f"Range boundaries must be First Episode {cfg['qualities'][0]['name']} and Last Episode {cfg['qualities'][-1]['name']}. "
             "Detected First={}p, Last={}p.".format(first_item.get("quality"), last_item.get("quality"))
         )
+        job["last_error"] += _show_bad_sources(tg, job, [mid for mid, item, quality in
+            ((start_id, first_item, keys[0]), (end_id, last_item, keys[-1])) if item["quality"] != quality])
         _save_job(job)
         _panel(tg, job, "AUTO · SCAN BLOCKED\n\n" + job["last_error"],
                [_scan_actions()])
@@ -974,6 +1010,8 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
             "Source range contains episode numbers outside its First/Last boundaries: "
             + ", ".join(map(str, sorted(set(out_of_range))[:20]))
         )
+        job["last_error"] += _show_bad_sources(tg, job, [i["source_id"] for i in
+            _iter_items(job["job_id"], {"kind": "source"}) if i["episode"] in set(out_of_range)])
         _save_job(job)
         _panel(tg, job, "AUTO · SCAN BLOCKED\n\n" + job["last_error"],
                [_scan_actions()])
@@ -1000,11 +1038,21 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
         job["last_error"] = "Duplicate source qualities detected: " + "; ".join(
             "Episode {} {}".format(ep, "/".join(qualities)) for ep, qualities in duplicates[:20]
         )
+        repeated = {(ep, q) for ep, qualities in duplicates for q in qualities}
+        job["last_error"] += _show_bad_sources(tg, job, [i["source_id"] for i in
+            _iter_items(job["job_id"], {"kind": "source"}) if (i["episode"], i["quality"]) in repeated])
         _save_job(job)
         _panel(tg, job, "AUTO · SCAN BLOCKED\n\n" + job["last_error"] +
                "\nDuplicate versions are not guessed or silently discarded.",
                [_scan_actions()])
         return False
+    if issues:
+        job["last_error"] = "\n".join(issues[:12]) + detail
+        if not missing:
+            job["step"] = "scan_failed"
+            _save_job(job)
+            _panel(tg, job, "AUTO · SCAN BLOCKED\n" + job["last_error"], [_scan_actions()])
+            return False
     if missing:
         job["step"] = "missing"
         job["missing_count"] = sum(len(qualities) for _, qualities in missing)
@@ -1017,7 +1065,7 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
             preview += "\n…and {} more episodes.".format(len(missing) - 35)
         _panel(
             tg, job,
-            "AUTO · MISSING QUALITY\n\n" + preview +
+            "AUTO · MISSING QUALITY\n\n" + preview + "\n" + job.get("last_error", "") +
             "\n\nAdd the missing source messages. Processing will begin automatically when all " +
             ("480p, 720p and 1080p" if _keys(job) == policy.DEFAULT_KEYS else
              ", ".join(q["name"] for q in cfg["qualities"])) + " versions are present.",
@@ -1034,17 +1082,30 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
 
 def _scan_extra_message(tg, job, message):
     uid = int(job["uid"])
-    source_chat, source_id = change._forwarded_source_message(message, tg)
-    if not source_chat or not source_id:
-        return "Forward the missing source video or paste its Telegram message link."
-    if int(source_chat) != int(job["source_chat_id"]):
-        return "The missing quality must come from the same source channel as the selected range."
-    inspected, error = change._inspect_change_source_message(tg, source_chat, source_id, uid)
+    if change._change_message_is_video(message) and message.get("message_id"):
+        # DM IDs and source-channel IDs can overlap. Keep separate checkpoint keys.
+        source_id = -int(message["message_id"])
+        inspected, error = message, None
+    else:
+        source_chat, source_id = change._forwarded_source_message(message, tg)
+        if not source_chat or not source_id:
+            return "Send the missing video, forward it or paste its source link."
+        if int(source_chat) != int(job["source_chat_id"]):
+            return "For another channel, forward the video directly."
+        inspected, error = change._inspect_change_source_message(tg, source_chat, source_id, uid)
     if error:
         return "Could not inspect that message: " + str(error.get("description") or "Telegram error")
     if not inspected or not change._change_message_is_video(inspected):
         return "The supplied message is not a readable video."
-    analysed = _analyse_message(inspected, source_id, job.get("auto_settings"))
+    analysed = _analyse_message(inspected, abs(source_id), job.get("auto_settings"))
+    analysed["source_id"] = source_id
+    if not _source_text(inspected).strip():
+        missing, _ = _missing_qualities(job)
+        slots = [(ep, q) for ep, qualities in missing for q in qualities]
+        if len(slots) != 1:
+            return "Include the episode and quality in the caption, e.g. Episode 02 720p."
+        ep, quality = slots[0]
+        analysed.update(episode=ep, quality=quality, quality_order=_keys(job).index(quality))
     validation_error = _validate_source_metadata(job, analysed)
     if validation_error:
         return validation_error
@@ -1156,7 +1217,7 @@ def _run_change(tg, job):
 
             checkpoint_failed = {"value": False}
             def delivered(destination, original_id, output_id, delivered_stage):
-                if not _mark_processed(job, destination, original_id, output_id, quality):
+                if not _mark_processed(job, destination, -original_id if source_id < 0 else original_id, output_id, quality):
                     checkpoint_failed["value"] = True
                     raise RuntimeError("MongoDB could not checkpoint a delivered /change output.")
 
@@ -1164,9 +1225,9 @@ def _run_change(tg, job):
                 tg,
                 uid,
                 state,
-                int(job["source_chat_id"]),
-                int(source_id),
-                int(source_id),
+                uid if source_id < 0 else int(job["source_chat_id"]),
+                abs(source_id),
+                abs(source_id),
                 missing_destinations,
                 os.environ.get("BOT_TOKEN", "").strip(),
                 source_messages=[dict(source_item["message"], **(
@@ -1986,6 +2047,7 @@ def _scan_action(tg, job, action):
     if action == "auto:retry":
         # Restart from the original boundaries, including all earlier batches.
         reset = dict(step="scanning", scan_done=0, scan_sources=0, scan_ignored=0,
+                     bad_source_ids=[], repairable_scan=True,
                      scan_mode="", scan_gap=None, scan_issues=[], last_error="", missing_count=0,
                      first_episode=None, last_episode=None, first_episode_display="", last_episode_display="")
         if jobs.update_one(guard, {"$set": reset}).matched_count:
@@ -2058,7 +2120,10 @@ def handle_callback(cq, tg, is_admin, admin_ids):
     if data == "auto:missing:add" and job.get("step") in {"missing", "missing_input"}:
         job["step"] = "missing_input"
         _save_job(job)
-        _panel(tg, job, "AUTO · Forward one missing video from the same source channel.", [_scan_actions()])
+        missing, _ = _missing_qualities(job)
+        slots = "\n".join(f"Episode {ep:02d}: {', '.join(qs)}" for ep, qs in missing[:30])
+        _panel(tg, job, "AUTO · Send or forward a missing video, or paste a source link. "
+               "Include episode and quality if multiple slots are missing.\n" + slots, [_scan_actions()])
         return True
     if data == "auto:resume":
         step = job["step"]
