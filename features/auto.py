@@ -414,10 +414,23 @@ def _season_number(value, cfg=None):
     return None
 
 
-def _analyse_message(message, source_id, cfg=None):
+def _source_text(message):
     raw = _message_text(message)
     if not raw.strip():
         raw = str(((message.get("document") or {}).get("file_name")) or "")
+    return raw
+
+
+def _unlabelled(analysed):
+    if analysed["episode"] is not None or analysed["quality"] is not None:
+        return False
+    # Conflicting or malformed labels must not be mistaken for absent metadata.
+    raw = _normalise(_source_text(analysed["message"]))
+    return not re.search(r"\b(?:episode|ep|quality|s\d+e\d+|\d{3,4}p|4k)\b", raw)
+
+
+def _analyse_message(message, source_id, cfg=None):
+    raw = _source_text(message)
     episode = _episode_number(raw, cfg)
     quality = _quality(raw, cfg)
     season = _season_number(raw, cfg)
@@ -834,6 +847,10 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
     issues = list(job.get("scan_issues", []))
     ignored = int(job.get("scan_ignored", 0))
     source_count = int(job.get("scan_sources", 0))
+    # Older checkpoints contain only explicitly identified sources.
+    mode = job.get("scan_mode") or ("labels" if source_count else "")
+    keys = _keys(job)
+    gap = job.get("scan_gap")
     batch_size = cfg["scan_batch"]
 
     def inspect(source_id):
@@ -848,6 +865,7 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
             _check_cancel(uid)
             if error is not None:
                 if change._telegram_source_message_missing(error):
+                    gap = gap or source_id
                     ignored += 1
                     continue
                 if change._telegram_source_message_unforwardable(error):
@@ -861,6 +879,16 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
                 ignored += 1
                 continue
             analysed = _analyse_message(message, source_id, job.get("auto_settings"))
+            detected = "sequence" if _unlabelled(analysed) else "labels"
+            mode = mode or detected
+            if mode != detected:
+                issues.append(f"Message {source_id}: mixed labelled and unlabelled videos. "
+                              "Sequence mode requires the entire range to be unlabelled.")
+                continue
+            if mode == "sequence":
+                # Provisional until every batch has passed the same mode and count checks.
+                episode_index, slot = divmod(source_count, len(keys))
+                analysed.update(episode=episode_index + 1, quality=keys[slot], quality_order=slot)
             validation_error = _validate_source_metadata(job, analysed)
             if validation_error:
                 issues.append("Message {}: {}".format(source_id, validation_error))
@@ -870,9 +898,10 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
             source_count += 1
         job["scan_done"] = min(end_id - start_id + 1, batch_start + len(batch) - start_id)
         issues = issues[:12]
-        job.update(scan_issues=issues, scan_sources=source_count, scan_ignored=ignored)
+        job.update(scan_issues=issues, scan_sources=source_count, scan_ignored=ignored,
+                   scan_mode=mode, scan_gap=gap)
         jobs, _ = _collections()
-        progress = {k: job[k] for k in ("scan_done", "scan_issues", "scan_sources", "scan_ignored")}
+        progress = {k: job[k] for k in ("scan_done", "scan_issues", "scan_sources", "scan_ignored", "scan_mode", "scan_gap")}
         progress["updated_at"] = datetime.now(timezone.utc)
         if not jobs.update_one({"_id": job["_id"], "uid": uid, "status": "active", "step": "scanning",
                                 "cancel_requested": {"$ne": True}}, {"$set": progress}).matched_count:
@@ -883,6 +912,12 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
                 job["scan_done"], job["scan_total"],
                 source_count, ignored,
             ))
+    if mode == "sequence" and not issues:
+        if gap:
+            issues.append(f"Message {gap} is missing. Cannot infer the sequence across a deleted message.")
+        if source_count % len(keys):
+            order = " → ".join(row["name"] for row in cfg["qualities"])
+            issues.append(f"Incomplete sequence: {source_count} videos. Each episode needs {order}.")
     if issues:
         job["step"] = "scan_failed"
         job["last_error"] = "\n".join(issues[:12])
