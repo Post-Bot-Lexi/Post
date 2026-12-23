@@ -78,6 +78,23 @@ class RecoveryTests(unittest.TestCase):
             start.assert_called_once()
             self.assertEqual(start.call_args.args[1]["link_window"]["bounds"], [41, 42])
 
+    def test_legacy_queue_exposes_blocker_after_change_and_continues_after_recheck(self):
+        self.seed("ten", "filebots_ready", 10)
+        self.seed("thirteen", "filebots_interrupted", 13, link_window={"bounds": [41, 42]})
+        self.seed("fourteen", "queued", 14)
+        with patch.object(auto, "_start_worker") as start:
+            self.assertIsNone(auto._next_task(self.tg, 44))
+            start.assert_not_called()
+            panel = self.calls[0][1]
+            self.assertIn("#10", panel["text"])
+            self.assertIn("#13", panel["text"])
+            self.assertEqual(auto._load_job(44)["job_id"], "thirteen")
+            self.tap(panel["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+            start.assert_called_once()
+            self.assertTrue(start.call_args.args[1]["recheck"])
+            self.assertEqual(auto._next_task(self.tg, 44)["job_id"], "fourteen")
+            self.assertEqual(self.jobs.find_one({"_id": "ten"})["step"], "filebots_ready")
+
     def test_unsafe_restart(self):
         self.seed("a", "delivery_uncertain")
         self.assertNotIn("Continue", str(self.recover()))

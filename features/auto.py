@@ -1621,8 +1621,10 @@ def _next_task(tg, uid, start=False):
     blocked = next((j for j in saved if j["step"] not in {"queued", "filebots_ready"}), None)
     if blocked:
         _STATES[uid] = blocked["job_id"]
-        if blocked["step"] in _SCAN_STOPS:
-            _recovery_panel(tg, blocked)
+        # Older queues can contain several interrupted tasks. Surface the next
+        # one even when it needs a helper or delivery decision, never replay it.
+        print(f"AUTO QUEUE BLOCKED task={blocked.get('queue_index')} step={blocked['step']}", flush=True)
+        _recovery_panel(tg, blocked)
         return None
     queued = next((j for j in saved if j["step"] == "queued"), None)
     if queued:
@@ -2277,6 +2279,10 @@ def _recovery_panel(tg, job):
     lines = ["AUTO · RECOVERY", f"Saved tasks: {len(saved)}",
              f"Current task: #{job.get('queue_index', 1)} · {job.get('anime_name') or 'New season'}",
              f"Stage: {step}"]
+    waiting = [str(j.get("queue_index", "?")) for j in saved if j["step"] == "filebots_ready"]
+    if waiting and step not in {"queued", "filebots_ready"}:
+        lines.append("Change complete, waiting for links/delivery: #" + ", #".join(waiting[:20]))
+        lines.append("Queue paused. Resolve the current task below to continue.")
     if step == "queued" and saved:
         lines[2] = "Saved queue: " + ", ".join(
             f"#{j.get('queue_index', 1)} {str(j.get('anime_name') or 'New season')[:60]}" for j in saved[:12])
