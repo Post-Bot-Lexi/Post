@@ -1907,6 +1907,8 @@ def _recovery_panel(tg, job):
              f"Current task: #{job.get('queue_index', 1)} · {job.get('anime_name') or 'New season'}",
              f"Stage: {step}"]
     if step == "queued" and saved:
+        lines[2] = "Saved queue: " + ", ".join(
+            f"#{j.get('queue_index', 1)} {str(j.get('anime_name') or 'New season')[:60]}" for j in saved[:12])
         lines.append("Start with #" + str(saved[0].get("queue_index", 1)) + " and run the queue in order.")
     if job.get("first_id"):
         lines.append(f"Source: {job['first_id']}–{job.get('last_id', '?')}")
@@ -1923,8 +1925,12 @@ def _recovery_panel(tg, job):
         lines.append(_INPUT_STEPS.get(step, "Continue from the last saved checkpoint."))
         rows.append([_action("Continue", "start" if step == "queued" else "resume")])
     rows.append([_action("Remove All Saved Tasks", "remove")])
+    old_panel = job.get("panel_message_id")
     job["panel_message_id"] = 0
-    return _panel(tg, job, "\n".join(lines), rows)
+    result = _panel(tg, job, "\n".join(lines), rows)
+    if result.get("ok") and job.get("panel_message_id") and old_panel and old_panel != job["panel_message_id"]:
+        _delete_input(tg, uid, old_panel)
+    return result
 
 
 def _scan_action(tg, job, action):
@@ -1969,7 +1975,7 @@ def handle_callback(cq, tg, is_admin, admin_ids):
     if (job_id != job.get("job_id") or int(chat.get("id") or 0) != uid
             or int((cq.get("message") or {}).get("message_id") or 0) != int(job.get("panel_message_id") or 0)):
         return True
-    if data not in {"auto:remove"} and not data.startswith("auto:clear:"):
+    if data != "auto:remove" and not data.startswith("auto:clear:"):
         _REMOVALS.pop(uid, None)
     if uid in _RUNNING and data != "auto:cancel":
         return True
@@ -1984,7 +1990,6 @@ def handle_callback(cq, tg, is_admin, admin_ids):
                [[_action("Confirm Remove All", "clear:" + token)], [_action("Back", "back")]])
         return True
     if data == "auto:back":
-        _REMOVALS.pop(uid, None)
         _recovery_panel(tg, job)
         return True
     if data.startswith("auto:clear:"):

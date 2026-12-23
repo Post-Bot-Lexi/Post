@@ -26,7 +26,7 @@ class RecoveryTests(unittest.TestCase):
 
     def recover(self):
         auto.recover_pending(self.tg, lambda u: True, {44})
-        return self.calls[-1][1]["reply_markup"]["inline_keyboard"]
+        return self.calls[0][1]["reply_markup"]["inline_keyboard"]
 
     def tap(self, data, mid=501):
         cq = {"from": {"id": 44}, "data": data,

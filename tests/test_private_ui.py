@@ -349,11 +349,14 @@ class TaskMessages(ChatHarness):
             self.tap(401, "auto:start:" + saved[0]["job_id"])
             self.assertFalse(completed)
             self.tap(402, "auto:start:" + saved[1]["job_id"])
-            self.tap(402, "auto:start:" + saved[1]["job_id"])
-        self.assertEqual(completed, [401,402])
+            self.assertFalse(completed)
+            self.assertEqual(auto._load_job(self.uid)["panel_message_id"], 403)
+            self.tap(403, "auto:start:" + saved[1]["job_id"])
+            self.tap(403, "auto:start:" + saved[1]["job_id"])
+        self.assertEqual(completed, [401,403])
         self.assertEqual(auto._active_jobs(self.uid), [])
         self.assertEqual([p["message_id"] for m,p in self.calls if "Posted episodes" in p.get("text","")],completed)
-        self.assertEqual(self.last,402)
+        self.assertEqual(self.last,403)
 
     def test_change_two_tasks_are_distinct_and_cancel_clears(self):
         self.message(1, text="/change")
