@@ -57,7 +57,8 @@ class AutoDeliveryTests(unittest.TestCase):
         post = auto._analyse_message({"video": {"file_id": "file", "width": 1280, "height": 720},
                                       "caption": "Unrelated Title\nEpisode 1\nQuality: 480p"}, 10)
         self.assertNotIn("anime_name", post)
-        self.assertIn("resolution", auto._validate_source_metadata(self.job, post))
+        self.assertEqual(post["quality"], "480")
+        self.assertEqual(auto._validate_source_metadata(self.job, post), "")
 
     def test_unverified_send_blocks_replay(self):
         failed = {"ok": False, "description": "timeout"}
