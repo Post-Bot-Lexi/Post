@@ -33,6 +33,53 @@ class AutoDeliveryTests(unittest.TestCase):
         self.assertTrue(auto._save_job(self.job))
         auto._STATES[44] = "a"
 
+    def setup_reset(self):
+        self.addCleanup(auto._CHECKS.pop, 44, None)
+        self.video = {"video": {"file_id": "v", "file_unique_id": "same"}, "caption": "Episode 1 480p"}
+        auto._store_source(self.job, auto._analyse_message(self.video, 20265))
+        self.sent = auto._processed_key("a", 20265, -1001)
+        self.pending = auto._processed_key("a", 20265, -1002)
+        auto._mark_processed(self.job, -1001, 20265, 70, "480")
+        auto._claim(self.job, self.pending, "processed")
+        auto._save_job(self.job, step="delivery_uncertain")
+        self.tg = Mock(return_value={"ok": True, "result": {"message_id": 10}})
+        auto.recover_pending(self.tg, lambda u: True, {44})
+
+    def tap_check(self, index=0, data=None):
+        data = data or self.tg.call_args.args[1]["reply_markup"]["inline_keyboard"][index][0]["callback_data"]
+        auto.handle_callback({"from": {"id": 44}, "data": data,
+                              "message": {"chat": {"type": "private", "id": 44}, "message_id": 10}},
+                             self.tg, lambda u: True, {44})
+        return data
+
+    def test_reset_retry_only_pending_destination_once(self):
+        self.setup_reset()
+        with patch.object(auto, "_start_worker") as start:
+            self.tap_check(1)
+            start.assert_not_called()
+            token = self.tap_check()
+            self.tap_check(data=token)
+            start.assert_called_once()
+        self.assertFalse(auto._claim(self.job, self.sent, "processed"))
+        self.assertTrue(auto._claim(self.job, self.pending, "processed"))
+        with self.assertRaises(auto._AutoUncertainDelivery):
+            auto._claim(self.job, self.pending, "processed")
+
+    def test_reset_proof_validates_existing_post(self):
+        self.setup_reset()
+        self.tap_check()
+        msg = {"chat": {"id": 44, "type": "private"}, "from": {"id": 44},
+               "forward_origin": {"type": "channel", "chat": {"id": -1002}, "message_id": 88}}
+        with patch.object(auto, "_start_worker") as start, patch.object(
+                auto.change, "_inspect_change_source_message",
+                side_effect=[(dict(self.video, caption="Episode 2 480p"), None), (self.video, None)]):
+            auto.handle_message(msg, self.tg, lambda u: True, {44})
+            start.assert_not_called()
+            auto.handle_message(msg, self.tg, lambda u: True, {44})
+            start.assert_called_once()
+        self.assertEqual(auto._get_item("a", self.pending)["destination_message_id"], 88)
+        self.assertFalse(auto._claim(self.job, self.pending, "processed"))
+
     def test_filebots_single_start_even_if_two_workers_resume(self):
         auto._save_job(self.job, step="filebots_ready")
         second = dict(self.job)
