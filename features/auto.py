@@ -260,6 +260,10 @@ def _claim(job, key, kind):
         return True
     except Exception as exc:
         saved = _get_item(job_id, key)
+        if kind == "processed" and saved and saved.get("kind") == "retry_authorized":
+            if items.update_one({"_id": key, "job_id": job_id, "kind": "retry_authorized"},
+                                {"$set": {"kind": "pending"}}).matched_count:
+                return True
         if saved and saved.get("kind") == "waiting" and saved.get("operation") == kind:
             # A server rejection is the only unfinished mutation safe to replay.
             with telegram_limits.operation(lambda: _check_cancel(job["uid"])):
@@ -1694,6 +1698,10 @@ def _run_job(tg, job):
         job["step"] = "delivery_uncertain"
         job["last_error"] = str(exc)[:1800]
         _save_job(job)
+        pending = _pending_copy(job)
+        if pending:
+            _copy_check(tg, job, pending)
+            return
         _panel(
             tg, job,
             "AUTO · DELIVERY CHECK REQUIRED\n\n" + job["last_error"] +
@@ -1825,6 +1833,13 @@ def handle_message(msg, tg, is_admin, admin_ids):
         return True
     if command:
         return False
+
+    check = _CHECKS.get(uid)
+    if check and check[3] and uid not in _RUNNING and cid == uid:
+        pending = _pending_copy(job)
+        if pending and pending[0] == check[0]:
+            _verify_copy(tg, job, msg, pending)
+            return True
 
     if job.get("step") == "queued":
         if text.casefold() == "start":
@@ -2003,6 +2018,79 @@ def _scan_actions():
     return [_action("Retry Scan", "retry"), _action("Skip This Task", "skip")]
 
 
+_CHECKS = {}
+
+
+def _pending_copy(job):
+    if job["step"] not in {"delivery_uncertain", "change_uncertain"}:
+        return None
+    jid = job["job_id"]
+    destinations = (job.get("configuration") or {}).get("change_destinations") or []
+    for row in _iter_items(jid, {"kind": "pending", "operation": "processed"}):
+        key = row["_id"]
+        source, dest = map(int, key.rsplit(":", 2)[1:])
+        if key != _processed_key(jid, source, dest) or dest not in map(int, destinations):
+            continue
+        item = _get_item(jid, _source_key(jid, source))
+        if item:
+            return key, dest, item
+    return None
+
+
+def _copy_check(tg, job, pending, notice="", confirm=False, accept=False):
+    key, dest, item = pending
+    uid = int(job["uid"])
+    token = secrets.token_hex(6)
+    _CHECKS[uid] = (key, token, confirm, accept)
+    text = (f"AUTO · DELIVERY CHECK\nEpisode {item['episode']} · {item['quality']}p"
+            f"\nSource {item['source_id']} → destination {dest}\n\n")
+    if confirm:
+        text += "Check the destination first. Resending an existing video will create a duplicate."
+        rows = [[_action("Confirmed Missing · Retry", "send:" + token)], [_action("Back", "check:" + token)]]
+    else:
+        text += notice or "Check whether this video was posted. Other confirmed deliveries will be kept."
+        rows = [[_action("Already Posted", "proof:" + token)], [_action("Not Posted", "absent:" + token)]]
+    return _panel(tg, job, text, rows)
+
+
+def _resolve_copy(tg, job, pending, mid=None):
+    key, dest, item = pending
+    uid = int(job["uid"])
+    _, items = _collections()
+    guard = {"_id": key, "job_id": job["job_id"], "kind": "pending", "operation": "processed"}
+    values = {"kind": "retry_authorized"}
+    if mid:
+        values = dict(kind="processed", source_id=item["source_id"], destination_id=dest,
+                      destination_message_id=mid, episode=item["episode"], quality=item["quality"],
+                      quality_order=item["quality_order"])
+    if not items.update_one(guard, {"$set": values}).matched_count:
+        return
+    _CHECKS.pop(uid, None)
+    following = _pending_copy(job)
+    if following:
+        _copy_check(tg, job, following)
+    elif _save_job(job, step="change", last_error=""):
+        _start_worker(tg, job)
+
+
+def _verify_copy(tg, job, msg, pending):
+    key, dest, item = pending
+    chat, mid = change._forwarded_source_message(msg, tg)
+    if chat == dest and mid and mid > 0:
+        post, error = change._inspect_change_source_message(tg, dest, mid, job["uid"])
+        if not error and post and change._change_message_is_video(post):
+            found = _analyse_message(post, mid, job.get("auto_settings"))
+            original = item["message"]
+            def identity(message):
+                return (message.get("video") or message.get("document") or {}).get("file_unique_id")
+            same = identity(original) and identity(original) == identity(post)
+            if (found["episode"] == item["episode"] and found["quality"] == item["quality"]
+                    and (same or not identity(original))):
+                _resolve_copy(tg, job, pending, mid)
+                return
+    _copy_check(tg, job, pending, "Could not verify this video. Forward the matching destination post or send its link.", accept=True)
+
+
 def _recovery_panel(tg, job):
     uid = int(job["uid"])
     saved = _active_jobs(uid)
@@ -2031,7 +2119,8 @@ def _recovery_panel(tg, job):
     rows.append([_action("Remove All Saved Tasks", "remove")])
     old_panel = job.get("panel_message_id")
     job["panel_message_id"] = 0
-    result = _panel(tg, job, "\n".join(lines), rows)
+    pending = _pending_copy(job)
+    result = _copy_check(tg, job, pending) if pending else _panel(tg, job, "\n".join(lines), rows)
     if result.get("ok") and job.get("panel_message_id") and old_panel and old_panel != job["panel_message_id"]:
         _delete_input(tg, uid, old_panel)
     return result
@@ -2083,6 +2172,19 @@ def handle_callback(cq, tg, is_admin, admin_ids):
     if data != "auto:remove" and not data.startswith("auto:clear:"):
         _REMOVALS.pop(uid, None)
     if uid in _RUNNING and data != "auto:cancel":
+        return True
+    if data.startswith(("auto:proof:", "auto:absent:", "auto:check:", "auto:send:")):
+        _, action, token = data.split(":")
+        check = _CHECKS.get(uid)
+        pending = _pending_copy(job)
+        if not pending or not check or check[:2] != (pending[0], token):
+            return True
+        if action == "send" and check[2]:
+            _resolve_copy(tg, job, pending)
+        elif action == "proof":
+            _copy_check(tg, job, pending, "Forward the existing destination video or paste its Telegram post link.", accept=True)
+        else:
+            _copy_check(tg, job, pending, confirm=action == "absent")
         return True
     if data in {"auto:retry", "auto:skip"}:
         _scan_action(tg, job, data)
