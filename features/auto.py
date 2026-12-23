@@ -1542,9 +1542,9 @@ def _next_task(tg, uid, start=False):
     elif saved:
         # Bring the first unresolved scan back to the bottom of the owner's chat.
         pending = saved[0]
-        _previous = _STATES.get(uid)
+        previous = _STATES.get(uid)
         _STATES[uid] = pending["job_id"]
-        if start or len(saved) > 1 or pending["job_id"] != _previous:
+        if start or len(saved) > 1 or pending["job_id"] != previous:
             _recovery_panel(tg, pending)
     return None
 
@@ -1558,7 +1558,19 @@ def _run_job(tg, job):
             step = str(job.get("step") or "")
             print(f"AUTO STAGE job={job['job_id']} task={job.get('queue_index')} step={step}", flush=True)
             if step == "scanning":
-                if not _scan_range(tg, job):
+                try:
+                    scanned = _scan_range(tg, job)
+                except _AutoCancelled:
+                    raise
+                except Exception as exc:
+                    # No publishing has begun. Only advance after persisting the failed scan.
+                    if job.get("step") not in {"scanning", "scan_failed", "missing"}:
+                        raise
+                    if not _save_job(job, step="scan_failed", last_error=str(exc)[:1500]):
+                        raise
+                    scanned = False
+                    _panel(tg, job, "AUTO · SCAN BLOCKED\n" + job["last_error"], [_scan_actions()])
+                if not scanned:
                     if job.get("step") not in _SCAN_STOPS:
                         return
                     print(f"AUTO SCAN DEFERRED job={job['job_id']} step={job['step']}", flush=True)
