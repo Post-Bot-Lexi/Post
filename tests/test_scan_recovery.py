@@ -56,6 +56,28 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(auto._active_jobs(44), [])
         self.assertEqual(len(auto._active_jobs(45)), 1)
 
+    def test_link_retry_and_regeneration_guard(self):
+        self.seed("a", "filebots_interrupted", link_window={"bounds": [41, 42]})
+        self.assertIn("Retry Existing Links", str(self.recover()))
+        with patch.object(auto, "_start_worker") as start:
+            self.tap("auto:regen:a")
+            self.tap("auto:agree:invalid:a")
+            start.assert_not_called()
+            self.tap("auto:recheck:a")
+            start.assert_called_once()
+            self.assertTrue(start.call_args.args[1]["recheck"])
+
+    def test_old_link_job_needs_user_range(self):
+        self.seed("a", "filebots_started")
+        self.recover()
+        with patch.object(auto, "_start_worker") as start:
+            self.tap("auto:recheck:a")
+            start.assert_not_called()
+            auto.handle_message({"from": {"id": 44}, "chat": {"type": "private", "id": 44},
+                                 "message_id": 601, "text": "41 42"}, self.tg, lambda u: True, {44})
+            start.assert_called_once()
+            self.assertEqual(start.call_args.args[1]["link_window"]["bounds"], [41, 42])
+
     def test_unsafe_restart(self):
         self.seed("a", "delivery_uncertain")
         self.assertNotIn("Continue", str(self.recover()))
