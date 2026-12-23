@@ -82,7 +82,7 @@ class DeliveryTests(unittest.TestCase):
             self.assertFalse(auto._begin_queue(self.tg, self.uid))
         self.assertEqual(sent, ["1", "2"])
         self.assertEqual(auto._active_jobs(self.uid), [])
-        self.assertEqual(self.jobs.find_one({"_id": "1"})["status"], "cleanup_pending")
+        self.assertEqual(len(list(self.jobs.find({"uid": self.uid, "status": "cleanup_pending"}))), 1)
 
     def test_completed_data_kept_through_last_report(self):
         self.seed()

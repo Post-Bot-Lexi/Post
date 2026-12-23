@@ -1620,11 +1620,36 @@ def _next_task(tg, uid, start=False):
 
 
 
+def _migrate_details(tg, job):
+    """Upgrade pre-snapshot jobs when they resume. Keep copyMessage on failure."""
+    mid = job.get("details_message_id")
+    if not mid or job.get("details_payload"):
+        return
+    uid = int(job["uid"])
+    try:
+        original, error = change._inspect_change_source_message(tg, uid, mid, uid)
+        cover = change._cover_id(original or {})
+        if not error and cover and original.get("caption"):
+            payload = _details_payload(original, cover)
+            jobs, _ = _collections()
+            guard = {"uid": uid, "_id": job["job_id"], "status": "active", "details_message_id": mid}
+            update = {"details_payload": payload, "details_message_id": None}
+            if jobs.update_one(guard, {"$set": update}).matched_count:
+                job.update(update)
+                _delete_input(tg, uid, mid)
+    except Exception as exc:
+        print(f"AUTO DETAILS MIGRATION DEFERRED: {type(exc).__name__}", flush=True)
+
+
 def _run_job(tg, job):
     uid = int(job["uid"])
     try:
+        migrated = set()
         while True:
             _check_cancel(uid)
+            if job["job_id"] not in migrated:
+                _migrate_details(tg, job)
+                migrated.add(job["job_id"])
             step = str(job.get("step") or "")
             print(f"AUTO STAGE job={job['job_id']} task={job.get('queue_index')} step={step}", flush=True)
             if step == "scanning":
@@ -1769,6 +1794,8 @@ def _finish_queue(tg, uid):
     if jobs is None or _active_jobs(uid):
         return
     done = list(jobs.find({"uid": int(uid), "status": "completed"}))
+    if not done:
+        return
     for task in done:
         if not task.get("reported"):
             _archive(tg, task, task["report_text"])
@@ -2220,8 +2247,13 @@ def handle_callback(cq, tg, is_admin, admin_ids):
     if not job:
         return True
     data, _, job_id = data.rpartition(":")
-    if (job_id != job.get("job_id") or int(chat.get("id") or 0) != uid
-            or int((cq.get("message") or {}).get("message_id") or 0) != int(job.get("panel_message_id") or 0)):
+    if job_id != job.get("job_id") or int(chat.get("id") or 0) != uid:
+        return True
+    if int((cq.get("message") or {}).get("message_id") or 0) != int(job.get("panel_message_id") or 0):
+        if data.startswith(("auto:absent:", "auto:proof:", "auto:send:")) and uid not in _RUNNING:
+            pending = _pending_copy(job)
+            if pending:
+                _copy_check(tg, job, pending, confirm=data.startswith("auto:absent:"))
         return True
     if uid in _RUNNING and data != "auto:cancel":
         return True
