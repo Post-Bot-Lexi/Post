@@ -343,11 +343,25 @@ class OngoingFeatureTests(unittest.TestCase):
         self.assertEqual(len(sent), 2)
         for p in sent:
             rich = p["rich_message"]
-            self.assertIn("<b>Bold</b><br/><i>Italic</i>", rich["html"])
-            self.assertIn("<code>Caption</code>", rich["html"])
+            self.assertEqual(rich["html"], '<img src="tg://photo?id=ongoing_photo"/><b>Bold</b><br/><i>Italic</i><br/><code>Caption</code>')
             self.assertEqual(rich["media"][0]["media"]["media"], "larger")
             self.assertEqual(p["reply_markup"]["inline_keyboard"][0][0]["url"], "https://example.com/post")
         self.assertEqual(ongoing._STATES[self.uid]["step"], "message")
+
+    def test_header_below_image_with_quoted_header_and_caption(self):
+        header = "\n😀 New\n\n"
+        caption = "\n\nTitle\n────\nEpisode: 09"
+        state = {
+            "header": {"text": header, "entities": [{"type":"blockquote","offset":1,"length":6}]},
+            "source_content": {"photo":[{"file_id":"photo","width":100,"height":100}],
+                               "caption":caption, "caption_entities":[{"type":"blockquote","offset":2,"length":5}]}
+        }
+        result = ongoing._header_delivery(state, -100101, {})
+        self.assertEqual(result["rich_message"]["html"],
+            '<img src="tg://photo?id=ongoing_photo"/><blockquote>😀 New</blockquote>'
+            '<blockquote>Title</blockquote>────<br/>Episode: 09')
+        self.assertEqual(state["header"]["text"], header)
+        self.assertEqual(state["source_content"]["caption"], caption)
 
     def test_rich_caption_quote_boundaries_do_not_add_blank_lines(self):
         caption = "Title\n────\nSeason: 01\nEpisode: 09\n────\nPresented By"

@@ -114,12 +114,37 @@ def _formatted_html(text, entities):
     return boundary.sub(compact, rendered).replace("\n", "<br/>")
 
 
+def _trim_blank_edges(text, entities, *, trim_end=False):
+    """Remove blank boundary lines, retaining Telegram UTF-16 entity offsets."""
+    start = re.match(r"^(?:[ \t]*\r?\n)*", text).end()
+    end = len(text)
+    if trim_end:
+        end = max(start, re.search(r"(?:\r?\n[ \t]*)*$", text).start())
+    left = len(text[:start].encode("utf-16-le")) // 2
+    right = len(text[:end].encode("utf-16-le")) // 2
+    result = []
+    for entity in entities:
+        lo = max(left, entity["offset"])
+        hi = min(right, entity["offset"] + entity["length"])
+        if hi > lo:
+            result.append(dict(entity, offset=lo-left, length=hi-lo))
+    return text[start:end], result
+
+
 def _header_delivery(state, chat_id, markup):
     """Keep the original photo and its caption in one rich message."""
     source = state.get("source_content") or {}
     header = state["header"]
-    top = _formatted_html(header["text"], header["entities"])
-    caption = _formatted_html(source.get("caption") or "", source.get("caption_entities") or [])
+    header_text, header_entities = _trim_blank_edges(header["text"], header["entities"], trim_end=True)
+    caption_text, caption_entities = _trim_blank_edges(source.get("caption") or "", source.get("caption_entities") or [])
+    # Render both text sections together so native blockquote boundaries also
+    # suppress the redundant separator between the header and original caption.
+    separator = "\n" if caption_text else ""
+    shift = len((header_text + separator).encode("utf-16-le")) // 2
+    formatted = _formatted_html(
+        header_text + separator + caption_text,
+        header_entities + [dict(entity, offset=entity["offset"] + shift) for entity in caption_entities],
+    )
     photo = source.get("photo") or []
     if not photo:
         raise ValueError("With header text enabled, send a single photo post.")
@@ -127,7 +152,8 @@ def _header_delivery(state, chat_id, markup):
     # RichBlockPhoto has no URL target field. The supplied URL stays on the
     # configured inline button; the original photo is not substituted by a preview.
     picture = '<img src="tg://photo?id=ongoing_photo"' + (' tg-spoiler' if source.get("has_media_spoiler") else '') + '/>'
-    content = top + "\n" + picture + ("\n" + caption if caption else "")
+    # The image is a block; it already separates itself from the next text.
+    content = picture + formatted
     return {"chat_id": chat_id, "rich_message": {"html": content, "media": [
         {"id": "ongoing_photo", "media": {"type": "photo", "media": media["file_id"]}}
     ]}, "reply_markup": copy.deepcopy(markup)}
@@ -972,7 +998,7 @@ def handle_callback(cq, tg, is_admin, admin_ids, answer=None):
         _dismiss_reply_keyboard(tg, uid, state)
         state.update({"flow": "config", "step": "header"})
         _edit_or_send_panel(tg, uid, state, _panel_text("HEADER TEXT", [
-            "Send the text with its Telegram formatting. It will appear above the original photo.",
+            "Send the text with its Telegram formatting. It will appear immediately below the photo and above the original caption.",
             "The supplied post link will remain on the configured button.",
         ]), [[{"text": "Remove header", "callback_data": "ongoing:header:remove", "style": "danger"}],
              [{"text": "Back", "callback_data": "ongoing:home"}]])
