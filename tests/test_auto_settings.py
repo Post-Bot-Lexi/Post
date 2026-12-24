@@ -55,7 +55,7 @@ class SettingsStore(TestCase):
         self.assertIsNone(auto._episode_number("Episode'- S¹ 720p"))
 
     def test_defaults_and_reopen(self):
-        self.assertEqual(self.base["processing"], list(change._FIXED_DESTINATIONS))
+        self.assertEqual(self.base["processing"], list(reversed(change._FIXED_DESTINATIONS)))
         self.assertEqual(self.base["delivery"], list(anime._FIXED_DESTINATIONS))
         self.assertEqual(self.base["helpers"], list(links.HELPER_BOTS))
         self.assertEqual(cfg.keys(self.base), ("480", "720", "1080"))
@@ -65,6 +65,19 @@ class SettingsStore(TestCase):
             cfg.load(None)
         with patch.object(self.db, "find_one", side_effect=TimeoutError), self.assertRaises(TimeoutError):
             cfg.load(self.db)
+
+    def test_existing_processing_order_migrates_once_without_changing_other_settings(self):
+        original = dict(self.base, processing=[-100123, -100456], scan_workers=2)
+        self.db.update_one({"_id": "auto"}, {"$set": {
+            "settings": original, "processing_order_swapped": False,
+        }})
+        result = cfg.load(self.db)
+        self.assertEqual(result["settings"], dict(original, processing=[-100456, -100123]))
+        self.assertEqual(result["history"][0]["settings"], original)
+        self.assertEqual(result["revision"], 1)
+        self.assertEqual(cfg.load(self.db)["settings"], result["settings"])
+        cfg.save(self.db, 1, 1, original)
+        self.assertEqual(cfg.load(self.db)["settings"], original)
 
     def test_large_channel_ids_survive_mongo_bson_and_json_round_trips(self):
         doc = cfg.load(self.db)

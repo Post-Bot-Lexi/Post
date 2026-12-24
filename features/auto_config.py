@@ -58,7 +58,7 @@ def defaults():
         **{k: v[2] for k, v in LIMITS.items()},
         **{k: [] for k in ALIASES},
         "qualities": [quality_row(*row) for row in QUALITY_DEFAULTS],
-        "processing": list(dict.fromkeys(change._FIXED_DESTINATIONS)),
+        "processing": list(reversed(list(dict.fromkeys(change._FIXED_DESTINATIONS)))),
         "delivery": list(dict.fromkeys(anime._FIXED_DESTINATIONS)),
         "links_channel": helpers.DEFAULT_LINKS_CHANNEL,
         "helpers": list(helpers.HELPER_BOTS),
@@ -331,6 +331,7 @@ def load(collection):
         "schema": SCHEMA,
         "defaults_version": DEFAULT_VERSION,
         "revision": 0,
+        "processing_order_swapped": True,
         "settings": defaults(),
         "history": [],
         "updated_by": None,
@@ -349,6 +350,21 @@ def load(collection):
     for entry in [doc, *doc["history"]]:
         clear_legacy_stickers(entry["settings"])
     validate(doc["settings"], allow_empty_destination=doc["revision"] == 0)
+    if not doc.get("processing_order_swapped"):
+        # Migrate the live policy once; never alter settings snapshots in jobs.
+        prior = copy.deepcopy(doc["settings"])
+        if len(prior["processing"]) == 2:
+            doc["settings"]["processing"] = list(reversed(prior["processing"]))
+        previous = {k: doc[k] for k in ("revision", "updated_at", "updated_by")}
+        previous["settings"] = prior
+        changes = {"settings": doc["settings"], "processing_order_swapped": True,
+                   "revision": doc["revision"] + (1 if prior["delivery"] else 0),
+                   "history": ([previous] + doc["history"])[:HISTORY_LIMIT],
+                   "updated_at": datetime.now(timezone.utc)}
+        updated = collection.update_one(dict(key, revision=doc["revision"]), {"$set": changes})
+        require(updated.matched_count == 1, "Settings changed. Open /auto_settings again.")
+        doc.update(changes)
+        legacy = False
     if legacy:
         updated = collection.update_one(dict(key, revision=doc["revision"]),
                                         {"$set": {"settings": doc["settings"], "history": doc["history"]}})

@@ -309,5 +309,40 @@ class OngoingFeatureTests(unittest.TestCase):
         )
 
 
+    def test_link_first_and_header_photo_preserve_formatting(self):
+        self.save_settings()
+        admin = lambda uid: True
+        settings = ongoing._load_settings(self.uid)
+        settings["header"] = {"text": "Bold\nItalic", "entities": [
+            {"type": "bold", "offset": 0, "length": 4},
+            {"type": "italic", "offset": 5, "length": 6},
+        ]}
+        self.assertTrue(ongoing._save_settings(self.uid, settings))
+        self.assertEqual(ongoing._load_settings(self.uid)["header"], settings["header"])
+        ongoing.handle_message(self.message(1, "/ongoing"), self.fake_tg, admin, {self.uid})
+        ongoing.handle_message(self.message(2, "https://example.com/post"), self.fake_tg, admin, {self.uid})
+        self.assertFalse(any(m in ("copyMessage", "sendRichMessage") for m, _ in self.calls))
+        ongoing.handle_message(self.message(3, photo=[{"file_id":"larger","width":200,"height":200}],
+            caption="Caption", caption_entities=[{"type":"code","offset":0,"length":7}]),
+            self.fake_tg, admin, {self.uid})
+        sent = [p for m,p in self.calls if m == "sendRichMessage"]
+        self.assertEqual(len(sent), 2)
+        for p in sent:
+            rich = p["rich_message"]
+            self.assertIn("<b>Bold</b><br/><i>Italic</i>", rich["html"])
+            self.assertIn("<code>Caption</code>", rich["html"])
+            self.assertEqual(rich["media"][0]["media"]["media"], "larger")
+            self.assertEqual(p["reply_markup"]["inline_keyboard"][0][0]["url"], "https://example.com/post")
+        self.assertEqual(ongoing._STATES[self.uid]["step"], "message")
+
+    def test_link_first_without_header_uses_original_copy(self):
+        self.save_settings()
+        admin = lambda uid: True
+        ongoing.handle_message(self.message(1, "/ongoing"), self.fake_tg, admin, {self.uid})
+        ongoing.handle_message(self.message(2, "https://example.com/first"), self.fake_tg, admin, {self.uid})
+        ongoing.handle_message(self.message(3, "Original text"), self.fake_tg, admin, {self.uid})
+        self.assertEqual([p["message_id"] for m,p in self.calls if m == "copyMessage"], [3,3])
+
+
 if __name__ == "__main__":
     unittest.main()

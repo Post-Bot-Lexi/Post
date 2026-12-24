@@ -4260,7 +4260,7 @@ def _open_media_prompt(uid,chat_id,mid,d,choice=None):
     elif d.get("rich_title_content"):
         hint = "Paste a direct image or video URL to embed it in this rich post."
     if choice == "normal":
-        hint = "Upload a photo, video or file."
+        hint = "Upload a photo, video or file, or paste a direct image/video URL."
     elif choice == "embed":
         hint = "Paste a public HTTP(S) image or video URL."
     return edit(chat_id, mid, ("REPLACE MEDIA #1" if items or d.get("embed_url") else "ADD MEDIA") + "\n\n" + hint, rows)
@@ -6097,14 +6097,20 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             d["title_count"] = max(0, int(token_start or 0) - _post_count_step(title_text))
     elif step in {"media", "media_replace"} and msg.get("text") and text.strip().lower() != "none":
         url = msg["text"].strip()
-        if not _embed_block(url) or (d.get("edit_target") or {}).get("has_media"):
+        if s.get("media_choice") == "normal" and _embed_block(url):
+            media_type = "video" if _embed_block(url).startswith("<video") else "photo"
+            d.update(embed_url="", media_items=[{"type":media_type,"file_id":url}], media={"type":media_type,"file_id":url})
+            d.pop("edit_cover_file_id", None)
+            d.pop("cover_file_id", None)
+        elif not _embed_block(url) or (d.get("edit_target") or {}).get("has_media"):
             panel_send(uid,chat_id,"Send a direct HTTP(S) media URL or upload a file. Existing media posts require a file.",[[btn("Back",f"p_open:{pid}")]])
             return True
-        if not d.get("embed_url"):
-            d.update(embed_style="inside", embed_position="bottom", embed_size="large")
-        d.update(embed_url=url, media_items=[], media=None)
-        d.pop("cover_file_id", None)
-        d.pop("edit_cover_file_id", None)
+        else:
+            if not d.get("embed_url"):
+                d.update(embed_style="inside", embed_position="bottom", embed_size="large")
+            d.update(embed_url=url, media_items=[], media=None)
+            d.pop("cover_file_id", None)
+            d.pop("edit_cover_file_id", None)
     elif step == "media":
         d["embed_url"] = ""
         if d.get("rich_title_content") and text.strip().lower() != "none":
@@ -7805,7 +7811,7 @@ def _callback_impl(cq):
         if _has_rich_buttons(d) and not built:
             send(cid,"Cannot render these Rich Buttons. The original post is unchanged.")
             return
-        reply_markup=(built[1].get("reply_markup") or {}) if built and isinstance(built,tuple) else {}
+        reply_markup=(built[1].get("reply_markup") or {"inline_keyboard":[]}) if built and isinstance(built,tuple) else {"inline_keyboard":[]}
         title=str(d.get("title") or "")
         entities=_entity_payload(d.get("title_entities") or [])
         media_items=_media_items_get(d)
@@ -7862,13 +7868,14 @@ def _callback_impl(cq):
             if reply_markup: payload["reply_markup"]=reply_markup
             result=tg("editMessageText",payload)
         elif target_has_media:
-            payload={"chat_id":target["chat_id"],"message_id":target["message_id"],"caption":title[:1024],"caption_entities":entities}
-            if reply_markup: payload["reply_markup"]=reply_markup
-            result=tg("editMessageCaption",payload)
+            send(cid,"Telegram cannot remove attached media while preserving the message ID. Replace the media instead; the original is unchanged.")
+            return
         else:
             payload={"chat_id":target["chat_id"],"message_id":target["message_id"],"text":title,"entities":entities}
             if built and built[0]=="sendMessage" and built[1].get("link_preview_options"):
                 payload.update(text=built[1]["text"],link_preview_options=built[1]["link_preview_options"])
+            elif d.get("edit_original_link_preview"):
+                payload["link_preview_options"]={"is_disabled":True}
             if reply_markup: payload["reply_markup"]=reply_markup
             result=tg("editMessageText",payload)
         description=str(result.get("description") or "")
@@ -8071,7 +8078,7 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False, skip_auto=Fa
 PROMPT_COMMANDS = {
     "/caption", "/copy_messages", "/allpromo", "/extract", "/change", "/auto",
     "/add_admin", "/replace_links", "/details", "/anime", "/fake_buttons",
-    "/ongoing", "/set_ongoing", "/export", "/done", "/cancel", "/stop", "/reset",
+    "/ongoing", "/set_ongoing", "/ong_settings", "/export", "/done", "/cancel", "/stop", "/reset",
 }
 
 
@@ -8242,7 +8249,7 @@ def _process_message_impl(msg):
         except Exception as ongoing_exc:
             print(f"ONGOING FEATURE ERROR uid={uid} chat={cid}: {ongoing_exc}", flush=True)
             traceback.print_exc()
-            if incoming_command in {"/ongoing", "/set_ongoing"}:
+            if incoming_command in {"/ongoing", "/set_ongoing", "/ong_settings"}:
                 try:
                     tg("sendMessage", {
                         "chat_id": cid,
@@ -8501,6 +8508,12 @@ def _process_message_impl(msg):
         d["title_entities"]=copy.deepcopy(msg.get("entities") or msg.get("caption_entities") or []) if not linked_target else []
         media=extract_media(msg)
         if media: d["media"]=media; d["media_items"]=[copy.deepcopy(media)]
+        preview = msg.get("link_preview_options") or {}
+        d["edit_original_link_preview"] = bool(preview.get("url") and not preview.get("is_disabled"))
+        if not media and preview.get("url") and not preview.get("is_disabled") and _embed_block(preview["url"]):
+            d.update(embed_url=preview["url"], embed_style="link",
+                     embed_position="top" if preview.get("show_above_text") else "bottom",
+                     embed_size="small" if preview.get("prefer_small_media") else "large")
         d["edit_original_media_type"]=str((media or {}).get("type") or "").lower()
         d["edit_original_media_file_id"]=str((media or {}).get("file_id") or "")
         d["edit_original_media_mime_type"]=str(((msg.get("document") or {}).get("mime_type") or "")).lower()
@@ -9636,6 +9649,7 @@ BOT_COMMANDS = [
     ("stop", "Stop the active process"),
     ("reset", "Reset the current process"),
     ("set_ongoing", "Configure ongoing destinations and button"),
+    ("ong_settings", "Configure ongoing header, destinations and button"),
 ]
 
 
