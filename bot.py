@@ -8078,7 +8078,7 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False, skip_auto=Fa
 PROMPT_COMMANDS = {
     "/caption", "/copy_messages", "/allpromo", "/extract", "/change", "/auto",
     "/add_admin", "/replace_links", "/details", "/anime", "/fake_buttons",
-    "/ongoing", "/set_ongoing", "/ong_settings", "/export", "/done", "/cancel", "/stop", "/reset",
+    "/ongoing", "/ong_settings", "/export", "/done", "/cancel", "/stop", "/reset",
 }
 
 
@@ -8240,7 +8240,7 @@ def _process_message_impl(msg):
             _clear_session(uid)
         if incoming_command == "/caption":
             return
-    # /ongoing owns its private message-then-link workflow and /set_ongoing settings.
+    # /ongoing owns its private message-then-link workflow and /ong_settings settings.
     # Route it before other message consumers so the source post stays untouched.
     if _ongoing_feature and not (is_slash_command and incoming_command in core_panel_commands):
         try:
@@ -8249,7 +8249,7 @@ def _process_message_impl(msg):
         except Exception as ongoing_exc:
             print(f"ONGOING FEATURE ERROR uid={uid} chat={cid}: {ongoing_exc}", flush=True)
             traceback.print_exc()
-            if incoming_command in {"/ongoing", "/set_ongoing", "/ong_settings"}:
+            if incoming_command in {"/ongoing", "/ong_settings"}:
                 try:
                     tg("sendMessage", {
                         "chat_id": cid,
@@ -9648,7 +9648,6 @@ BOT_COMMANDS = [
     ("commands", "Open the main menu"),
     ("stop", "Stop the active process"),
     ("reset", "Reset the current process"),
-    ("set_ongoing", "Configure ongoing destinations and button"),
     ("ong_settings", "Configure ongoing header, destinations and button"),
 ]
 
