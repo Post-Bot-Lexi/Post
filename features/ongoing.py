@@ -572,7 +572,7 @@ def _start_publish(tg, uid):
         _send_html_message(tg, uid, "Ongoing settings storage is unavailable. Check the MongoDB connection, then retry /ongoing.")
         return True
     if not settings.get("destinations") or not settings.get("button"):
-        _send_html_message(tg, uid, "Set at least one destination and one button first with /set_ongoing.")
+        _send_html_message(tg, uid, "Set at least one destination and one button first with /ong_settings.")
         return True
     state = {
         "flow": "publish",
@@ -825,7 +825,7 @@ def _cancel(tg, uid, state, msg=None):
 
 
 def handle_message(msg, tg, is_admin, admin_ids):
-    """Handle /ongoing, /set_ongoing, and their private multi-step conversations."""
+    """Handle /ongoing, /ong_settings, and their private multi-step conversations."""
     if not isinstance(msg, dict) or not _is_private(msg):
         return False
     uid = int((msg.get("from") or {}).get("id") or 0)
@@ -838,7 +838,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
     with _LOCK:
         state = _STATES.get(uid)
 
-    if command in {"/ongoing", "/set_ongoing", "/ong_settings"}:
+    if command in {"/ongoing", "/ong_settings"}:
         if not authorized:
             _send_html_message(tg, uid, "This command is available to bot administrators only.")
             return True
@@ -926,7 +926,7 @@ def _restore_config_state(uid):
 
 
 def handle_callback(cq, tg, is_admin, admin_ids, answer=None):
-    """Handle the inline settings panels for /set_ongoing."""
+    """Handle the inline settings panels for /ong_settings."""
     data = str(cq.get("data") or "")
     if not data.startswith("ongoing:"):
         return False
