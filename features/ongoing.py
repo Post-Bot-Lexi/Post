@@ -102,10 +102,9 @@ def _formatted_html(text, entities):
     # adjacent source newline into <br/> adds a second, unwanted blank line.
     # Consume only one separator at each block boundary, leaving deliberate
     # extra blank lines and all newlines inside quotations intact.
-    inline_close = r"(?:</(?:b|i|u|s|strong|em|a|span|tg-spoiler|ins|del|strike)>)*"
-    inline_open = r"(?:<(?:b|i|u|s|strong|em|a|span|tg-spoiler|ins|del|strike)(?:\s[^>]*)?>)*"
+    inline_tags = r"(?:</?(?:b|i|u|s|strong|em|a|span|tg-spoiler|ins|del|strike)(?:\s[^>]*)?>)*"
     boundary = re.compile(
-        rf"(</blockquote>{inline_close})(\r?\n+)|(\r?\n+)({inline_open}<blockquote(?:\s[^>]*)?>)",
+        rf"(</blockquote>{inline_tags})(\r?\n+)|(\r?\n+)({inline_tags}<blockquote(?:\s[^>]*)?>)",
         re.IGNORECASE,
     )
     def compact(match):
