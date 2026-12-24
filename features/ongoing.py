@@ -85,6 +85,40 @@ def _clean_button(button):
     return result
 
 
+def _clean_header(value):
+    if not isinstance(value, dict):
+        return None
+    text = value.get("text")
+    if not isinstance(text, str) or not text.strip() or len(text) > 4096:
+        return None
+    return {"text": text, "entities": copy.deepcopy(value.get("entities") or [])}
+
+
+def _formatted_html(text, entities):
+    from aiogram.types import MessageEntity
+    from aiogram.utils.text_decorations import html_decoration
+    return html_decoration.unparse(text, [MessageEntity.model_validate(e) for e in entities]).replace("\n", "<br/>")
+
+
+def _header_delivery(state, chat_id, markup):
+    """Keep the original photo and its caption in one rich message."""
+    source = state.get("source_content") or {}
+    header = state["header"]
+    top = _formatted_html(header["text"], header["entities"])
+    caption = _formatted_html(source.get("caption") or "", source.get("caption_entities") or [])
+    photo = source.get("photo") or []
+    if not photo:
+        raise ValueError("With header text enabled, send a single photo post.")
+    media = max(photo, key=lambda p: int(p.get("width", 0))*int(p.get("height", 0)))
+    # RichBlockPhoto has no URL target field. The supplied URL stays on the
+    # configured inline button; the original photo is not substituted by a preview.
+    picture = '<img src="tg://photo?id=ongoing_photo"' + (' tg-spoiler' if source.get("has_media_spoiler") else '') + '/>'
+    content = top + "\n" + picture + ("\n" + caption if caption else "")
+    return {"chat_id": chat_id, "rich_message": {"html": content, "media": [
+        {"id": "ongoing_photo", "media": {"type": "photo", "media": media["file_id"]}}
+    ]}, "reply_markup": copy.deepcopy(markup)}
+
+
 def _load_settings(uid):
     collection = _collection()
     if collection is None:
@@ -112,7 +146,11 @@ def _load_settings(uid):
                 if destinations and button:
                     break
             collection.update_one({"_id": "ongoing:shared"}, {"$set": {"uid": int(uid), "destinations": destinations, "button": button, "legacy_migrated": True, "updated_at": datetime.now(timezone.utc)}}, upsert=True)
-        return {"destinations": destinations, "button": button}
+        result = {"destinations": destinations, "button": button}
+        header = _clean_header(record.get("header"))
+        if header:
+            result["header"] = header
+        return result
     except Exception as exc:
         print("ONGOING SETTINGS LOAD ERROR uid={}: {}".format(uid, exc), flush=True)
         return None
@@ -124,6 +162,7 @@ def _save_settings(uid, settings):
         "uid": int(uid),
         "destinations": _clean_destinations(settings.get("destinations") or []),
         "button": _clean_button(settings.get("button")),
+        "header": _clean_header(settings.get("header")),
         "legacy_migrated": True,
         "updated_at": datetime.now(timezone.utc),
     }
@@ -230,10 +269,11 @@ def _render_home(tg, uid, state, settings):
             "style": "success",
         }],
     ]
+    rows.append([{"text": _small_caps("Header text"), "callback_data": "ongoing:header"}])
     state.update({"flow": "config", "step": "home"})
     return _edit_or_send_panel(
         tg, uid, state,
-        _panel_text("ONGOING SETTINGS", [destination_status, button_status]),
+        _panel_text("ONGOING SETTINGS", [destination_status, button_status, "Header text: " + ("Configured" if settings.get("header") else "Off")]),
         rows,
     )
 
@@ -539,12 +579,13 @@ def _start_publish(tg, uid):
         "step": "message",
         "destinations": copy.deepcopy(settings["destinations"]),
         "button": copy.deepcopy(settings["button"]),
+        "header": copy.deepcopy(settings.get("header")),
         "bot_messages": [],
         "user_input_message_ids": [],
     }
     with _LOCK:
         _STATES[int(uid)] = state
-    _render_prompt(tg, uid, state, "Send the post you want to publish. Its content and formatting will be copied unchanged.")
+    _render_prompt(tg, uid, state, "Send the post or its link first. Then send the other item.")
     return True
 
 
@@ -577,7 +618,7 @@ def _finish_publish(tg, uid, state, link):
         chat_id = int(destination.get("id") or 0)
         title = str(destination.get("title") or chat_id)
         try:
-            result = tg("copyMessage", {
+            result = tg("sendRichMessage", _header_delivery(state, chat_id, reply_markup)) if state.get("header") else tg("copyMessage", {
                 "chat_id": chat_id,
                 "from_chat_id": source_chat_id,
                 "message_id": source_message_id,
@@ -624,10 +665,12 @@ def _finish_publish(tg, uid, state, link):
         state["user_input_message_ids"] = []
         state.pop("source_chat_id", None)
         state.pop("source_message_id", None)
+        state.pop("source_content", None)
+        state.pop("pending_link", None)
         state["step"] = "message"
         _render_prompt(
             tg, uid, state,
-            "Send the next post you want to publish. Then send its button link. Use /cancel to stop.",
+            "Send the next post or its link first. Use /cancel to stop.",
         )
     else:
         # Keep the post and session available so the user can retry with
@@ -648,6 +691,19 @@ def _handle_config_message(msg, tg, uid, state):
     settings = _load_settings(uid)
     if settings is None:
         _send_html_message(tg, uid, "Ongoing settings storage is unavailable. Check the MongoDB connection.")
+        return True
+
+    if state.get("step") == "header":
+        header = _clean_header({"text": msg.get("text"), "entities": msg.get("entities")})
+        if command or not header:
+            _render_prompt(tg, uid, state, "Send formatted text (up to 4096 characters), or use /cancel.")
+            return True
+        settings["header"] = header
+        if not _save_settings(uid, settings):
+            _send_html_message(tg, uid, "Header could not be saved.")
+            return True
+        _delete_user_message(tg, uid, mid)
+        _render_home(tg, uid, state, settings)
         return True
 
     if state.get("step") == "button":
@@ -782,7 +838,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
     with _LOCK:
         state = _STATES.get(uid)
 
-    if command in {"/ongoing", "/set_ongoing"}:
+    if command in {"/ongoing", "/set_ongoing", "/ong_settings"}:
         if not authorized:
             _send_html_message(tg, uid, "This command is available to bot administrators only.")
             return True
@@ -823,10 +879,28 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return True
         if mid <= 0:
             return True
+        # Only a standalone explicit URL, not a forwarded text post or caption,
+        # can be the link-first input. Do not use the permissive button parser
+        # to classify arbitrary single words as URLs.
+        standalone = bool(re.fullmatch(r"(?:https?://|tg://|(?:t\.me|telegram\.me)/)\S+", text, re.I))
+        if (standalone and not state.get("pending_link") and not msg.get("forward_origin")
+                and not msg.get("forward_from_chat") and not msg.get("forward_date") and not msg.get("photo")):
+            link = _valid_button_url(text, msg)
+            if link:
+                state["pending_link"] = link
+                state.setdefault("user_input_message_ids", []).append(mid)
+                _render_prompt(tg, uid, state, "Link saved. Now send the post.")
+                return True
+        if state.get("header") and not msg.get("photo"):
+            _render_prompt(tg, uid, state, "Header text is enabled. Send a single photo post with its caption.")
+            return True
+        state["source_content"] = {key: copy.deepcopy(msg[key]) for key in ("photo", "caption", "caption_entities", "has_media_spoiler") if key in msg}
         state["source_chat_id"] = cid
         state["source_message_id"] = mid
         state.setdefault("user_input_message_ids", []).append(mid)
         state["step"] = "link"
+        if state.get("pending_link"):
+            return _finish_publish(tg, uid, state, state["pending_link"])
         _render_prompt(tg, uid, state, "Now send the link for the button. This link will replace the previous post's button URL.")
         return True
 
@@ -879,6 +953,22 @@ def handle_callback(cq, tg, is_admin, admin_ids, answer=None):
     if data == "ongoing:destination":
         _dismiss_reply_keyboard(tg, uid, state)
         _render_destinations(tg, uid, state, settings)
+        return True
+    if data == "ongoing:header":
+        _dismiss_reply_keyboard(tg, uid, state)
+        state.update({"flow": "config", "step": "header"})
+        _edit_or_send_panel(tg, uid, state, _panel_text("HEADER TEXT", [
+            "Send the text with its Telegram formatting. It will appear above the original photo.",
+            "The supplied post link will remain on the configured button.",
+        ]), [[{"text": "Remove header", "callback_data": "ongoing:header:remove", "style": "danger"}],
+             [{"text": "Back", "callback_data": "ongoing:home"}]])
+        return True
+    if data == "ongoing:header:remove":
+        settings["header"] = None
+        if _save_settings(uid, settings):
+            _render_home(tg, uid, state, settings)
+        else:
+            _send_html_message(tg, uid, "Header could not be removed.")
         return True
     if data == "ongoing:button":
         _dismiss_reply_keyboard(tg, uid, state)
