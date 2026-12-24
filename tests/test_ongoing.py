@@ -64,6 +64,20 @@ class OngoingFeatureTests(unittest.TestCase):
         value.update(extra)
         return value
 
+    def test_single_ongoing_settings_command_exposes_all_settings(self):
+        self.save_settings()
+        before = ongoing._load_settings(self.uid)
+        admin = lambda uid: True
+        self.assertFalse(ongoing.handle_message(self.message(1, "/set_ongoing"), self.fake_tg, admin, {self.uid}))
+        self.assertTrue(ongoing.handle_message(self.message(2, "/ong_settings"), self.fake_tg, admin, {self.uid}))
+        self.assertEqual(ongoing._STATES[self.uid]["step"], "home")
+        callbacks = {button.get("callback_data")
+                     for _, payload in self.calls
+                     for row in (payload.get("reply_markup") or {}).get("inline_keyboard", [])
+                     for button in row}
+        self.assertTrue({"ongoing:destination", "ongoing:button", "ongoing:header"} <= callbacks)
+        self.assertEqual(ongoing._load_settings(self.uid), before)
+
     def test_all_owners_read_and_write_the_same_shared_settings(self):
         first_owner = self.uid
         second_owner = self.uid + 1
