@@ -349,6 +349,26 @@ class OngoingFeatureTests(unittest.TestCase):
             self.assertEqual(p["reply_markup"]["inline_keyboard"][0][0]["url"], "https://example.com/post")
         self.assertEqual(ongoing._STATES[self.uid]["step"], "message")
 
+    def test_rich_caption_quote_boundaries_do_not_add_blank_lines(self):
+        caption = "Title\n────\nSeason: 01\nEpisode: 09\n────\nPresented By"
+        entities = [
+            {"type": "blockquote", "offset": 0, "length": 5},
+            {"type": "bold", "offset": 0, "length": 5},
+            {"type": "blockquote", "offset": caption.index("Presented By"), "length": 12},
+        ]
+        rendered = ongoing._formatted_html(caption, entities)
+        self.assertNotIn("</blockquote><br/>", rendered)
+        self.assertNotIn("<br/><blockquote", rendered)
+        self.assertIn("────<br/>Season: 01<br/>Episode: 09<br/>────", rendered)
+        self.assertIn("Presented By", rendered)
+
+    def test_rich_caption_preserves_deliberate_blank_lines_and_quote_lines(self):
+        caption = "First\nSecond\n\nBody\n\nEnd"
+        entities = [{"type": "expandable_blockquote", "offset": 0, "length": 12}]
+        rendered = ongoing._formatted_html(caption, entities)
+        self.assertIn("First<br/>Second", rendered)
+        self.assertIn("</blockquote><br/>Body<br/><br/>End", rendered)
+
     def test_link_first_without_header_uses_original_copy(self):
         self.save_settings()
         admin = lambda uid: True
