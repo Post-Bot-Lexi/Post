@@ -692,7 +692,7 @@ class PersistentPanelTests(unittest.TestCase):
                 "settings", "change", "anime", "auto", "auto_settings", "allpromo", "ongoing", "post", "edit",
                 "copy_messages", "fake_buttons", "caption", "extract", "font_changer",
                 "replace_links", "replace_media", "details", "export", "add_admin", "done", "cancel",
-                "start", "commands", "stop", "reset", "set_ongoing",
+                "start", "commands", "stop", "reset", "set_ongoing", "ong_settings",
             ],
         )
         self.assertNotIn("replace", commands)
