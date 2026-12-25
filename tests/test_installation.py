@@ -345,3 +345,16 @@ class Installation(ChatHarness):
         self.assertEqual(state["saved"]["scan_workers"], 99)
         auto_config.save(auto._SETTINGS, self.uid, 0, dict(state["saved"], scan_workers=2))
         self.assertEqual(auto_config.load(auto._SETTINGS)["settings"], dict(initial["settings"], scan_workers=2))
+
+    def test_anime_setup_without_helper_probe(self):
+        with patch.object(setup, "connected", return_value=True), patch.object(setup.links, "_make_client") as client:
+            setup.apply(bot, dict(anime_chats=[-10011], links_chat=-10013, helpers=["SampleBot"]))
+            self.assertEqual(setup.missing(bot, "anime"), [])
+            self.message(1, text="/anime_settings")
+            self.assertNotIn("cfg:confirm:files", str(self.calls))
+            self.tap(401, "cfg:verify:files:legacy")
+            setup.save(bot, "helpers", ["AnotherBot"])
+            self.assertEqual(setup.missing(bot, "anime"), [])
+            setup.save(bot, "helpers", [])
+            self.assertIn("helpers", setup.missing(bot, "anime"))
+            client.assert_not_called()

@@ -1,4 +1,3 @@
-import asyncio
 import unittest
 from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock, Mock, patch
@@ -63,16 +62,13 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             start.assert_awaited_once()
             self.assertEqual(client.forward_messages.await_count, 2)
 
-    async def test_verification_checks_new_link(self):
-        from features import owner_settings as setup
+    async def test_new_bot_needs_no_history_or_test_messages(self):
+        from features import anime_autolinks as links
         client = AsyncMock()
-        button = Obj(text="Generate Links", click=AsyncMock())
-        client.send_message.side_effect = [Obj(id=i) for i in [1, 3, 4, 6]]
-        client.get_messages.side_effect = [
-            [Obj(id=2, text="Send me the anime")], [Obj(id=5, text="Send me the anime")],
-            [Obj(id=7, text="Files added: 1", buttons=[[button]])], [Obj(id=90)],
-            [Obj(id=8, text="Anime links completed: 1/1")],
-            [Obj(id=91, text="https://t.me/TestBot?start=abc")]]
-        await asyncio.wait_for(setup._probe_one(client, 1, 2, "TestBot"), 2)
-        self.assertEqual([c.args[1] for c in client.send_message.await_args_list[:3]], ["/anime","/cancel","/anime"])
-        button.click.assert_awaited_once()
+        client.get_entity.side_effect = [Obj(), Obj(), Obj(bot=True)]
+        with patch.object(links, "_read_settings", return_value=(1,"a","b",1)), patch.object(
+                links, "_make_client", return_value=client):
+            await links.check_peers(dict(processing=[-10], links_channel=-12, helpers=["NewBot"]))
+        self.assertEqual(client.get_messages.await_count, 2)
+        client.send_message.assert_not_called()
+        client.forward_messages.assert_not_called()

@@ -597,8 +597,8 @@ async def run_ids(source_chat, message_ids, status_callback, payload_callback=No
         exact_ids=ids, cfg=cfg,
     )
 
-async def check_peers(cfg):
-    """No writes. New peers need prior protocol evidence, not just a bot suffix."""
+async def check_peers(cfg, *, destinations_only=False):
+    """Check chat access. Resolve bot identities only before sending real files."""
     api_id, api_hash, session, _ = _read_settings()
     client = _make_client(session, api_id, api_hash)
     try:
@@ -610,20 +610,11 @@ async def check_peers(cfg):
             if getattr(peer, "left", False) or getattr(peer, "noforwards", False) and chat == cfg["processing"][0]:
                 raise ValueError("The account cannot read or forward the selected source.")
             await client.get_messages(peer, limit=1)
+        if destinations_only:
+            return
         for name in cfg["helpers"]:
             peer = await client.get_entity("@" + name)
             if not getattr(peer, "bot", False) or getattr(peer, "deleted", False):
                 raise ValueError("Selected username is not an accessible bot.")
-            if name not in HELPER_BOTS:
-                history = await client.get_messages(peer, limit=60)
-                incoming = [m for m in history if not getattr(m, "out", True)]
-                texts = [_message_text(m).lower() for m in incoming]
-                compatible = (any("send me the anime" in text for text in texts)
-                              and any("files added" in text for text in texts)
-                              and any("anime links completed" in text for text in texts)
-                              and any("generate links" in str(b.text).lower()
-                                      for m in incoming for row in (m.buttons or []) for b in row))
-                if not compatible:
-                    raise ValueError("No evidence this helper supports the existing /anime protocol.")
     finally:
         await client.disconnect()
