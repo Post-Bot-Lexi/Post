@@ -16,7 +16,7 @@ The bot token identifies a bot. An authorized Telegram account is also required 
 
 1. Create an application at [Telegram](https://my.telegram.org/apps). On a private computer with the project requirements installed, run `python -m scripts.mtproto_auth`. Enter the account's API ID and API hash, phone, login code and any two-step password locally.
 2. Save `API_ID`, `API_HASH` and the resulting `MT_SESSION` as private service environment variables. Keep credentials out of chats, source control and build logs.
-3. Restart the service. In `/mtproto_settings`, choose Verify account. Give this account access to the source and File Bot output channels.
+3. Restart the service. In /mtproto_settings select Use Existing Session. If you already have a Telethon StringSession, skip phone login and set MT_SESSION directly in Render. To check a saved session locally run `python -m scripts.mtproto_auth --existing`. Give this account access to the source and File Bot output channels.
 4. In /anime_settings add File Bot usernames, select their output channel and the delivery chats. Run verification only while the helpers are idle. Each receives /anime, /cancel, /anime and a test message. Check the test links before using the workflow.
 
 ## Owner settings

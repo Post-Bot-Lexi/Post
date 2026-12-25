@@ -270,3 +270,47 @@ class Installation(ChatHarness):
             self.assertNotIn("admin_feature:", str(self.calls))
         self.assertEqual(bot.root_menu_rows(), start)
         self.assertIsNone(setup._STORE.find_one({}))
+
+    def test_existing_session_and_new_login_are_separate(self):
+        with patch.dict(os.environ, API_ID="7", API_HASH="example-hash", MT_SESSION="demo-session"), \
+                patch.object(setup, "verify_account", return_value="42") as check:
+            self.message(1, text="/mtproto_settings")
+            self.assertIn("cfg:verify:mtproto", str(self.calls))
+            self.tap(401, "cfg:new:mtproto")
+            self.assertIn("scripts.mtproto_auth", str(self.calls))
+            check.assert_not_called()
+            self.tap(401, "cfg:open:mtproto")
+            self.tap(401, "cfg:verify:mtproto")
+            check.assert_awaited_once()
+            self.assertTrue(setup.connected())
+            for secret in ("demo-session", "example-hash"):
+                self.assertNotIn(secret, str(self.calls) + str(setup._STORE.find_one({})))
+
+    def test_missing_session_shows_setup_without_attempting_login(self):
+        with patch.dict(os.environ, MT_SESSION=""), patch.object(setup, "verify_account") as check:
+            self.message(1, text="/mtproto_settings")
+            self.tap(401, "cfg:verify:mtproto")
+            self.assertIn("Telethon StringSession", str(self.calls))
+            check.assert_not_called()
+
+    def test_local_existing_session_never_requests_a_code_or_prints_the_key(self):
+        import asyncio
+        from scripts import mtproto_auth
+        from unittest.mock import AsyncMock
+        client = AsyncMock()
+        with patch.dict(os.environ, API_ID="7", API_HASH="example-hash", MT_SESSION="demo-session"), \
+                patch.object(mtproto_auth, "StringSession") as session, \
+                patch.object(mtproto_auth, "TelegramClient", return_value=client), \
+                patch("builtins.input", side_effect=AssertionError), patch("builtins.print") as output:
+            for authorized in (True, False):
+                client.is_user_authorized.return_value = authorized
+                if authorized:
+                    asyncio.run(mtproto_auth.main(existing=True))
+                else:
+                    with self.assertRaises(SystemExit):
+                        asyncio.run(mtproto_auth.main(existing=True))
+            session.assert_called_with("demo-session")
+            client.send_code_request.assert_not_called()
+            client.sign_in.assert_not_called()
+            self.assertNotIn("demo-session", str(output.call_args_list))
+            self.assertEqual(client.disconnect.await_count, 2)

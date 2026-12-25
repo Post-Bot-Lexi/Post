@@ -315,12 +315,12 @@ def show(ui, uid, key, mid=None, notice=""):
     lines = [notice] if notice else []
     if key == "mtproto":
         title = "MTProto setup"
-        lines.extend(["1. Create an application at my.telegram.org/apps.",
-                      "2. On your own computer install the project requirements and run python -m scripts.mtproto_auth.",
-                      "3. Enter API ID, API hash, phone and login code locally. Add API_ID, API_HASH and MT_SESSION to your hosting environment and restart.",
-                      "4. Verify here. Never send a session or login code in Telegram.",
-                      "Environment keys present" if mt_ready() else "Setup incomplete"])
-        buttons.append([ui.btn("Verify account", "cfg:verify:mtproto")])
+        missing_keys = [k for k in ("API_ID", "API_HASH", "MT_SESSION") if not os.getenv(k, "").strip()]
+        lines.append("Missing in hosting · " + ", ".join(missing_keys) if missing_keys else
+                     "MT_SESSION configured. Use Existing Session to verify the account without requesting a login code.")
+        lines.append("Keep session keys and login codes out of chat.")
+        buttons.append([ui.btn("Use Existing Session", "cfg:verify:mtproto"),
+                        ui.btn("New Login", "cfg:new:mtproto")])
         if connected():
             lines.append("Verified account · " + _VERIFIED.get("id", ""))
             buttons.append([ui.btn("Disconnect", "cfg:disconnect:mtproto")])
@@ -509,11 +509,22 @@ def callback(ui, uid, mid, data):
             prompt += " Use the picker or forward a post from a chat you manage."
         return _panel(ui, uid, mid, FIELDS[field][0], prompt,
                       [[ui.btn("Back", "cfg:open:" + key)]])
+    if key == "mtproto" and action in {"new", "replace"}:
+        if action == "new":
+            title = "New MTProto login"
+            instructions = ("1. Get API_ID and API_HASH from my.telegram.org/apps.\n"
+                            "2. On your own computer run python -m scripts.mtproto_auth and sign in locally.\n"
+                            "3. Save API_ID, API_HASH and the resulting MT_SESSION in Render. Restart and verify here.")
+        else:
+            title = "Use a saved MT_SESSION"
+            instructions = ("Save the existing Telethon StringSession as MT_SESSION alongside API_ID and API_HASH "
+                            "in Render. Restart the service and use Existing Session. "
+                            "You can check the session locally with python -m scripts.mtproto_auth --existing.")
+        return _panel(ui, uid, mid, title, instructions + "\nNever send credentials in chat.",
+                      [[ui.btn("Back", "cfg:open:mtproto")]])
     if action == "disconnect":
         save(ui, "verified", {"disabled": session_key()})
         return show(ui, uid, key, mid, "Disconnected. Remove MT_SESSION in hosting or revoke it under Telegram Devices to sign out.")
-    if action == "replace":
-        return show(ui, uid, key, mid, "Replace API_ID, API_HASH and MT_SESSION in hosting. Restart and verify the new account.")
     if action == "confirm" and not connected():
         return show(ui, uid, "mtproto", mid)
     if action == "confirm" and connected():
@@ -527,10 +538,14 @@ def callback(ui, uid, mid, data):
             if not connected() or fields != [route_key()[:12]]:
                 return show(ui, uid, "anime", mid, "Setup changed. Review and verify again.")
             return test_files(ui, uid, mid)
+        if key != "mtproto":
+            return
+        if not _configured():
+            return callback(ui, uid, mid, "cfg:replace:mtproto")
         try:
             account = asyncio.run(verify_account())
         except Exception:
-            return show(ui, uid, key, mid, "Verification failed. Check the session in hosting.")
+            return show(ui, uid, key, mid, "Could not verify MT_SESSION. Check connectivity and credentials. If revoked, replace the session or use New Login.")
         save(ui, "verified", {"session": session_key(), "id": account,
                               "files": _VERIFIED.get("files", "") if connected() else ""})
         return show(ui, uid, "anime", mid, "Account verified.")
