@@ -2,7 +2,16 @@
 import re
 import unicodedata
 
-KEYS = ("name", "season", "episode", "audio", "quality", "divider", "branding")
+VARIABLES = {
+    "name": "Anime title",
+    "season": "Season number or label, including leading zeros",
+    "episode": "Episode number and any extra text on that line",
+    "audio": "Audio language and tags such as #Official",
+    "quality": "All listed qualities, in the original order",
+    "divider": "The original divider, including its length",
+    "branding": "Channel username or link from the post",
+}
+KEYS = tuple(VARIABLES)
 TOKEN = re.compile(r"\{ong_([a-zA-Z0-9_]+)\}")
 _SMALL = str.maketrans("ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡʏᴢғ", "abcdefghijklmnopqrstuvwyzf")
 _LABELS = {"season":"season", "episode":"episode", "audio":"audio", "audio track":"audio",

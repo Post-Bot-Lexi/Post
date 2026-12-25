@@ -78,6 +78,30 @@ class OngoingFeatureTests(unittest.TestCase):
         self.assertTrue({"ongoing:destination", "ongoing:button", "ongoing:template"} <= callbacks)
         self.assertEqual(ongoing._load_settings(self.uid), before)
 
+    def test_format_prompt_isolates_each_variable_even_on_retry(self):
+        import re
+        from ui.formatting import panel
+
+        self.save_settings()
+        admin = lambda uid: True
+        ongoing.handle_message(self.message(1, "/ong_settings"), self.fake_tg, admin, {self.uid})
+        state = ongoing._STATES[self.uid]
+        mid = state["destination_prompt_id"]
+        cq = {"from": {"id": self.uid}, "message": self.message(mid), "data": "ongoing:template"}
+        ongoing.handle_callback(cq, self.fake_tg, admin, {self.uid})
+        for retry in (False, True):
+            if retry:
+                ongoing.handle_message(self.message(1002, "{ong_invalid}"), self.fake_tg, admin, {self.uid})
+            method, payload = self.calls[-1]
+            self.assertEqual((method, payload["message_id"], payload["parse_mode"]), ("editMessageText", mid, "HTML"))
+            text = panel(payload["text"])
+            self.assertEqual(re.findall(r"<code>(.*?)</code>", text),
+                             ["{ong_" + key + "}" for key in ongoing.ongoing_format.KEYS])
+            for line in text.splitlines():
+                if "{ong_" in line:
+                    self.assertRegex(line, r"^<code>\{ong_\w+\}</code> .*— .+")
+            self.assertEqual(state["step"], "template")
+
     def test_all_owners_read_and_write_the_same_shared_settings(self):
         first_owner = self.uid
         second_owner = self.uid + 1
