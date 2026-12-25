@@ -94,26 +94,6 @@ def _clean_header(value):
     return {"text": text, "entities": copy.deepcopy(value.get("entities") or [])}
 
 
-def _formatted_html(text, entities):
-    from aiogram.types import MessageEntity
-    from aiogram.utils.text_decorations import html_decoration
-    rendered = html_decoration.unparse(text, [MessageEntity.model_validate(e) for e in entities])
-    # Rich HTML blockquotes already start/end on a new line. Translating the
-    # adjacent source newline into <br/> adds a second, unwanted blank line.
-    # Consume only one separator at each block boundary, leaving deliberate
-    # extra blank lines and all newlines inside quotations intact.
-    inline_tags = r"(?:</?(?:b|i|u|s|strong|em|a|span|tg-spoiler|ins|del|strike)(?:\s[^>]*)?>)*"
-    boundary = re.compile(
-        rf"(</blockquote>{inline_tags})(\r?\n+)|(\r?\n+)({inline_tags}<blockquote(?:\s[^>]*)?>)",
-        re.IGNORECASE,
-    )
-    def compact(match):
-        if match.group(1) is not None:
-            return match.group(1) + match.group(2).replace("\r\n", "\n")[1:]
-        return match.group(3).replace("\r\n", "\n")[1:] + match.group(4)
-    return boundary.sub(compact, rendered).replace("\n", "<br/>")
-
-
 def _trim_blank_edges(text, entities, *, trim_end=False):
     """Remove blank boundary lines, retaining Telegram UTF-16 entity offsets."""
     start = re.match(r"^(?:[ \t]*\r?\n)*", text).end()
@@ -131,32 +111,20 @@ def _trim_blank_edges(text, entities, *, trim_end=False):
     return text[start:end], result
 
 
-def _header_delivery(state, chat_id, markup):
-    """Keep the original photo and its caption in one rich message."""
-    source = state.get("source_content") or {}
-    header = state["header"]
+def _header_caption(header, source):
+    """Build one native Telegram caption with UTF-16 formatting entities."""
     header_text, header_entities = _trim_blank_edges(header["text"], header["entities"], trim_end=True)
     caption_text, caption_entities = _trim_blank_edges(source.get("caption") or "", source.get("caption_entities") or [])
-    # Render both text sections together so native blockquote boundaries also
-    # suppress the redundant separator between the header and original caption.
     separator = "\n" if caption_text else ""
     shift = len((header_text + separator).encode("utf-16-le")) // 2
-    formatted = _formatted_html(
-        header_text + separator + caption_text,
-        header_entities + [dict(entity, offset=entity["offset"] + shift) for entity in caption_entities],
-    )
-    photo = source.get("photo") or []
-    if not photo:
-        raise ValueError("With header text enabled, send a single photo post.")
-    media = max(photo, key=lambda p: int(p.get("width", 0))*int(p.get("height", 0)))
-    # RichBlockPhoto has no URL target field. The supplied URL stays on the
-    # configured inline button; the original photo is not substituted by a preview.
-    picture = '<img src="tg://photo?id=ongoing_photo"' + (' tg-spoiler' if source.get("has_media_spoiler") else '') + '/>'
-    # The image is a block; it already separates itself from the next text.
-    content = picture + formatted
-    return {"chat_id": chat_id, "rich_message": {"html": content, "media": [
-        {"id": "ongoing_photo", "media": {"type": "photo", "media": media["file_id"]}}
-    ]}, "reply_markup": copy.deepcopy(markup)}
+    caption = header_text + separator + caption_text
+    if len(caption) > 1024:
+        raise ValueError("Header and caption together exceed Telegram's 1024-character photo caption limit. Send a shorter post or shorten the header in /ong_settings.")
+    return {
+        "caption": caption,
+        "caption_entities": header_entities + [dict(entity, offset=entity["offset"] + shift) for entity in caption_entities],
+        "show_caption_above_media": False,
+    }
 
 
 def _load_settings(uid):
@@ -658,11 +626,12 @@ def _finish_publish(tg, uid, state, link):
         chat_id = int(destination.get("id") or 0)
         title = str(destination.get("title") or chat_id)
         try:
-            result = tg("sendRichMessage", _header_delivery(state, chat_id, reply_markup)) if state.get("header") else tg("copyMessage", {
+            result = tg("copyMessage", {
                 "chat_id": chat_id,
                 "from_chat_id": source_chat_id,
                 "message_id": source_message_id,
                 "reply_markup": copy.deepcopy(reply_markup),
+                **(_header_caption(state["header"], state.get("source_content") or {}) if state.get("header") else {}),
             })
             if result.get("ok"):
                 successes.append(title)
@@ -735,8 +704,8 @@ def _handle_config_message(msg, tg, uid, state):
 
     if state.get("step") == "header":
         header = _clean_header({"text": msg.get("text"), "entities": msg.get("entities")})
-        if command or not header:
-            _render_prompt(tg, uid, state, "Send formatted text (up to 4096 characters), or use /cancel.")
+        if command or not header or len(header["text"]) > 1024:
+            _render_prompt(tg, uid, state, "Send formatted text (up to 1024 characters, including the final photo caption), or use /cancel.")
             return True
         settings["header"] = header
         if not _save_settings(uid, settings):
@@ -934,6 +903,12 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if state.get("header") and not msg.get("photo"):
             _render_prompt(tg, uid, state, "Header text is enabled. Send a single photo post with its caption.")
             return True
+        if state.get("header"):
+            try:
+                _header_caption(state["header"], msg)
+            except ValueError as exc:
+                _render_prompt(tg, uid, state, str(exc))
+                return True
         state["source_content"] = {key: copy.deepcopy(msg[key]) for key in ("photo", "caption", "caption_entities", "has_media_spoiler") if key in msg}
         state["source_chat_id"] = cid
         state["source_message_id"] = mid
