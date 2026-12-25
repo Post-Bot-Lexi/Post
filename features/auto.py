@@ -1351,7 +1351,7 @@ def _run_filebots(tg, job):
     if not _claim_filebots(job, source_destination, expected):
         return False
     helpers = _settings(job)["helpers"]
-    group = "the existing five helper bots" if len(helpers) == 5 else f"{len(helpers)} configured helper bots"
+    group = f"{len(helpers)} configured helper bots"
     _panel(tg, job, "AUTO · FILE BOTS\n" + (
         f"Checking existing links for {expected} videos without forwarding files…" if job.get("recheck")
         else f"Sending {expected} exact processed message IDs to {group}…"))

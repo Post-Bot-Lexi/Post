@@ -339,8 +339,7 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
     random.shuffle(messages)
     sent_at_by_bot = {}
     responders = []
-    # Start all five /anime sessions together so the ten-second timeout is
-    # shared, not multiplied by five sequential waits.
+    # Start all configured sessions concurrently under the same timeout.
     prompt_results = await asyncio.gather(
         *(_start_collecting(client, bot, prompt_timeout) for bot in bots),
         return_exceptions=True,
@@ -359,8 +358,6 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
             await progress(f"{bot}: prompt timed out; skipped.")
 
     if not responders:
-        if tuple(bots) == HELPER_BOTS and prompt_timeout == PROMPT_TIMEOUT:
-            raise RuntimeError("None of the five helper bots responded within 10 seconds.")
         raise RuntimeError(f"No helper bot responded within {prompt_timeout} seconds.")
 
     allocation = {bot: [] for bot in responders}

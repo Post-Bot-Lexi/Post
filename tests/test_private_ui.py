@@ -302,6 +302,13 @@ class TaskMessages(ChatHarness):
         from core.mongo_storage import _MemoryCollection
         self.auto, self.change, self.anime = auto, change, anime
         self.copy, self.forwarder = copy_queue, forward
+        # Drain the background cleanup before checking Telegram calls or unpatching the transport.
+        def immediate(work):
+            from concurrent.futures import Future
+            future = Future()
+            future.set_result(work())
+            return future
+        self.stack.enter_context(patch.object(bot.ADMIN_DELETE_BACKGROUND, "submit", side_effect=immediate))
         for feature in (anime, auto, change, forward):
             self.stack.enter_context(patch.object(feature, "_STATES", {}))
         for mod, names in [(anime, ("_DB_COLLECTION", "_QUEUE_COLLECTION", "_QUEUE_ITEMS_COLLECTION")),

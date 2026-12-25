@@ -2083,7 +2083,7 @@ def _anime_auto_prompt_range(tg, uid, state, notice=None):
         "Automatic Anime Links\n\n"
         "Forward the FIRST message from your database channel. "
         "After that, forward the LAST message from the same channel. "
-        "The five helper bots will collect the range, generate links, and "
+        "The configured helper bots will collect the range, generate links, and "
         "the existing Anime link scanner will map them to your buttons."
     )
     markup = {"inline_keyboard": [
@@ -4688,7 +4688,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 return True
             state["step"] = "auto_generating"
             _persist_state(uid, state)
-            tg("sendMessage", {"chat_id": uid, "text": "Automatic generation started. The five helper bots will be checked and messages distributed. Progress updates will appear here."})
+            tg("sendMessage", {"chat_id": uid, "text": "Automatic generation started. The configured helper bots will be checked and messages distributed. Progress updates will appear here."})
             threading.Thread(
                 target=_anime_auto_range_worker,
                 args=(tg, int(uid), state, int(linked_chat), first_id, int(linked_mid)),
