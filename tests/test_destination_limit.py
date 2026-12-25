@@ -11,7 +11,7 @@ class DestinationLimitTests(unittest.TestCase):
             for number in range(25):
                 ok, message = bot._destination_add(draft, "channel", str(-100000-number), title=f"Channel {number}")
                 self.assertTrue(ok, message)
-            self.assertEqual(len(bot._destination_targets(draft)), 26)  # fixed destination + 25 selected
+            self.assertEqual(len(bot._destination_targets(draft)), 25)
             ok, message = bot._destination_add(draft, "channel", "-199999", title="Overflow")
             self.assertFalse(ok)
             self.assertIn("25", message)

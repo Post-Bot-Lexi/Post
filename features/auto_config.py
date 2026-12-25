@@ -2,12 +2,15 @@
 
 import copy
 import json
+import os
 import re
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 from features import anime, anime_autolinks as helpers, change
 
+AUDIO = os.getenv("CAPTION_AUDIO", "")
+BRANDING = os.getenv("CAPTION_BRANDING", "")
 SCHEMA = DEFAULT_VERSION = 1
 HISTORY_LIMIT = 10
 MAX_BYTES = 98304
@@ -68,8 +71,8 @@ def defaults():
         "allow_video_documents": True,
         "require_season": False,
         "require_title": False,
-        "audio": "Hindi #Official",
-        "branding": "@LexiAnime",
+        "audio": AUDIO,
+        "branding": BRANDING,
     }
 
 
@@ -240,7 +243,7 @@ def validate(cfg, *, allow_empty_destination=False):
     for key, (low, high, _) in LIMITS.items():
         require(type(cfg[key]) is int and low <= cfg[key] <= high, f"{key} must be {low}–{high}.")
     for key in ("audio", "branding"):
-        string(cfg[key], 80)
+        string(cfg[key], 80, empty=allow_empty_destination)
         require(not re.search(r"[{}\r\n]", cfg[key]), "Use a single literal line.")
     for key in ALIASES:
         unique_strings(cfg[key], 30, 100 if key == "title_aliases" else 24)
@@ -263,11 +266,13 @@ def validate(cfg, *, allow_empty_destination=False):
         if cfg[key] is not None:
             validate_template(key, cfg[key])
     for key in DESTINATIONS:
+        if allow_empty_destination and key == "links_channel" and cfg[key] == 0:
+            continue
         ids = [cfg[key]] if key == "links_channel" else cfg[key]
         require(
             type(ids) is list
             and len(ids) <= (max(8, len(base[key])) if key != "links_channel" else 1)
-            and (ids or (key == "delivery" and allow_empty_destination))
+            and (ids or allow_empty_destination)
             # PyMongo returns Telegram's long chat IDs as bson.int64.Int64.
             and all(isinstance(i, int) and not isinstance(i, bool) and -(2**52) < i < 0 for i in ids)
             and len(ids) == len(set(ids)),
@@ -287,7 +292,7 @@ def validate(cfg, *, allow_empty_destination=False):
     )
     unique_strings(cfg["helpers"], 8, 32)
     require(
-        cfg["helpers"] and all(re.fullmatch(r"[a-z][a-z0-9_]{1,28}bot", s, re.I) for s in cfg["helpers"]),
+        (cfg["helpers"] or allow_empty_destination) and all(re.fullmatch(r"[a-z][a-z0-9_]{1,28}bot", s, re.I) for s in cfg["helpers"]),
         "Use supported File Bot usernames without @.",
     )
     qs = cfg["qualities"]
@@ -324,7 +329,7 @@ def validate(cfg, *, allow_empty_destination=False):
     return cfg
 
 
-def load(collection):
+def load(collection, *, snapshot=False):
     if collection is None:
         raise RuntimeError("Settings storage is unavailable.")
     initial = {
@@ -338,7 +343,16 @@ def load(collection):
         "updated_at": datetime.now(timezone.utc),
     }
     key = {"_id": "auto"}
-    doc = collection.find_one(key)
+    # History can hold ten large template snapshots. Intake needs only the live revision.
+    if snapshot and hasattr(collection, "full_name"):
+        doc = collection.find_one(key, {"history": 0})
+        if doc and doc.get("processing_order_swapped") and not any(
+                isinstance(doc["settings"].get(k), dict) for k in STICKERS):
+            doc["history"] = []
+        else:
+            doc = collection.find_one(key)
+    else:
+        doc = collection.find_one(key)
     if doc is None:
         collection.update_one(key, {"$setOnInsert": initial}, upsert=True)
         doc = collection.find_one(key)
@@ -349,6 +363,13 @@ def load(collection):
     legacy = any(isinstance(doc["settings"].get(k), dict) for k in STICKERS)
     for entry in [doc, *doc["history"]]:
         clear_legacy_stickers(entry["settings"])
+    if not doc["revision"]:
+        # A new installation may still be completing shared setup. A saved
+        # revision and every queued snapshot keep their independent values.
+        initial_values = defaults()
+        for k in (*DESTINATIONS, "helpers", "audio", "branding"):
+            if not doc["settings"].get(k):
+                doc["settings"][k] = initial_values[k]
     validate(doc["settings"], allow_empty_destination=doc["revision"] == 0)
     if not doc.get("processing_order_swapped"):
         # Migrate the live policy once; never alter settings snapshots in jobs.

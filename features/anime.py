@@ -2083,7 +2083,7 @@ def _anime_auto_prompt_range(tg, uid, state, notice=None):
         "Automatic Anime Links\n\n"
         "Forward the FIRST message from your database channel. "
         "After that, forward the LAST message from the same channel. "
-        "The five helper bots will collect the range, generate links, and "
+        "The configured helper bots will collect the range, generate links, and "
         "the existing Anime link scanner will map them to your buttons."
     )
     markup = {"inline_keyboard": [
@@ -4128,7 +4128,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if state and state.get("step") == "destination" and not command and normalized_text not in {"cancel", "back"}:
             if not _FIXED_DESTINATIONS:
                 _delete(tg, cid, mid)
-                tg("sendMessage", {"chat_id": uid, "text": "ANIME_DESTINATION_ID Render variable missing. Set it, then retry /anime."})
+                tg("sendMessage", {"chat_id": uid, "text": "Set the delivery chat in /anime_settings, then retry /anime."})
                 return True
             fixed_destinations = []
             bot_id = None
@@ -4138,12 +4138,12 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     _cleanup_prompt(tg, uid, state, mid)
                     _delete_saved_state(uid)
                     tg("sendMessage", {
-                        "chat_id": uid,                        "text": "Fixed destination {} permission check failed: {}. Add the bot as an admin, then run /anime again.".format(destination_id, error),
+                        "chat_id": uid,                        "text": "Configured destination {} permission check failed: {}. Add the bot as an admin, then run /anime again.".format(destination_id, error),
                     })
                     return True
                 fixed_destinations.append({
                     "id": int(destination_id),
-                    "title": str(chat_data.get("title") or chat_data.get("username") or "Fixed Destination"),
+                    "title": str(chat_data.get("title") or chat_data.get("username") or "Configured Destination"),
                 })
             state["destinations"] = fixed_destinations
             state["destination_ids"] = list(_FIXED_DESTINATIONS)
@@ -4281,7 +4281,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 valid, error, chat_data, bot_id = _validate_target(tg, destination_id, bot_id)
                 if not valid:
                     _delete_saved_state(uid)
-                    tg("sendMessage", {"chat_id": uid, "text": "Fixed destination {} permission check failed: {}. Add the bot as an admin, then run /anime again.".format(destination_id, error)})
+                    tg("sendMessage", {"chat_id": uid, "text": "Configured destination {} permission check failed: {}. Add the bot as an admin, then run /anime again.".format(destination_id, error)})
                     return True
                 checked_destinations.append({"id": int(destination_id), "title": str(chat_data.get("title") or chat_data.get("username") or destination_id)})
             state["destinations"] = checked_destinations
@@ -4688,7 +4688,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 return True
             state["step"] = "auto_generating"
             _persist_state(uid, state)
-            tg("sendMessage", {"chat_id": uid, "text": "Automatic generation started. The five helper bots will be checked and messages distributed. Progress updates will appear here."})
+            tg("sendMessage", {"chat_id": uid, "text": "Automatic generation started. The configured helper bots will be checked and messages distributed. Progress updates will appear here."})
             threading.Thread(
                 target=_anime_auto_range_worker,
                 args=(tg, int(uid), state, int(linked_chat), first_id, int(linked_mid)),

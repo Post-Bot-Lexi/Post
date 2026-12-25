@@ -75,7 +75,7 @@ class OngoingFeatureTests(unittest.TestCase):
                      for _, payload in self.calls
                      for row in (payload.get("reply_markup") or {}).get("inline_keyboard", [])
                      for button in row}
-        self.assertTrue({"ongoing:destination", "ongoing:button", "ongoing:header"} <= callbacks)
+        self.assertTrue({"ongoing:destination", "ongoing:button", "ongoing:template"} <= callbacks)
         self.assertEqual(ongoing._load_settings(self.uid), before)
 
     def test_all_owners_read_and_write_the_same_shared_settings(self):
@@ -323,16 +323,16 @@ class OngoingFeatureTests(unittest.TestCase):
         )
 
 
-    def test_link_first_and_header_photo_preserve_formatting(self):
+    def test_link_first_and_template_photo_preserve_only_template_formatting(self):
         self.save_settings()
         admin = lambda uid: True
         settings = ongoing._load_settings(self.uid)
-        settings["header"] = {"text": "Bold\nItalic", "entities": [
+        settings["template"] = {"text": "Bold\nItalic\n{ong_name}", "entities": [
             {"type": "bold", "offset": 0, "length": 4},
             {"type": "italic", "offset": 5, "length": 6},
         ]}
         self.assertTrue(ongoing._save_settings(self.uid, settings))
-        self.assertEqual(ongoing._load_settings(self.uid)["header"], settings["header"])
+        self.assertEqual(ongoing._load_settings(self.uid)["template"], settings["template"])
         ongoing.handle_message(self.message(1, "/ongoing"), self.fake_tg, admin, {self.uid})
         ongoing.handle_message(self.message(2, "https://example.com/post"), self.fake_tg, admin, {self.uid})
         self.assertFalse(any(m in ("copyMessage", "sendRichMessage") for m, _ in self.calls))
@@ -346,7 +346,6 @@ class OngoingFeatureTests(unittest.TestCase):
             self.assertEqual(p["caption_entities"], [
                 {"type":"bold","offset":0,"length":4},
                 {"type":"italic","offset":5,"length":6},
-                {"type":"code","offset":12,"length":7},
             ])
             self.assertFalse(p["show_caption_above_media"])
             self.assertEqual(p["message_id"], 3)
@@ -354,33 +353,26 @@ class OngoingFeatureTests(unittest.TestCase):
             self.assertEqual(p["reply_markup"]["inline_keyboard"][0][0]["url"], "https://example.com/post")
         self.assertEqual(ongoing._STATES[self.uid]["step"], "message")
 
-    def test_header_below_image_with_quoted_header_and_caption(self):
-        header = "\n😀 New\n\n"
-        caption = "\n\nTitle\n────\nEpisode: 09"
-        state = {
-            "header": {"text": header, "entities": [{"type":"blockquote","offset":1,"length":6}]},
-            "source_content": {"photo":[{"file_id":"photo","width":100,"height":100}],
-                               "caption":caption, "caption_entities":[{"type":"blockquote","offset":2,"length":5}]}
-        }
-        result = ongoing._header_caption(state["header"], state["source_content"])
-        self.assertEqual(result["caption"], "😀 New\nTitle\n────\nEpisode: 09")
-        self.assertEqual(result["caption_entities"], [
-            {"type":"blockquote","offset":0,"length":6},
-            {"type":"blockquote","offset":7,"length":5},
-        ])
-        self.assertFalse(result["show_caption_above_media"])
-        self.assertEqual(state["header"]["text"], header)
-        self.assertEqual(state["source_content"]["caption"], caption)
-
-    def test_native_caption_keeps_deliberate_internal_blank_lines(self):
-        result = ongoing._header_caption({"text":"First\nSecond", "entities":[]},
-            {"caption":"Body\n\nEnd", "caption_entities":[]})
-        self.assertEqual(result["caption"], "First\nSecond\nBody\n\nEnd")
+    def test_format_values_entities_and_unicode(self):
+        from features import ongoing_format as fmt
+        text = "{ong_name}\n\n• {ong_season} {ong_episode} {ong_audio} {ong_quality}\n{ong_divider}\nPowered By: {ong_branding}"
+        src = (" ‣ 😀 Iceblade\n───\n➥ 𝐒ᴇᴀsᴏɴ: 02\n➥ 𝐄ᴘɪsᴏᴅᴇ: 09 [21]\n"
+               "➥ 𝐀ᴜᴅɪᴏ: Hindi #Official\n➥ 𝐐ᴜᴀʟɪᴛʏ: 480p | 720p | 1080p\n───\n◉ Presented By: @Example")
+        entities = [{"type":t,"offset":0,"length":10} for t in ("blockquote","bold")]
+        entities.append({"type":"italic","offset":text.index("{ong_branding}"),"length":14})
+        out = fmt.render(dict(text=text, entities=entities), dict(caption=src))
+        self.assertEqual(out["caption"], "😀 Iceblade\n\n• 02 09 [21] Hindi #Official 480p | 720p | 1080p\n───\nPowered By: @Example")
+        self.assertEqual([x["length"] for x in out["caption_entities"]], [11,11,8])
+        self.assertEqual(out["caption_entities"][2]["offset"], fmt._size(out["caption"][:-8]))
+        with self.assertRaises(ValueError):
+            fmt.render(dict(text="{ong_audio}"),dict(caption="Only name"))
+        with self.assertRaises(ValueError):
+            fmt.validate("{ong_typo}")
 
     def test_oversized_caption_is_rejected_before_any_delivery(self):
         self.save_settings()
         settings = ongoing._load_settings(self.uid)
-        settings["header"] = {"text": "Header", "entities":[]}
+        settings["template"] = {"text": "Header {ong_name}", "entities":[]}
         ongoing._save_settings(self.uid, settings)
         admin = lambda uid: True
         ongoing.handle_message(self.message(1, "/ongoing"), self.fake_tg, admin, {self.uid})

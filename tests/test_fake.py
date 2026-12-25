@@ -4,6 +4,8 @@ from unittest.mock import patch
 from features import fake
 
 
+from configured_installation import setUpModule
+
 class FakeWorkflowTests(unittest.TestCase):
     def setUp(self):
         fake._STATES.clear()
@@ -100,7 +102,7 @@ class FakeWorkflowTests(unittest.TestCase):
         self.assertEqual([[b["text"] for b in row] for row in markup], [
             ["480p [SD]", "720p [HD]"], ["1080p [FHD]"]
         ])
-        self.assertTrue(all(b["url"] == "http://t.me/LexiAnime" and b["style"] == "danger"
+        self.assertTrue(all(b["url"] == "https://t.me/Example" and b["style"] == "danger"
                             for row in markup for b in row))
         self.assertFalse(any(m == "copyMessage" for m, _ in self.sent))
         self.assertNotIn(self.uid, fake._STATES)

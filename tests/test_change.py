@@ -4,6 +4,8 @@ from unittest.mock import patch
 from features import change
 
 
+from configured_installation import setUpModule
+
 class FakeMongoResult:
     def __init__(self, matched_count=1, deleted_count=1):
         self.matched_count = matched_count
@@ -1268,8 +1270,8 @@ class FixedChangeDestinationTests(unittest.TestCase):
                 )
             self.assertTrue(handled)
             state = change._STATES[uid]
-            self.assertEqual(state["destination_ids"], [-1003953020663, -1004430375220])
-            self.assertEqual(state["destination_id"], -1003953020663)
+            self.assertEqual(state["destination_ids"], [-1001111111112, -1001111111113])
+            self.assertEqual(state["destination_id"], -1001111111112)
             self.assertTrue(state["queue_mode"])
             self.assertEqual(state["step"], "caption")
             self.assertFalse(any("Select up to 10 destinations" in str(payload.get("text") or "") for method, payload in calls))

@@ -698,14 +698,11 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _delete(tg, cid, mid)
             state = {"step": "destination", "queue_mode": True, "bot_messages": [], "destinations": [], "destination_ids": []}
             _STATES[uid] = state
-            if copy_queue.restore(tg, uid, state):
-                return True
-            previous = copy_queue.last_destinations(uid)
-            if previous:
-                import secrets
-                state.update(step="choose_destination", token=secrets.token_hex(12), destinations=previous)
-                _prompt(tg, uid, state, "Next task? Last: " + copy_queue.destination_label(previous),
-                        {"inline_keyboard": copy_queue.choices(state["token"])})
+            try:
+                copy_queue.clear(uid)
+            except Exception:
+                _STATES.pop(uid, None)
+                tg("sendMessage", {"chat_id": uid, "text": "Could not reset the copy queue. Retry /copy_messages."})
                 return True
             _destination_prompt(
                 tg, uid, state,
@@ -724,6 +721,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
             cancel_event = state.get("cancel_event")
             if cancel_event is not None:
                 cancel_event.set()
+            if state.get("queue_mode") and msg.get("superseding_workflow"):
+                copy_queue.clear(uid)
             if state.get("queue_mode") and not msg.get("superseding_workflow"):
                 # Only private direct inputs can be discarded here. A range
                 # references the original posts and must never be deleted.

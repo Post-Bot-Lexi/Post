@@ -4,13 +4,15 @@ Uses Telegram forwardMessage (never copyMessage), preserving the forwarded tag.
 Missing/deleted IDs and non-forwardable service notifications do not consume skips.
 """
 import re
+import os
 import threading
 import time
 
 _LOCK = threading.RLock()
 _STATES = {}
 _WORKERS = {}
-FIXED_DESTINATION_ID = -1003903950735
+
+FIXED_DESTINATION_ID = int(os.getenv("EXTRACT_DESTINATION_ID") or 0)
 _MISSING_TERMS = (
     "message to forward not found",
     "message_id_invalid",
@@ -247,19 +249,19 @@ def handle_message(msg, tg, is_admin, admin_ids):
             with _LOCK:
                 _STATES.pop(uid, None)
             _delete(tg, cid, int(msg.get("message_id") or 0))
-            _prompt(tg, uid, "Fixed extraction destination is unavailable: " + error)
+            _prompt(tg, uid, "Configured extraction destination is unavailable: " + error)
             return True
         state = {
             "step": "skip", "cancel_event": threading.Event(),
             "progress_message_id": 0, "bot_messages": [],
             "destination_id": FIXED_DESTINATION_ID,
             "destination_ids": [FIXED_DESTINATION_ID],
-            "destinations": [{"id": FIXED_DESTINATION_ID, "title": "Fixed destination"}],
+            "destinations": [{"id": FIXED_DESTINATION_ID, "title": "Configured destination"}],
         }
         with _LOCK:
             _STATES[uid] = state
         _delete(tg, cid, int(msg.get("message_id") or 0))
-        _prompt(tg, uid, "Fixed destination is set. How many existing messages should be SKIPPED in each cycle? Send 0 for no skips. Use /cancel to stop.")
+        _prompt(tg, uid, "Configured destination is set. How many existing messages should be SKIPPED in each cycle? Send 0 for no skips. Use /cancel to stop.")
         return True
     if not state:
         return False

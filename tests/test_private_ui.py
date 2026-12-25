@@ -7,6 +7,8 @@ from features import replace_media, widget
 from ui import formatting, preview
 
 
+from configured_installation import setUpModule
+
 class Timer:
     pending = []
 
@@ -300,6 +302,13 @@ class TaskMessages(ChatHarness):
         from core.mongo_storage import _MemoryCollection
         self.auto, self.change, self.anime = auto, change, anime
         self.copy, self.forwarder = copy_queue, forward
+        # Drain the background cleanup before checking Telegram calls or unpatching the transport.
+        def immediate(work):
+            from concurrent.futures import Future
+            future = Future()
+            future.set_result(work())
+            return future
+        self.stack.enter_context(patch.object(bot.ADMIN_DELETE_BACKGROUND, "submit", side_effect=immediate))
         for feature in (anime, auto, change, forward):
             self.stack.enter_context(patch.object(feature, "_STATES", {}))
         for mod, names in [(anime, ("_DB_COLLECTION", "_QUEUE_COLLECTION", "_QUEUE_ITEMS_COLLECTION")),
@@ -308,6 +317,7 @@ class TaskMessages(ChatHarness):
                            (copy_queue, ("_ITEMS", "_PREFERENCES"))]:
             for name in names:
                 self.stack.enter_context(patch.object(mod, name, _MemoryCollection()))
+        self.stack.enter_context(patch.object(anime, "_validate_target", return_value=(True, "", {"title": "Example"}, 1)))
         self.stack.enter_context(patch.object(change, "_bot_admin_check", return_value=(True, "")))
         self.stack.enter_context(patch.object(forward, "_bot_admin_check", return_value=(True, "")))
         self.stack.enter_context(patch.object(forward, "_delete_transient_async", forward._delete))
@@ -334,7 +344,9 @@ class TaskMessages(ChatHarness):
             self.forward(i, i)
             self.forward(i+1, i+1)
             self.message(i+2, photo=[{"file_id": "media"}], caption="Season Details")
+        auto._validate_configuration.assert_not_called()
         saved = auto._active_jobs(self.uid)
+        self.assertTrue(all(j["needs_preflight"] and j["cover_id"] == "media" for j in saved))
         self.assertEqual([(j["step"], j["panel_message_id"]) for j in saved], [("queued",401),("queued",402)])
         self.assertFalse(any(m == "copyMessage" for m,p in self.calls))
         self.check_controls()
@@ -353,6 +365,7 @@ class TaskMessages(ChatHarness):
             self.assertEqual(auto._load_job(self.uid)["panel_message_id"], 403)
             self.tap(403, "auto:start:" + saved[1]["job_id"])
             self.tap(403, "auto:start:" + saved[1]["job_id"])
+        self.assertEqual(auto._validate_configuration.call_count, 2)
         self.assertEqual(completed, [401,403])
         self.assertEqual(auto._active_jobs(self.uid), [])
         self.assertEqual([p["message_id"] for m,p in self.calls if "Posted episodes" in p.get("text","")],completed)
@@ -429,15 +442,26 @@ class TaskMessages(ChatHarness):
         self.assertEqual(state["destination_ids"], [-10019])
         self.assertFalse(any("keyboard" in (p.get("reply_markup") or {}) for _, p in self.calls))
 
-    def test_reopen_copy_after_completion_without_picker(self):
-        self.copy.remember(self.uid, [{"id": -10019, "title": "Saved"}])
-        self.message(1, text="/copy_messages")
+    def test_reopen_copy_forgets_destination(self):
+        self._destination()
+        self.message(20, text="/copy_messages")
         state = self.forwarder._STATES[self.uid]
-        self.assertEqual(state["step"], "choose_destination")
-        self.tap(state["progress_message_id"], "copyq:same:" + state["token"])
-        self.assertEqual(state["destination_ids"], [-10019])
-        self.assertEqual(state["step"], "source")
-        self.assertFalse(any("keyboard" in (p.get("reply_markup") or {}) for _, p in self.calls))
+        self.assertEqual(state["step"], "destination")
+        self.assertEqual(state["destination_ids"], [])
+        self.assertTrue(any("keyboard" in (p.get("reply_markup") or {}) for _, p in self.calls))
+
+
+    def test_switching_feature_discards_previous_copy_destinations(self):
+        self._destination()
+        self.forward(4, 100)
+        self.forward(5, 101)
+        self.assertEqual(len(self.copy.tasks(self.uid)), 1)
+        self.message(6, text="/settings")
+        self.assertEqual(self.copy.tasks(self.uid), [])
+        self.message(7, text="/copy_message")
+        state = self.forwarder._STATES[self.uid]
+        self.assertEqual(state["step"], "destination")
+        self.assertEqual(state["destination_ids"], [])
 
     def test_pick_new_copy_destination(self):
         state = self._destination()
@@ -523,7 +547,7 @@ class TaskMessages(ChatHarness):
         details = ("‣ Example Series\n\n──────────────────────\n"
                    "➥ 𝐒ᴇᴀsᴏɴ: 01 Complete Series\n➥ 𝐄ᴘɪsᴏᴅᴇ: 500\n"
                    "➥ 𝐀ᴜᴅɪᴏ: Hindi #Official\n➥ 𝐐ᴜᴀʟɪᴛʏ: Multi Quality\n"
-                   "──────────────────────\n\n◉ Presented By: @LexiAnime")
+                   "──────────────────────\n\n◉ Presented By: @Example")
         with patch.object(self.auto, "_CAPTION_PARSE", bot._caption_parse_input), \
              patch.object(self.auto, "_CAPTION_BUILD", bot._caption_build_formats):
             self.message(1, text="/auto")

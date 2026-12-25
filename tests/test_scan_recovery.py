@@ -5,6 +5,8 @@ from core.mongo_storage import _MemoryCollection
 from features import anime, auto
 
 
+from configured_installation import setUpModule
+
 class RecoveryTests(unittest.TestCase):
     def setUp(self):
         self.jobs = _MemoryCollection()
@@ -82,7 +84,7 @@ class RecoveryTests(unittest.TestCase):
         cfg = auto.policy.defaults()
         channel = int(cfg["links_channel"])
         self.seed("a", "filebots_interrupted", auto_settings=cfg,
-                  link_window={"bounds": None, "allocation": {"LexiAnimeBot": [101]}})
+                  link_window={"bounds": None, "allocation": {"OneFileBot": [101]}})
         self.seed("b", "queued", 2)
         self.recover()
         def forward(post_id, chat_id=channel):
@@ -113,7 +115,7 @@ class RecoveryTests(unittest.TestCase):
             self.assertFalse(job["await_bounds"])
             self.assertIsNone(job["link_first_input"])
             self.assertEqual(job["link_window"], {"bounds": [41, 42],
-                                                   "allocation": {"LexiAnimeBot": [101]}})
+                                                   "allocation": {"OneFileBot": [101]}})
             self.assertEqual(self.jobs.find_one({"_id": "b"})["step"], "queued")
 
     def test_sequential_post_links_and_legacy_forward(self):

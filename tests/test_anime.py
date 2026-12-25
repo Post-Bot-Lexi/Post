@@ -7,6 +7,8 @@ from features import anime
 from features import anime_autolinks
 
 
+from configured_installation import setUpModule
+
 class AnimeAutoLinkDistributionTests(unittest.TestCase):
     def test_range_distribution_forwards_source_ids_with_their_source_peer(self):
         source_peer = object()
@@ -1027,7 +1029,7 @@ class FixedAnimeDestinationTests(unittest.TestCase):
         uid = 54322
         anime._STATES.pop(uid, None)
         with (
-            patch.object(anime, "_FIXED_DESTINATIONS", (-1003953020663,)),
+            patch.object(anime, "_FIXED_DESTINATIONS", (-1001111111112,)),
             patch.object(anime, "_get_state", return_value=None),
             patch.object(anime, "_delete_saved_state"),
             patch.object(anime, "_persist_state", return_value=True),
@@ -1052,8 +1054,8 @@ class FixedAnimeDestinationTests(unittest.TestCase):
             self.assertTrue(handled)
             state = anime._STATES[uid]
             self.assertEqual(state["step"], "animeT_starters")
-            self.assertEqual(state["destination_ids"], [-1003953020663])
-            self.assertEqual([item["id"] for item in state["destinations"]], [-1003953020663])
+            self.assertEqual(state["destination_ids"], [-1001111111112])
+            self.assertEqual([item["id"] for item in state["destinations"]], [-1001111111112])
             self.assertTrue(state["queue_mode"])
             self.assertTrue(state["animeT_process"])
             starter_prompt.assert_called_once()
@@ -1881,7 +1883,7 @@ class AnimeTStarterAndDirectLinkTrackingTests(unittest.TestCase):
              patch.object(anime.time, "sleep"):
             anime._anime_links_range_worker(
                 lambda method, payload: calls.append((method, payload)) or {"ok": True},
-                uid, state, 41, 42, -1005822555597, [41, 42], direct
+                uid, state, 41, 42, -1001111111115, [41, 42], direct
             )
         try:
             self.assertEqual(state["range_episode_links"], {
@@ -1914,7 +1916,7 @@ class AnimeTStarterAndDirectLinkTrackingTests(unittest.TestCase):
              patch.object(anime.time, "sleep"):
             anime._anime_links_range_worker(
                 lambda method, payload: self.fail("database-backed links must not be forwarded"),
-                uid, state, 41, 41, -1005822555597, [41], True,
+                uid, state, 41, 41, -1001111111115, [41], True,
             )
         try:
             load_links.assert_called_once_with(uid, state, [41])
@@ -1939,7 +1941,7 @@ class AnimeTStarterAndDirectLinkTrackingTests(unittest.TestCase):
 
         async def fake_run_range(source_chat, first_id, last_id, status, payload_callback=None):
             payload_callback(payload)
-            return -1005822555597, 41, 41, -1005822555597, [41], []
+            return -1001111111115, 41, 41, -1001111111115, [41], []
 
         with patch.object(anime, "_anime_generated_link_collection", return_value=object()), \
              patch.object(anime, "_anime_generated_links_clear", return_value=True), \

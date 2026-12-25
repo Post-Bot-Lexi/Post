@@ -7,6 +7,8 @@ from core.mongo_storage import _MemoryCollection
 from features import anime, auto, anime_autolinks as links
 
 
+from configured_installation import setUpModule
+
 class UniqueCollection(_MemoryCollection):
     def insert_one(self, document):
         if self.find_one({"_id": document["_id"]}):
@@ -177,7 +179,7 @@ class AutoDeliveryTests(unittest.TestCase):
         for episode in range(1, 6):
             for quality in auto._keys(self.job):
                 auto._put_item("a", f"a:link:{episode}:{quality}", {
-                    "kind": "link", "url": f"https://t.me/LexiAnimeBot?start=e{episode}q{quality}"})
+                    "kind": "link", "url": f"https://t.me/OneFileBot?start=e{episode}q{quality}"})
         sent = []
 
         def telegram(method, payload):
@@ -203,10 +205,10 @@ class AutoDeliveryTests(unittest.TestCase):
         for mid, quality in enumerate(("480", "720", "1080"), 11):
             metadata[mid] = f"Test Title\nSeason: 01\nEpisode 1\nQuality: {quality}p"
             outputs.append(SimpleNamespace(id=mid + 20, message=metadata[mid],
-                           buttons=[[SimpleNamespace(url=f"https://t.me/LexiAnimeBot?start=q{quality}")]]))
+                           buttons=[[SimpleNamespace(url=f"https://t.me/OneFileBot?start=q{quality}")]]))
             auto._put_item("a", f"processed-{mid}", {"kind": "processed", "destination_id": -1001,
                            "episode": 1, "quality": quality, "destination_message_id": mid})
-        batch = links._verified_payloads({"LexiAnimeBot": list(metadata)}, metadata, outputs[::-1])
+        batch = links._verified_payloads({"OneFileBot": list(metadata)}, metadata, outputs[::-1])
         self.assertEqual([p["source_id"] for p in batch], [13, 12, 11])
         for payload in batch:
             auto._put_item("a", str(payload["message_id"]), {"kind": "filebot", "payload": payload})
@@ -233,20 +235,20 @@ class AutoDeliveryTests(unittest.TestCase):
 
     def test_unlabelled_or_wrong_helper_output_cannot_be_assigned_by_position(self):
         metadata = {1: "Episode 1 720p"}
-        for value in ("https://t.me/LexiAnimeBot?start=a",
-                      "Episode 1 720p https://t.me/Titania_RoBot?start=a",
+        for value in ("https://t.me/OneFileBot?start=a",
+                      "Episode 1 720p https://t.me/ThreeFileBot?start=a",
                       "Episode 1 720p https://t.me/exampleBot?start=a",
-                      "Episode 1 720p https://t.me/LexiAnimeBot?start=a https://t.me/LexiAnimeBot?start=b"):
+                      "Episode 1 720p https://t.me/OneFileBot?start=a https://t.me/OneFileBot?start=b"):
             with self.assertRaises(RuntimeError):
-                links._verified_payloads({"LexiAnimeBot": [1]}, metadata, [SimpleNamespace(id=55, message=value)])
+                links._verified_payloads({"OneFileBot": [1]}, metadata, [SimpleNamespace(id=55, message=value)])
 
 
 class LinkRecoveryTests(unittest.TestCase):
     def post(self, mid, token="abc", quality=480):
-        return SimpleNamespace(id=mid, message=f"Episode 1 {quality}p https://t.me/LexiAnimeBot?start={token}")
+        return SimpleNamespace(id=mid, message=f"Episode 1 {quality}p https://t.me/OneFileBot?start={token}")
 
     def test_duplicate_and_conflicting_outputs(self):
-        alloc = {"LexiAnimeBot": [101, 102]}
+        alloc = {"OneFileBot": [101, 102]}
         metadata = {101: "Episode 1 480p", 102: "Episode 1 720p"}
         pair = [self.post(41), self.post(42)]
         with self.assertRaisesRegex(RuntimeError, "720"):
@@ -272,10 +274,10 @@ class LinkRecoveryTests(unittest.TestCase):
                 yield post(41)
                 yield post(42)
 
-        for allocation in (None, {"LexiAnimeBot": [101]}):
+        for allocation in (None, {"OneFileBot": [101]}):
             client, saved = Reader(), []
             cfg = auto.policy.defaults()
-            cfg.update(helpers=["LexiAnimeBot"], _recheck={"bounds": [41, 42], "allocation": allocation})
+            cfg.update(helpers=["OneFileBot"], _recheck={"bounds": [41, 42], "allocation": allocation})
             result = asyncio.run(links._run(client, -3, 101, 101, -4, lambda t: None,
                                             saved.append, exact_ids=[101], cfg=cfg))
             self.assertEqual(client.query, (-4, dict(min_id=40, max_id=43, reverse=True)))

@@ -81,7 +81,7 @@ def simulate(cfg=None, start=1):
         ids = auto._processed_ids_for_filebots(job, -1001)
         metadata = {100 + int(x["video"]): x["caption"] for x in uploads if x["chat_id"] == -1001}
         assert ids == sorted(metadata)
-        bot_name = "LexiAnimeBot"
+        bot_name = "OneFileBot"
         outputs = [
             SimpleNamespace(
                 id=n + 30,
@@ -107,6 +107,8 @@ def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+from configured_installation import setUpModule
+
 class AutoRoundTrip(unittest.TestCase):
     def test_original_payloads(self):
         cfg = auto.policy.defaults()
@@ -116,8 +118,17 @@ class AutoRoundTrip(unittest.TestCase):
         self.assertEqual(len(posts), 9)
         self.assertEqual(
             fingerprint([uploads, posts]),
-            "45d15ab394a63bfbbd4cb4920c9a7b80525c2b0113bf8490e1538344763438a4",
+            "fa58f3e0302d3deeaf476fc308a7ff3867197ada632d0b90bf88b3d63e2b1cef",
         )
+
+    def test_custom_branding_and_audio_apply_to_both_captions(self):
+        cfg = dict(auto.policy.defaults(), audio="Dual & Sub", branding="@CustomBrand")
+        uploads, posts = simulate(cfg)
+        captions = [u["caption"] for u in uploads] + [p["caption"] for method, p in posts if method == "sendPhoto"]
+        for text in captions:
+            self.assertIn("Dual & Sub", text)
+            self.assertIn("@CustomBrand", text)
+            self.assertNotIn("@Example", text)
 
     def test_empty_and_mixed_extras(self):
         _, posts = simulate()

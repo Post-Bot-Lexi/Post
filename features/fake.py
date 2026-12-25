@@ -1,11 +1,13 @@
 """One-shot /fake_buttons workflow that edits the original forwarded channel posts."""
+import os
 import threading
 import time
 import uuid
 
 _LOCK = threading.RLock()
 _STATES = {}
-LINK = "http://t.me/LexiAnime"
+
+LINK = os.getenv("QUALITY_BUTTON_URL", "")
 BUTTONS = [
     [{"text": "480p [SD]", "url": LINK, "style": "danger", "_preserve_button_content": True},
      {"text": "720p [HD]", "url": LINK, "style": "danger", "_preserve_button_content": True}],

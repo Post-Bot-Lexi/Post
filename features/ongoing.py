@@ -1,5 +1,6 @@
 """One-post /ongoing publisher with persistent destinations and a replaceable link button."""
 import copy
+from features import ongoing_format
 import html
 import re
 import threading
@@ -85,46 +86,13 @@ def _clean_button(button):
     return result
 
 
-def _clean_header(value):
+def _clean_template(value):
     if not isinstance(value, dict):
         return None
     text = value.get("text")
     if not isinstance(text, str) or not text.strip() or len(text) > 4096:
         return None
     return {"text": text, "entities": copy.deepcopy(value.get("entities") or [])}
-
-
-def _trim_blank_edges(text, entities, *, trim_end=False):
-    """Remove blank boundary lines, retaining Telegram UTF-16 entity offsets."""
-    start = re.match(r"^(?:[ \t]*\r?\n)*", text).end()
-    end = len(text)
-    if trim_end:
-        end = max(start, re.search(r"(?:\r?\n[ \t]*)*$", text).start())
-    left = len(text[:start].encode("utf-16-le")) // 2
-    right = len(text[:end].encode("utf-16-le")) // 2
-    result = []
-    for entity in entities:
-        lo = max(left, entity["offset"])
-        hi = min(right, entity["offset"] + entity["length"])
-        if hi > lo:
-            result.append(dict(entity, offset=lo-left, length=hi-lo))
-    return text[start:end], result
-
-
-def _header_caption(header, source):
-    """Build one native Telegram caption with UTF-16 formatting entities."""
-    header_text, header_entities = _trim_blank_edges(header["text"], header["entities"], trim_end=True)
-    caption_text, caption_entities = _trim_blank_edges(source.get("caption") or "", source.get("caption_entities") or [])
-    separator = "\n" if caption_text else ""
-    shift = len((header_text + separator).encode("utf-16-le")) // 2
-    caption = header_text + separator + caption_text
-    if len(caption) > 1024:
-        raise ValueError("Header and caption together exceed Telegram's 1024-character photo caption limit. Send a shorter post or shorten the header in /ong_settings.")
-    return {
-        "caption": caption,
-        "caption_entities": header_entities + [dict(entity, offset=entity["offset"] + shift) for entity in caption_entities],
-        "show_caption_above_media": False,
-    }
 
 
 def _load_settings(uid):
@@ -155,9 +123,9 @@ def _load_settings(uid):
                     break
             collection.update_one({"_id": "ongoing:shared"}, {"$set": {"uid": int(uid), "destinations": destinations, "button": button, "legacy_migrated": True, "updated_at": datetime.now(timezone.utc)}}, upsert=True)
         result = {"destinations": destinations, "button": button}
-        header = _clean_header(record.get("header"))
-        if header:
-            result["header"] = header
+        template = _clean_template(record.get("template"))
+        if template:
+            result["template"] = template
         return result
     except Exception as exc:
         print("ONGOING SETTINGS LOAD ERROR uid={}: {}".format(uid, exc), flush=True)
@@ -170,7 +138,7 @@ def _save_settings(uid, settings):
         "uid": int(uid),
         "destinations": _clean_destinations(settings.get("destinations") or []),
         "button": _clean_button(settings.get("button")),
-        "header": _clean_header(settings.get("header")),
+        "template": _clean_template(settings.get("template")),
         "legacy_migrated": True,
         "updated_at": datetime.now(timezone.utc),
     }
@@ -277,11 +245,14 @@ def _render_home(tg, uid, state, settings):
             "style": "success",
         }],
     ]
-    rows.append([{"text": _small_caps("Header text"), "callback_data": "ongoing:header"}])
+    rows.append([{"text": _small_caps("Caption Format"), "callback_data": "ongoing:template"}])
+    rows.append([{"text": _small_caps("Back"), "callback_data": "settings"}])
     state.update({"flow": "config", "step": "home"})
     return _edit_or_send_panel(
         tg, uid, state,
-        _panel_text("ONGOING SETTINGS", [destination_status, button_status, "Header text: " + ("Configured" if settings.get("header") else "Off")]),
+        _panel_text("ONGOING SETTINGS", [destination_status, button_status,
+                    "Caption Format: " + ("Configured" if settings.get("template") else "Off"),
+                    *[str(item["id"]) for item in destinations]]),
         rows,
     )
 
@@ -329,6 +300,8 @@ def _render_destinations(tg, uid, state, settings, notice=None):
 
 def _dismiss_reply_keyboard(tg, uid, state):
     anchor_id = int(state.get("destination_keyboard_message_id") or 0)
+    if not anchor_id:
+        return
     try:
         result = tg("sendMessage", {
             "chat_id": int(uid),
@@ -574,20 +547,30 @@ def _render_prompt(tg, uid, state, text):
     )
 
 
+def open_settings(tg, uid, mid=None):
+    settings = _load_settings(uid)
+    if settings is None:
+        return _send_html_message(tg, uid, "Ongoing settings storage is unavailable. Check MongoDB.")
+    state = {"flow": "config", "step": "home", "bot_messages": [], "destination_prompt_id": mid}
+    with _LOCK:
+        _STATES[uid] = state
+    return _render_home(tg, uid, state, settings)
+
+
 def _start_publish(tg, uid):
     settings = _load_settings(uid)
     if settings is None:
         _send_html_message(tg, uid, "Ongoing settings storage is unavailable. Check the MongoDB connection, then retry /ongoing.")
         return True
     if not settings.get("destinations") or not settings.get("button"):
-        _send_html_message(tg, uid, "Set at least one destination and one button first with /ong_settings.")
+        open_settings(tg, uid)
         return True
     state = {
         "flow": "publish",
         "step": "message",
         "destinations": copy.deepcopy(settings["destinations"]),
         "button": copy.deepcopy(settings["button"]),
-        "header": copy.deepcopy(settings.get("header")),
+        "template": copy.deepcopy(settings.get("template")),
         "bot_messages": [],
         "user_input_message_ids": [],
     }
@@ -631,7 +614,7 @@ def _finish_publish(tg, uid, state, link):
                 "from_chat_id": source_chat_id,
                 "message_id": source_message_id,
                 "reply_markup": copy.deepcopy(reply_markup),
-                **(_header_caption(state["header"], state.get("source_content") or {}) if state.get("header") else {}),
+                **copy.deepcopy(state.get("rendered_caption") or {}),
             })
             if result.get("ok"):
                 successes.append(title)
@@ -674,7 +657,7 @@ def _finish_publish(tg, uid, state, link):
         state["user_input_message_ids"] = []
         state.pop("source_chat_id", None)
         state.pop("source_message_id", None)
-        state.pop("source_content", None)
+        state.pop("rendered_caption", None)
         state.pop("pending_link", None)
         state["step"] = "message"
         _render_prompt(
@@ -702,14 +685,19 @@ def _handle_config_message(msg, tg, uid, state):
         _send_html_message(tg, uid, "Ongoing settings storage is unavailable. Check the MongoDB connection.")
         return True
 
-    if state.get("step") == "header":
-        header = _clean_header({"text": msg.get("text"), "entities": msg.get("entities")})
-        if command or not header or len(header["text"]) > 1024:
+    if state.get("step") == "template":
+        template = _clean_template({"text": msg.get("text"), "entities": msg.get("entities")})
+        if command or not template or len(template["text"]) > 1024:
             _render_prompt(tg, uid, state, "Send formatted text (up to 1024 characters, including the final photo caption), or use /cancel.")
             return True
-        settings["header"] = header
+        try:
+            ongoing_format.validate(template["text"])
+        except ValueError as exc:
+            _render_prompt(tg, uid, state, str(exc))
+            return True
+        settings["template"] = template
         if not _save_settings(uid, settings):
-            _send_html_message(tg, uid, "Header could not be saved.")
+            _send_html_message(tg, uid, "Format could not be saved.")
             return True
         _delete_user_message(tg, uid, mid)
         _render_home(tg, uid, state, settings)
@@ -853,15 +841,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return True
         if command == "/ongoing":
             return _start_publish(tg, uid)
-        settings = _load_settings(uid)
-        if settings is None:
-            _send_html_message(tg, uid, "Ongoing settings storage is unavailable. Check the MongoDB connection.")
-            return True
-        state = {"flow": "config", "step": "home", "bot_messages": []}
         _delete_user_message(tg, uid, msg.get("message_id"))
-        with _LOCK:
-            _STATES[uid] = state
-        _render_home(tg, uid, state, settings)
+        open_settings(tg, uid)
         return True
 
     if state is None:
@@ -900,16 +881,15 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 state.setdefault("user_input_message_ids", []).append(mid)
                 _render_prompt(tg, uid, state, "Link saved. Now send the post.")
                 return True
-        if state.get("header") and not msg.get("photo"):
-            _render_prompt(tg, uid, state, "Header text is enabled. Send a single photo post with its caption.")
+        if state.get("template") and not msg.get("photo"):
+            _render_prompt(tg, uid, state, "Caption Format is enabled. Send a single photo post with its caption.")
             return True
-        if state.get("header"):
+        if state.get("template"):
             try:
-                _header_caption(state["header"], msg)
+                state["rendered_caption"] = ongoing_format.render(state["template"], msg)
             except ValueError as exc:
                 _render_prompt(tg, uid, state, str(exc))
                 return True
-        state["source_content"] = {key: copy.deepcopy(msg[key]) for key in ("photo", "caption", "caption_entities", "has_media_spoiler") if key in msg}
         state["source_chat_id"] = cid
         state["source_message_id"] = mid
         state.setdefault("user_input_message_ids", []).append(mid)
@@ -969,21 +949,22 @@ def handle_callback(cq, tg, is_admin, admin_ids, answer=None):
         _dismiss_reply_keyboard(tg, uid, state)
         _render_destinations(tg, uid, state, settings)
         return True
-    if data == "ongoing:header":
+    if data in {"ongoing:template", "ongoing:header"}:
         _dismiss_reply_keyboard(tg, uid, state)
-        state.update({"flow": "config", "step": "header"})
-        _edit_or_send_panel(tg, uid, state, _panel_text("HEADER TEXT", [
-            "Send the text with its Telegram formatting. It will appear immediately below the photo and above the original caption.",
-            "The supplied post link will remain on the configured button.",
-        ]), [[{"text": "Remove header", "callback_data": "ongoing:header:remove", "style": "danger"}],
+        state.update({"flow": "config", "step": "template"})
+        _edit_or_send_panel(tg, uid, state,
+            "<b>CAPTION FORMAT</b>\n\nSend the full caption with your formatting. "
+            "Only values come from the source. Format the variables as you want them displayed.\n\n"
+            + "  ".join("<code>{ong_" + k + "}</code>" for k in ongoing_format.KEYS)
+            + "\n\nRemove format to copy the original caption.", [[{"text": "Remove format", "callback_data": "ongoing:template:remove", "style": "danger"}],
              [{"text": "Back", "callback_data": "ongoing:home"}]])
         return True
-    if data == "ongoing:header:remove":
-        settings["header"] = None
+    if data == "ongoing:template:remove":
+        settings["template"] = None
         if _save_settings(uid, settings):
             _render_home(tg, uid, state, settings)
         else:
-            _send_html_message(tg, uid, "Header could not be removed.")
+            _send_html_message(tg, uid, "Format could not be removed.")
         return True
     if data == "ongoing:button":
         _dismiss_reply_keyboard(tg, uid, state)

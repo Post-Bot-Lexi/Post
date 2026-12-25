@@ -17,9 +17,10 @@ from telethon.sessions import StringSession
 async def main():
     api_id_raw = os.environ.get("API_ID", "").strip()
     api_hash = os.environ.get("API_HASH", "").strip()
-    if not api_id_raw or not api_hash:
-        print("Set API_ID and API_HASH environment variables first.", file=sys.stderr)
-        raise SystemExit(2)
+    api_id_raw = api_id_raw or input("API ID from my.telegram.org/apps: ").strip()
+    api_hash = api_hash or getpass.getpass("API hash: ").strip()
+    if not api_hash:
+        raise SystemExit("API hash required.")
     try:
         api_id = int(api_id_raw)
     except ValueError:
@@ -32,7 +33,7 @@ async def main():
         if not await client.is_user_authorized():
             phone = input("Phone number (international format): ").strip()
             await client.send_code_request(phone)
-            code = input("Telegram login code: ").strip()
+            code = getpass.getpass("Telegram login code: ").strip()
             try:
                 await client.sign_in(phone=phone, code=code)
             except Exception as exc:

@@ -5,6 +5,8 @@ from core.mongo_storage import _MemoryCollection
 from features import auto
 
 
+from configured_installation import setUpModule
+
 class SequenceTests(unittest.TestCase):
     def setUp(self):
         self.jobs, self.items = _MemoryCollection(), _MemoryCollection()

@@ -260,10 +260,10 @@ class SettingsMenuTests(unittest.TestCase):
     def test_settings_page_lists_distinct_features_without_draft_subpage(self):
         rows = bot.settings_menu_rows()
         callbacks = [button.get("callback_data") for row in rows for button in row]
-        self.assertIn("post", callbacks)
-        self.assertIn("settings_feature:copy", callbacks)
-        self.assertIn("settings_feature:extract", callbacks)
-        self.assertIn("settings_feature:fake", callbacks)
+        self.assertIn("cfg:open:post", callbacks)
+        self.assertIn("cfg:open:copy", callbacks)
+        self.assertIn("cfg:open:extract", callbacks)
+        self.assertIn("cfg:open:fake", callbacks)
         self.assertNotIn("settings_feature:empty", callbacks)
         self.assertNotIn("settings_feature:replace", callbacks)
         self.assertNotIn("post_drafts", callbacks)
@@ -590,7 +590,7 @@ class PersistentPanelTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         text = edit.call_args.args[2]
         rows = edit.call_args.args[3]
-        self.assertIn("Fixed Destination / News Channel / Community Group", text)
+        self.assertIn("News Channel / Community Group", text)
         callbacks = [button.get("callback_data") for row in rows for button in row]
         self.assertIn("post_drafts", callbacks)
         tg.assert_not_called()
@@ -599,9 +599,9 @@ class PersistentPanelTests(unittest.TestCase):
         draft = {"targets": []}
         ok, message = bot._destination_add(draft, "channel", "-1001234567890", title="News Channel")
         self.assertTrue(ok, message)
-        self.assertEqual(draft["targets"][0]["id"], "-1003953020663")
-        self.assertEqual(draft["targets"][1]["title"], "News Channel")
-        self.assertEqual(bot._destination_display_label(draft), "Fixed Destination / News Channel")
+        self.assertEqual(draft["targets"][0]["id"], "-1001234567890")
+        self.assertEqual(draft["targets"][0]["title"], "News Channel")
+        self.assertEqual(bot._destination_display_label(draft), "News Channel")
 
     def test_destination_picker_error_clears_stale_picker_and_returns_to_destination_panel(self):
         uid = 12345
@@ -689,10 +689,9 @@ class PersistentPanelTests(unittest.TestCase):
         self.assertEqual(
             commands,
             [
-                "settings", "change", "anime", "auto", "auto_settings", "allpromo", "ongoing", "post", "edit",
-                "copy_messages", "fake_buttons", "caption", "extract", "font_changer",
-                "replace_links", "replace_media", "details", "export", "add_admin", "done", "cancel",
-                "start", "commands", "stop", "reset", "ong_settings",
+                "start", "post", "edit", "auto", "anime", "change", "ongoing",
+                "copy_messages", "caption", "fake_buttons", "extract", "replace_media",
+                "allpromo", "add_admin", "font_changer", "details", "commands", "reset", "stop", "done", "cancel",
             ],
         )
         self.assertNotIn("replace", commands)
@@ -930,9 +929,9 @@ class DraftDestinationPersistenceTests(unittest.TestCase):
 
         tg.assert_called_once_with("getChat", {"chat_id": "-1001234567890"})
         save.assert_called_once_with(draft)
-        self.assertEqual(draft["targets"][0]["id"], "-1003953020663")
-        self.assertEqual(draft["targets"][1]["title"], "News Channel")
-        self.assertEqual(draft["target_name"], "Fixed Destination")
+        self.assertEqual(draft["targets"][0]["id"], "-1001234567890")
+        self.assertEqual(draft["targets"][0]["title"], "News Channel")
+        self.assertEqual(draft["target_name"], "News Channel")
 
     def test_destination_removal_cleans_its_saved_name_from_draft(self):
         draft = {
@@ -943,18 +942,17 @@ class DraftDestinationPersistenceTests(unittest.TestCase):
             ],
         }
         targets = bot._destination_targets(draft)
-        self.assertEqual(len(targets), 3)
-        targets.pop(2)
+        self.assertEqual(len(targets), 2)
+        targets.pop(1)
         bot._destination_sync_legacy(draft, targets)
 
         self.assertEqual(
             draft["targets"],
             [
-                {"type": "channel", "id": "-1003953020663", "title": "Fixed Destination"},
                 {"type": "channel", "id": "-1001111111111", "title": "Keep"},
             ],
         )
-        self.assertEqual(draft["target_name"], "Fixed Destination")
+        self.assertEqual(draft["target_name"], "Keep")
 
 
 class DraftOpenDestinationRefreshTests(unittest.TestCase):
@@ -971,13 +969,13 @@ class DraftOpenDestinationRefreshTests(unittest.TestCase):
             patch.object(bot, "draft_save", return_value=True) as save,
         ):
             bot._destination_resolve_names(draft, refresh=True)
-            self.assertEqual(draft["targets"][1]["title"], "New Name")
+            self.assertEqual(draft["targets"][0]["title"], "New Name")
             bot._destination_resolve_names(draft, refresh=True)
 
         self.assertEqual(tg.call_count, 2)
         self.assertEqual(save.call_count, 2)
-        self.assertEqual(draft["target_name"], "Fixed Destination")
-        self.assertEqual(draft["targets"][1]["title"], "Newest Name")
+        self.assertEqual(draft["target_name"], "Newest Name")
+        self.assertEqual(draft["targets"][0]["title"], "Newest Name")
 
     def test_failed_open_refresh_keeps_last_saved_destination_name(self):
         draft = {
@@ -1147,29 +1145,18 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class FixedPostDestinationTests(unittest.TestCase):
-    def test_new_posts_have_immutable_fixed_default_destination(self):
-        draft = bot.new_draft(54323)
-        targets = bot._destination_targets(draft)
-        self.assertEqual(targets[0]["type"], "channel")
-        self.assertEqual(targets[0]["id"], "-1003953020663")
-        self.assertEqual(draft["target"], "-1003953020663")
-
-    def test_old_drafts_gain_fixed_destination_without_losing_existing_target(self):
-        draft = {
-            "targets": [{"type": "channel", "id": "-1004444444444", "title": "Extra"}],
-            "target": "-1004444444444",
-            "target_type": "chat",
-            "target_name": "Extra",
-        }
-        self.assertTrue(bot._ensure_fixed_post_destination(draft))
-        targets = bot._destination_targets(draft)
-        self.assertEqual([item["id"] for item in targets], ["-1003953020663", "-1004444444444"])
-
-    def test_fixed_destination_cannot_be_removed_by_destination_sync(self):
-        draft = bot.new_draft(54324)
-        bot._destination_sync_legacy(draft, [])
-        self.assertEqual([item["id"] for item in bot._destination_targets(draft)], ["-1003953020663"])
+class OptionalPostDestinationTests(unittest.TestCase):
+    def test_default_only_seeds_new_drafts_and_can_be_removed(self):
+        with patch.object(bot, "_POST_DEFAULT", ""):
+            self.assertEqual(bot._destination_targets(bot.new_draft(123)), [])
+        with patch.object(bot, "_POST_DEFAULT", "-1001234567890"):
+            draft = bot.new_draft(123)
+            self.assertEqual(bot._destination_targets(draft)[0]["id"], "-1001234567890")
+            bot._destination_sync_legacy(draft, [])
+            self.assertEqual(bot._destination_targets(draft), [])
+            old = {"targets": [{"type":"channel","id":"-1004444444444","title":"Extra"}]}
+            bot._normalize_post_destinations(old)
+            self.assertEqual([x["id"] for x in old["targets"]], ["-1004444444444"])
 
 
 class CanonicalCommandMenuTests(unittest.TestCase):

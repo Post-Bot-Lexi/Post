@@ -2,6 +2,8 @@ import unittest
 from features import auto
 
 
+from configured_installation import setUpModule
+
 class AutoMetadataTests(unittest.TestCase):
     def test_season_parser_accepts_small_caps_and_leading_zero(self):
         self.assertEqual(auto._season_number("➥ 𝐒ᴇᴀsᴏɴ: 01"), 1)

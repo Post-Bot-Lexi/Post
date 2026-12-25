@@ -245,7 +245,7 @@ def _queue_clear(uid):
     except Exception as exc:
         print(f"CHANGE QUEUE CLEAR ERROR uid={uid}: {exc}", flush=True)
         return False
-_FIXED_DESTINATIONS = (-1003953020663, -1004430375220)
+_FIXED_DESTINATIONS = tuple(int(x) for x in os.getenv("CHANGE_DESTINATION_IDS", "").split(",") if x.strip())
 API = "https://api.telegram.org/bot{}"
 _HTTP = requests.Session()
 _CHAT_ACTION_SETTER = None
@@ -1344,7 +1344,7 @@ def _begin_source_auto(tg, uid, state, incoming_mid=None):
         if not allowed:
             _cleanup(tg, uid, state, incoming_mid)
             _STATES.pop(uid, None)
-            tg("sendMessage", {"chat_id": uid, "text": "Fixed destination {} permission check failed: {}. Add the bot as an admin with Post Messages permission, then run /change again.".format(destination_id, reason)})
+            tg("sendMessage", {"chat_id": uid, "text": "Configured destination {} permission check failed: {}. Add the bot as an admin with Post Messages permission, then run /change again.".format(destination_id, reason)})
             return True
     state["step"] = "source_auto"
     state["source_message_ids"] = []
@@ -1543,6 +1543,10 @@ def _run_change_task_queue(uid, tg, is_admin, admin_ids):
 
 def _offer_change_queue_recovery(tg, uid, task, queue_count, active_task_id):
     task = dict(task or {})
+    routes = task.get("destination_ids") or _FIXED_DESTINATIONS
+    if not routes:
+        tg("sendMessage", {"chat_id": uid, "text": "Saved Change queue kept. Complete /change_settings before resuming."})
+        return False
     completed_report = bool(task.get("change_report_completed"))
     report_mid = int(task.get("change_report_message_id") or 0)
     blocked = bool(active_task_id and task.get("multiple_quality"))
@@ -1550,8 +1554,8 @@ def _offer_change_queue_recovery(tg, uid, task, queue_count, active_task_id):
         "step": "queue_confirm",
         "count": int(task.get("count") or 0),
         "bot_messages": [],
-        "destination_ids": list(_FIXED_DESTINATIONS),
-        "destination_id": _FIXED_DESTINATIONS[0],
+        "destination_ids": list(routes),
+        "destination_id": routes[0],
         "queue_mode": True,
         "queue_recovery_pending": True,
         "queue_recovery_blocked": blocked,
@@ -1634,6 +1638,9 @@ def handle_message(msg, tg, is_admin, admin_ids):
             print(f"CHANGE BLOCKED uid={uid} reason={reason}", flush=True)
             if chat.get("type") == "private" and cid:
                 tg("sendMessage", {"chat_id": cid, "text": "⛔ Only configured admins can use /change. Verify this Telegram ID in ADMIN_ID/ADMIN_IDS."})
+            return True
+        if not _FIXED_DESTINATIONS:
+            tg("sendMessage", {"chat_id": uid, "text": "Set processing destinations in /change_settings."})
             return True
         with _LOCK:
             if command == "/change" and uid in _TASK_QUEUE_RUNNING:
@@ -1768,6 +1775,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 state["count"] = 0
             if embedded_cover:
                 state["cover_id"] = embedded_cover
+                state["cover_is_photo"] = bool(msg.get("photo"))
             if state.get("caption") is not None and _quality_pattern().search(state["caption"]):
                 state["step"] = "quality_mode"
                 _cleanup(tg, uid, state, mid)
@@ -1997,14 +2005,15 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _delete(tg, cid, mid)
                 return True
             state["cover_id"] = cover_id
-            for destination_id in _FIXED_DESTINATIONS:
+            state["cover_is_photo"] = bool(msg.get("photo"))
+            for destination_id in state.get("destination_ids") or _FIXED_DESTINATIONS:
                 allowed, reason = _bot_admin_check(tg, destination_id, require_post=True)
                 if not allowed:
                     _cleanup(tg, uid, state, mid)
                     _STATES.pop(uid, None)
                     tg("sendMessage", {
                         "chat_id": uid,
-                        "text": "Fixed destination {} permission check failed: {}. Add the bot as an admin with Post Messages permission, then run /change again.".format(destination_id, reason),
+                        "text": "Configured destination {} permission check failed: {}. Add the bot as an admin with Post Messages permission, then run /change again.".format(destination_id, reason),
                     })
                     return True
             state["step"] = "source_auto"
@@ -2579,7 +2588,9 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 # Reusing a document file_id as a video is not accepted by every
                 # Telegram file path. If Telegram rejects it, download that source
                 # temporarily and upload it as a video. No permanent file storage.
-                if job.get("cover_id"):
+                if job.get("cover_id") and job.get("cover_is_photo"):
+                    payload["cover"] = job["cover_id"]
+                if job.get("cover_id") and not job.get("cover_is_photo"):
                     with tempfile.TemporaryDirectory(prefix="change-video-") as td:
                         cover_raw = os.path.join(td, "cover-input")
                         cover_jpg = os.path.join(td, "cover.jpg")

@@ -13,7 +13,7 @@
 import os
 import sys
 from ui import formatting as ui_format, preview as preview_ui
-from features import replace_media, widget
+from features import replace_media, widget, owner_settings
 import re
 import html as html_lib
 import base64
@@ -437,6 +437,11 @@ def tg(method, payload=None):
         ids = [mid] if method == "deleteMessage" else list(payload.get("message_ids") or [])
         if pending and pending["uid"] == cid:
             pending["deferred"].update(ids)
+            return {"ok": True, "result": True}
+        if (method == "deleteMessage" and getattr(TG_LOCAL, "feature_title", None) == "AUTO"
+                and mid and mid != panel_id and not getattr(TG_LOCAL, "admin_input_delete_worker", False)
+                and getattr(TG_LOCAL, "auto_input", None) == (cid, mid)):
+            _delete_admin_input_async(cid, mid)
             return {"ok": True, "result": True}
         if panel_id and panel_id in ids:
             ids = [n for n in ids if n != panel_id]
@@ -1673,7 +1678,7 @@ def send(chat_id, text, keyboard=None, **extra):
 # /caption: turn one Anime Catalog Format 1 input into three ordered channel posts.
 # This feature is deliberately self-contained and does not modify other workflows.
 # ---------------------------------------------------------------------------
-_CAPTION_DESTINATION = -1004409931910
+_CAPTION_DESTINATION = int(os.getenv("CAPTION_DESTINATION_ID") or 0)
 _CAPTION_DIVIDER = "──────────────────────"
 
 def _caption_html_escape(value):
@@ -1750,6 +1755,9 @@ def _caption_parse_input(raw):
     }, None
 
 def _caption_build_formats(parsed):
+    from features import auto_config
+    audio = _caption_html_escape(parsed.get("_caption_audio", auto_config.AUDIO))
+    branding = _caption_html_escape(parsed.get("_caption_branding", auto_config.BRANDING))
     title = _caption_html_escape(parsed["title"])
     quoted_title = f"<blockquote><b>‣ {title}</b></blockquote>"
     details = "\n".join(f"<b>{_caption_html_escape(line)}</b>" for line in parsed["fields"])
@@ -1778,8 +1786,8 @@ def _caption_build_formats(parsed):
         format2 = (
             f"<b>‣ {title}\n{_CAPTION_DIVIDER}\n• 𝐌ᴏᴠɪᴇ: {movie_title}\n"
             f"• 𝐃ᴜʀᴀᴛɪᴏɴ: {_caption_html_escape(duration_value)}\n"
-            f"• 𝐀ᴜᴅɪᴏ: Hindi #Official\n• 𝐐ᴜᴀʟɪᴛʏ: {{qualityD}}\n"
-            f"{_CAPTION_DIVIDER}\nPresented By @LexiAnime</b>"
+            f"• 𝐀ᴜᴅɪᴏ: {audio}\n• 𝐐ᴜᴀʟɪᴛʏ: {{qualityD}}\n"
+            f"{_CAPTION_DIVIDER}\nPresented By {branding}</b>"
         )
         return [format1, format2]
     season_line = f"➥ 𝐒ᴇᴀsᴏɴ: {parsed['season']}"
@@ -1788,14 +1796,14 @@ def _caption_build_formats(parsed):
         format1 += f"\n<blockquote expandable><b>{synopsis}</b></blockquote>"
     format2 = (
         f"<b>‣ {title}\n{_CAPTION_DIVIDER}\n{season_line}\n"
-        f"➥ 𝐄ᴘɪsᴏᴅᴇ: {{0count}}\n➥ 𝐀ᴜᴅɪᴏ: Hindi #Official\n"
-        f"➥ 𝐐ᴜᴀʟɪᴛʏ: {{qualityD}}\n{_CAPTION_DIVIDER}\n◉ Presented By: @LexiAnime</b>"
+        f"➥ 𝐄ᴘɪsᴏᴅᴇ: {{0count}}\n➥ 𝐀ᴜᴅɪᴏ: {audio}\n"
+        f"➥ 𝐐ᴜᴀʟɪᴛʏ: {{qualityD}}\n{_CAPTION_DIVIDER}\n◉ Presented By: {branding}</b>"
     )
     format3 = (
         f"{quoted_title}\n<b>{_CAPTION_DIVIDER}\n{season_line}\n"
-        f"➥ 𝐄ᴘɪsᴏᴅᴇ: {{0count}}\n➥ 𝐀ᴜᴅɪᴏ: Hindi #Official\n"
+        f"➥ 𝐄ᴘɪsᴏᴅᴇ: {{0count}}\n➥ 𝐀ᴜᴅɪᴏ: {audio}\n"
         f"➥ 𝐐ᴜᴀʟɪᴛʏ: 480p | 720p | 1080p\n{_CAPTION_DIVIDER}</b>\n"
-        f"<blockquote><b>◉ Presented By: @LexiAnime</b></blockquote>"
+        f"<blockquote><b>◉ Presented By: {branding}</b></blockquote>"
     )
     return [format1, format2, format3]
 
@@ -1814,10 +1822,10 @@ def _caption_build_episode_message(count_token="{0count}"):
 _CAPTION_FAKE_BUTTONS = {
     "inline_keyboard": [
         [
-            {"text": "480p [SD]", "url": "http://t.me/LexiAnime", "style": "danger", "_preserve_button_content": True},
-            {"text": "720p [HD]", "url": "http://t.me/LexiAnime", "style": "danger", "_preserve_button_content": True},
+            {"text": "480p [SD]", "url": os.getenv("QUALITY_BUTTON_URL", ""), "style": "danger", "_preserve_button_content": True},
+            {"text": "720p [HD]", "url": os.getenv("QUALITY_BUTTON_URL", ""), "style": "danger", "_preserve_button_content": True},
         ],
-        [{"text": "1080p [FHD]", "url": "http://t.me/LexiAnime", "style": "danger", "_preserve_button_content": True}],
+        [{"text": "1080p [FHD]", "url": os.getenv("QUALITY_BUTTON_URL", ""), "style": "danger", "_preserve_button_content": True}],
     ]
 }
 
@@ -2811,12 +2819,22 @@ def remove_user_access(actor_uid, uid):
         return False, "Permanent deletion failed."
 
 
+def nonuser_settings(uid, mid=None):
+    current, entities = _nonuser_message_payload()
+    text = _page_text("nonuser_message", **{"Current Message": _render_custom_entities_for_ui(current, entities)})
+    _prompt(uid, "admin", "nonuser", mid=mid)
+    rows = [[btn("Back", "root")]]
+    if mid:
+        return edit(uid, mid, text, rows)
+    return command_panel_send(uid, uid, text, rows)
+
+
 def users_menu(chat_id,mid=None):
     public=_public_mode()
     state="ON" if public else "OFF"
     rows=[[btn("➕ Add User","users_add")],[btn("🟢 Active Users","users_active")],[btn("🔴 Blocked Users","users_blocked")],[btn(f"Public • {state}","public_toggle")],[btn("Back","root")]]
     text=_page_text("users_menu")
-    return edit(chat_id,mid,text,rows) if mid else panel_send(_panel_uid_for_chat(chat_id) or 0,chat_id,text,rows)
+    return edit(chat_id,mid,text,rows) if mid else command_panel_send(chat_id,chat_id,text,rows)
 
 def users_add_menu(chat_id,mid=None):
     rows=[[btn("🆔 Add by Telegram ID","users_add_id")],[btn("Back","users")]]
@@ -2862,7 +2880,7 @@ DEFAULT_EMOJI_PACK_SLUG = "RestrictedEmoji"
 
 BUILTIN_EMOJI_PACKS = {
     DEFAULT_EMOJI_PACK_SLUG: {
-        "title": "Animated Emoji @lexxiowner",
+        "title": "Animated Emoji",
         "emojis": [],
         "builtin": True,
     },
@@ -2928,7 +2946,7 @@ def _emoji_pack_slug(value):
 EMOJI_PACK_INSTRUCTIONS = (
     "Iᴍᴘᴏʀᴛᴇᴅ ᴄᴜsᴛᴏᴍ Eᴍᴏᴊɪs ᴀʀᴇ ᴀᴠᴀɪʟᴀʙʟᴇ ғᴏʀ Pᴏsᴛ Tɪᴛʟᴇs, Bᴜᴛᴛᴏɴ Iᴄᴏɴs."
 )
-EMOJI_OWNER_LINE = "Nᴇᴡ Cᴜsᴛᴏᴍ Pʀᴇᴍɪᴜᴍ Eᴍᴏᴊɪs Kᴇ Lɪʏᴇ Cᴏɴᴛᴀᴄᴛ Kᴀʀᴇɴ: @lexxiowner"
+EMOJI_OWNER_LINE = ""
 
 def emoji_pack_detail(chat_id, mid, slug, pack, page=1):
     items = [item for item in (pack.get("emojis") or []) if isinstance(item, dict) and item.get("custom_emoji_id")]
@@ -2988,7 +3006,7 @@ def _clean_emoji_pack_title(value, slug=""):
     raw = re.sub(r"@[A-Za-z0-9_]{1,32}", "", raw)
     raw = re.sub(r"\s{2,}", " ", raw).strip(" -_•|:")
     base = raw or str(slug or "Emoji Pack")
-    return f"{base} @lexxiowner"
+    return f"{base}"
 
 def _emoji_pack_display_name(pack, slug):
     clean = _clean_emoji_pack_title((pack or {}).get("title"), slug)
@@ -2996,7 +3014,7 @@ def _emoji_pack_display_name(pack, slug):
 
 
 def _emoji_pack_display_html(pack, slug):
-    """First Premium Emoji + clean pack title + fixed owner suffix for messages."""
+    """First Premium Emoji and clean pack title."""
     items = (pack or {}).get("emojis") or []
     first = items[0] if items and isinstance(items[0], dict) else {}
     emoji_id = str(first.get("custom_emoji_id") or "")
@@ -3407,7 +3425,7 @@ def _drafts_load(uid):
                 item["created_at"] = row.get("created_at") or item.get("created_at")
                 item["updated_at"] = row.get("updated_at") or item.get("updated_at")
                 item["created_by"] = int(uid)
-                if _ensure_fixed_post_destination(item):
+                if _normalize_post_destinations(item):
                     draft_save(item)
                 drafts.append(item)
         return drafts
@@ -3438,10 +3456,10 @@ def new_draft(uid):
         "button_row_formats": [1],
         "button_row_explicit": [False],
         "button_format": None,
-        "targets": [copy.deepcopy(_FIXED_POST_DESTINATION)],
-        "target": _FIXED_POST_DESTINATION_ID,
-        "target_type": "chat",
-        "target_name": "Fixed Destination",
+        "targets": _post_defaults(),
+        "target": _POST_DEFAULT,
+        "target_type": "chat" if _POST_DEFAULT else "",
+        "target_name": "",
         "target_link": "",
         "created_by": int(uid),
         "created_at": time.time(),
@@ -3462,7 +3480,7 @@ def draft_load(pid, uid):
             value = copy.deepcopy(cached[1])
             if value:
                 value["created_by"] = int(uid)
-                if _ensure_fixed_post_destination(value):
+                if _normalize_post_destinations(value):
                     draft_save(value)
             return value
     if not supabase:
@@ -3496,7 +3514,7 @@ def draft_load(pid, uid):
         d["media_layout"] = "separate"
         _button_state_sync(d)
         d["post_style"]="normal"
-        if _ensure_fixed_post_destination(d):
+        if _normalize_post_destinations(d):
             draft_save(d)
         with CACHE_LOCK:
             DRAFT_CACHE[key] = (time.time(), copy.deepcopy(d))
@@ -3656,33 +3674,13 @@ def draft_delete(pid, uid):
 # ---------------------------------------------------------------------------
 def root_menu_rows(root_admin=True):
     """Single source of truth for /start and every feature's Back -> root."""
-    rows = [[btn("FONT", "font"), btn("POST", "post")]]
-    if root_admin:
-        rows.append([btn("SETTINGS", "settings")])
-
-    if root_admin:
-        rows.extend([
-            [btn("ACCESS", "users", emoji_key="5942877472163892475"), btn("NON-USER MESSAGE", "nonuser_message")],
-            [btn("COPY", "admin_feature:copy")],
-            [btn("EDIT POST", "admin_feature:edit"), btn("ANIME", "admin_feature:anime")],
-            [btn("CHANGE", "admin_feature:change"), btn("DRAFTS", "admin_feature:drafts")],
-            [btn("SCAN", "admin_feature:scan")],
-        ])
-    return rows
+    if not root_admin:
+        return [[btn("FONT", "font"), btn("POST", "post")]]
+    return owner_settings.rows(sys.modules[__name__])
 
 
 def settings_menu_rows():
-    """One entry per distinct feature; Drafts remains inside Post."""
-    return [
-        [btn("POST", "post"), btn("FONT", "font")],
-        [btn("ACCESS", "users"), btn("NON-USER MESSAGE", "nonuser_message")],
-        [btn("COPY", "settings_feature:copy"), btn("EXTRACT", "settings_feature:extract")],
-        [btn("CHANGE", "settings_feature:change"), btn("SCAN", "settings_feature:scan")],
-        [btn("EDIT POST", "settings_feature:edit"), btn("ANIME", "settings_feature:anime")],
-        [btn("FAKE", "settings_feature:fake"), btn("DETAILS", "settings_feature:details")],
-        [btn("EXPORT", "settings_feature:export"), btn("Auto Settings", "as:open")],
-        [btn("BACK", "root")],
-    ]
+    return owner_settings.rows(sys.modules[__name__], settings=True)
 
 
 def settings_menu(uid, chat_id, mid=None):
@@ -3958,8 +3956,6 @@ def _destination_resolve_names(d, refresh=False):
     targets=_destination_targets(d)
     changed=False
     for item in targets:
-        if item["type"]=="channel" and str(item["id"])==_FIXED_POST_DESTINATION_ID:
-            continue
         old_name=str(item.get("title") or "").strip()
         if old_name and not refresh:
             continue
@@ -4639,11 +4635,13 @@ def _resolve_post_target(target,target_type):
         return value if re.fullmatch(r"-100\d{5,20}",value) else None
     return None
 
-_FIXED_POST_DESTINATION_ID = "-1003953020663"
-_FIXED_POST_DESTINATION = {
-    "type": "channel", "id": _FIXED_POST_DESTINATION_ID,
-    "resolved": _FIXED_POST_DESTINATION_ID, "title": "Fixed Destination",
-}
+_POST_DEFAULT = os.getenv("POST_DESTINATION_ID", "").strip()
+
+
+def _post_defaults():
+    if not _POST_DEFAULT:
+        return []
+    return [{"type": "channel", "id": _POST_DEFAULT, "title": ""}]
 
 
 def _destination_targets(d):
@@ -4666,19 +4664,11 @@ def _destination_targets(d):
             out.append({"type":"user" if dtype=="user" else ("group" if dtype=="group" else "channel"),"id":target,"resolved":resolved,"title":title})
     if d.get("edit_target"):
         return []
-    extras = [item for item in out if not (item["type"] == "channel" and item["id"] == _FIXED_POST_DESTINATION_ID)]
-    return [_FIXED_POST_DESTINATION] + extras[:25]
+    return out[:26]  # Keep legacy drafts containing 26 destinations readable.
 
 
 def _destination_sync_legacy(d,targets):
-    if not d.get("edit_target"):
-        extras = [
-            item for item in (targets or [])
-            if not (str(item.get("type") or "") == "channel" and str(item.get("id") or "") == _FIXED_POST_DESTINATION_ID)
-        ]
-        targets = [_FIXED_POST_DESTINATION] + extras[:25]
-    else:
-        targets = []
+    targets = [] if d.get("edit_target") else list(targets or [])
     d["targets"]=[
         {"type":x["type"],"id":x["id"],**({"title":str(x.get("title") or "").strip()} if str(x.get("title") or "").strip() else {})}
         for x in targets[:26]
@@ -4693,7 +4683,7 @@ def _destination_sync_legacy(d,targets):
     d["target_link"]=""
 
 
-def _ensure_fixed_post_destination(d):
+def _normalize_post_destinations(d):
     if not isinstance(d, dict) or d.get("edit_target"):
         return False
     before = (copy.deepcopy(d.get("targets")), d.get("target"), d.get("target_type"), d.get("target_name"))
@@ -4709,7 +4699,7 @@ def _destination_add(d,dtype,target,title=None):
     if not resolved:return False,"Telegram returned an invalid destination ID."
     targets=_destination_targets(d)
     if any(x["type"]==base_type and x["id"]==target for x in targets):return False,"This destination is already added."
-    if len(targets)>=26:return False,"A Post can have at most 25 destinations."
+    if len(targets)>=25:return False,"A Post can have at most 25 destinations."
     targets.append({"type":base_type,"id":target,"resolved":resolved,"title":str(title or "").strip()})
     _destination_sync_legacy(d,targets); d["updated_at"]=time.time()
     return True,"Destination added."
@@ -4890,8 +4880,6 @@ def destination_menu(chat_id,mid,d,show_picker=True,notice=""):
     # The chat panel contains only added destinations/removal actions.
     rows=[]
     for index,item in enumerate(targets):
-        if item["type"]=="channel" and str(item["id"])==_FIXED_POST_DESTINATION_ID:
-            continue
         rows.append([btn(f"Remove • {_destination_display_name({'target_type':'user' if item['type']=='user' else 'chat','target':item['id'],'target_name':item.get('title') or ''})}",f"p_dest_remove:{d['id']}:{index}")])
     result=edit(chat_id,mid,text,rows)
     if not show_picker:
@@ -4947,7 +4935,7 @@ def _start_destination_picker(uid,cid,pid,dtype,panel_mid):
     if dtype not in {"channel","group","user"}: return False
     d=draft_load(str(pid),uid)
     if not d: return False
-    if len(_destination_targets(d))>=26:
+    if len(_destination_targets(d))>=25:
         send(cid,"This Post already has 25 destinations. Remove one before adding another.")
         return False
     request_id=int(time.time()*1000)%2000000000
@@ -6831,9 +6819,21 @@ def callback(cq):
     old = getattr(TG_LOCAL, "private_uid", None)
     TG_LOCAL.private_uid = uid
     try:
-        if is_admin(uid) and _auto_feature and (data.startswith(("admin_feature:", "settings_feature:"))
-                or data in {"as:open", "post", "font", "users", "nonuser_message"}):
-            _auto_feature.clear_saved(tg, uid)
+        if data.startswith("cfg:") or data == "as:open":
+            if not is_admin(uid) or chat.get("type") != "private":
+                return
+            if data.startswith("cfg:open:") or data == "as:open":
+                _cancel_user_feature_workflows(uid, cid)
+            try:
+                if data == "as:open":
+                    return owner_settings.show(sys.modules[__name__], uid, "auto", mid)
+                return owner_settings.callback(sys.modules[__name__], uid, mid, data)
+            except Exception as exc:
+                print("SETTINGS ERROR", type(exc).__name__, flush=True)
+                return send(uid, "Could not open settings. Check storage and retry.")
+        if is_admin(uid) and (data.startswith("settings_feature:")
+                or data in {"post", "font", "users", "nonuser_message", "admin_feature:drafts"}):
+            _cancel_user_feature_workflows(uid, cid)
         if data.startswith("as:"):
             from features import auto_settings
             return auto_settings.callback(sys.modules[__name__], cq)
@@ -7035,21 +7035,7 @@ def _callback_impl(cq):
         settings_menu(uid, cid, mid)
         return
     if data.startswith("settings_feature:"):
-        feature_key = data.split(":", 1)[1].strip().lower()
-        direct_settings_callbacks = {
-            "post": "post", "font": "font", "alarms": "alarms",
-            "access": "users", "nonuser_message": "nonuser_message",
-        }
-        if feature_key in direct_settings_callbacks:
-            data = direct_settings_callbacks[feature_key]
-        elif feature_key == "export":
-            if is_admin(uid):
-                _export_database_data(uid, cid)
-            else:
-                answer(cq.get("id"), "Not authorized.", True)
-            return
-        else:
-            data = "admin_feature:" + feature_key
+        return settings_menu(uid, cid, mid)
     if data.startswith("admin_feature:"):
         # Starting another menu feature supersedes the one-shot /fake batch too.
         if _fake_feature:
@@ -7064,59 +7050,14 @@ def _callback_impl(cq):
         if feature_name != "details" and _session(uid).get("flow") == "details":
             _clear_session(uid)
             _dismiss_native_reply_keyboard(cid)
-        command_for_feature = {
-            "copy": "/copy_messages",
-            "extract": "/extract",
-            "anime": "/anime",
-            "change": "/change",
-            "scan": "/replace_links",
-            "fake": "/fake_buttons",
-        }.get(feature_name)
         if feature_name == "drafts":
             drafts_menu(cid, mid, uid)
             return
-        if feature_name == "edit":
-            _open_edit(uid, cid, mid)
+        if feature_name not in owner_settings.FEATURES or cid != uid:
             return
-        if feature_name == "details":
-
-            _set_session(uid, {"flow": "details", "step": "select"})
-            tg("sendMessage", {"chat_id": cid, "text": "Choose a type, then select a Telegram user, bot, channel or group.", "reply_markup": _details_keyboard()})
-            return
-        if not command_for_feature:
-            return
-        # Keep the active panel message ID and edit it in place. Feature-specific
-        # prompts are transient; the root panel is not replaced by a callback.
-        _clear_session(uid)
-        if command_for_feature in {"/change", "/anime", "/copy_messages"}:
-            TG_LOCAL.menu_task_mid = mid
-        fake_message = {
-            "message_id": 0,
-            "date": int(time.time()),
-            "chat": {"id": int(cid), "type": "private"},
-            "from": {"id": int(uid), "is_bot": False},
-            "text": command_for_feature,
-        }
-        handled = False
-        try:
-            if feature_name in {"forward", "copy"} and _forward_feature:
-                handled = bool(_feature_panel_call(_forward_feature, "handle_message", fake_message, tg, is_admin, ADMIN_IDS))
-            elif feature_name == "extract" and _extract_feature:
-                handled = bool(_feature_panel_call(_extract_feature, "handle_message", fake_message, tg, is_admin, ADMIN_IDS))
-            elif feature_name == "fake" and _fake_feature:
-                handled = bool(_feature_panel_call(_fake_feature, "handle_message", fake_message, tg, is_admin, ADMIN_IDS))
-            elif feature_name == "anime" and _anime_feature:
-                handled = bool(_feature_panel_call(_anime_feature, "handle_message", fake_message, tg, is_admin, ADMIN_IDS))
-            elif feature_name == "change" and _change_feature:
-                handled = bool(_feature_panel_call(_change_feature, "handle_message", fake_message, tg, is_admin, ADMIN_IDS))
-            elif feature_name == "scan" and _scan_feature:
-                handled = bool(_feature_panel_call(_scan_feature, "handle_message", fake_message, tg, is_admin, ADMIN_IDS))
-        except Exception as feature_exc:
-            print(f"ADMIN FEATURE BUTTON ERROR feature={feature_name} uid={uid}: {feature_exc}", flush=True)
-            traceback.print_exc()
-        if not handled:
-            panel_send(uid, cid, f"{feature_name.upper()} feature could not be started. Use /{feature_name} or check the service logs.", [[btn("Back", "root")]])
-        return
+        TG_LOCAL.menu_task_mid = mid
+        return process_message({"message_id": 0, "chat": {"id": uid, "type": "private"},
+                                "from": {"id": uid}, "text": "/" + owner_settings.FEATURES[feature_name][0]})
     # Stay on the same preview across every Builder subpage.
     if data in {"root", "post", "post_drafts", "font", "post_new", "post_import"}:
         _builder_preview_clear(uid)
@@ -7171,14 +7112,7 @@ def _callback_impl(cq):
     if data == "nonuser_message":
         if not is_admin(uid):
             return
-        current,_current_entities=_nonuser_message_payload()
-        _prompt(uid, "admin", "nonuser", mid=mid)
-        edit(
-            cid, mid,
-            _page_text("nonuser_message", **{"Current Message":_render_custom_entities_for_ui(current,_current_entities)}),
-            [[btn("Back", "root")]],
-        )
-        return
+        return nonuser_settings(uid, mid)
     if data == "emoji_packs" or data == "emoji_pack_add" or data.startswith(("emoji_pack:", "emoji_pack_view:", "emoji_pack_remove:", "emoji_pack_remove_confirm:", "emoji_pack_noop:")):
         emoji_packs_menu(cid, mid); return
 
@@ -7730,8 +7664,6 @@ def _callback_impl(cq):
             except Exception:return
             targets=_destination_targets(d)
             if not 0<=index<len(targets):return destination_menu(cid,mid,d)
-            if targets[index]["type"]=="channel" and str(targets[index]["id"])==_FIXED_POST_DESTINATION_ID:
-                return destination_menu(cid,mid,d)
             targets.pop(index); _destination_sync_legacy(d,targets); d["updated_at"]=time.time()
             if draft_save(d):destination_menu(cid,mid,d)
             else:edit(cid,mid,"<b><u>SAVE FAILED</u></b>\n\n<i>The destination list was not changed.</i>",[[btn("Back",f"p_dest:{pid}")]])
@@ -8027,6 +7959,10 @@ if _scan_feature:
         print(f"SCAN FEATURE STORAGE/RETRY SETUP ERROR: {_scan_keyboard_error}", flush=True)
 
 
+if supabase:
+    owner_settings.configure(sys.modules[__name__], supabase.raw_db)
+
+
 def _cancel_user_feature_workflows(uid, chat_id=None, notify=False, skip_auto=False, explicit=False):
     """Clear every feature's transient state before a different command starts."""
     uid = int(uid or 0)
@@ -8134,15 +8070,44 @@ def process_message(msg):
             # Source messages still needed by copyMessage stay with their owning workflow.
             _track_transient(uid, mid)
         editor = _session(uid) if not command else {}
-        if command in {"/auto_settings", "/done"} and is_admin(uid) and _auto_feature:
-            _auto_feature.clear_saved(tg, uid)
-        if command == "/auto_settings" or (editor.get("flow") == "auto_settings" and editor.get("waiting")):
-            from features import auto_settings
-            return auto_settings.message(sys.modules[__name__], msg, command)
+        ui = sys.modules[__name__]
+        if not is_admin(uid) and editor.get("flow") in {"password", "installation", "auto_settings"}:
+            _clear_session(uid)
+            return
+        if is_admin(uid):
+            if command in owner_settings.PROTECTED:
+                _cancel_user_feature_workflows(uid, uid)
+                return owner_settings.challenge(ui, uid, command)
+            if not command and editor.get("flow") == "password":
+                return owner_settings.unlock(ui, uid, editor, msg)
+            if not command and editor.get("flow") == "installation":
+                return owner_settings.receive(ui, uid, editor, msg)
+            if command in owner_settings.SETTINGS:
+                _cancel_user_feature_workflows(uid, uid)
+                try:
+                    return owner_settings.show(ui, uid, owner_settings.SETTINGS[command])
+                except Exception as exc:
+                    print("SETTINGS OPEN ERROR", type(exc).__name__, flush=True)
+                    return send(uid, "Could not load settings. Check MongoDB and retry.")
+            if editor.get("flow") == "auto_settings" and editor.get("waiting"):
+                from features import auto_settings
+                return auto_settings.message(ui, msg, command)
         if not command and is_admin(uid) and _session(uid).get("flow") == "widget":
             return _send_widget(uid, msg)
         if not command and is_admin(uid) and replace_media.receive(sys.modules[__name__], uid, msg):
             return
+        if not command and _auto_feature and uid in _auto_feature._STATES and is_admin(uid):
+            TG_LOCAL.auto_input = (uid, mid)
+            try:
+                if _feature_panel_call(_auto_feature, "handle_message", msg, tg, is_admin, ADMIN_IDS):
+                    return
+            except _ProcessCancelled:
+                raise
+            except Exception as exc:
+                print("AUTO INPUT ERROR", type(exc).__name__, flush=True)
+                return send(uid, "Could not confirm this input. Reopen /auto to check the saved step.")
+            finally:
+                TG_LOCAL.auto_input = None
         return _process_message_impl(msg)
     finally:
         TG_LOCAL.opening_feature = False
@@ -8201,6 +8166,8 @@ def _process_message_impl(msg):
     is_slash_command = incoming_text.startswith("/") and not _forwarded(msg)
     incoming_command = incoming_text.split(maxsplit=1)[0].split("@", 1)[0].lower() if is_slash_command else ""
     core_panel_commands = {"/start", "/commands", "/settings", "/post", "/font_changer", "/edit", "/alarms", "/reminders", "/export"}
+    if incoming_command in owner_settings.PROTECTED:
+        return
     current_state = _session(uid)
     if is_private_admin_input and is_slash_command:
         if cid in PICKER_ANCHORS and incoming_command != "/done":
@@ -8222,6 +8189,18 @@ def _process_message_impl(msg):
             )
             current_state = {}
     if is_private_admin_input:
+        key = owner_settings.COMMANDS.get(incoming_command)
+        if key:
+            ui = sys.modules[__name__]
+            try:
+                recovering = key == "auto" and _auto_feature._load_job(uid)
+                if not recovering and owner_settings.missing(ui, key):
+                    return owner_settings.show(ui, uid, key, notice="Complete setup, then reopen this feature.")
+                if not recovering and key in {"auto", "add_admin", "anime"} and not owner_settings.mt_ready():
+                    return owner_settings.show(ui, uid, "mtproto")
+            except Exception as exc:
+                print("FEATURE SETUP ERROR", type(exc).__name__, flush=True)
+                return send(uid, "Could not read setup. Check MongoDB and reopen settings.")
         if incoming_command == "/replace_media":
             replace_media.start(sys.modules[__name__], uid)
             return
@@ -8290,16 +8269,15 @@ def _process_message_impl(msg):
             if incoming_command == "/fake_buttons":
                 send(cid, "Could not start /fake_buttons. Please check the service logs.")
 
-    if _scan_feature and not (is_slash_command and incoming_command in core_panel_commands):
+    if (_scan_feature and not (is_slash_command and incoming_command in core_panel_commands)
+            and not incoming_text.lower().startswith("/replace_links")):
         try:
             if _feature_panel_call(_scan_feature, "handle_message", msg, tg, is_admin, ADMIN_IDS):
                 return
         except Exception as scan_exc:
             print(f"SCAN FEATURE ERROR uid={uid}: {scan_exc}", flush=True)
             traceback.print_exc()
-            if incoming_command == "/replace_links":
-                send(cid, "Could not start /replace_links. The error was logged; please try again.")
-                return
+            return
     if incoming_command == "/details":
         if str((msg.get("chat") or {}).get("type") or "") != "private" or not is_admin(uid):
             send(cid, "Use /details in the bot's private chat as an authorized admin.")
@@ -8766,11 +8744,6 @@ def _process_message_impl(msg):
             command_panel_send(uid,cid,_page_text("font_menu",**{"Font Count":len(FONT_STYLES)}),_font_keyboard(1))
         elif command in {"/alarms", "/reminders"}:
             tg("sendMessage", {"chat_id": cid, "text": "Alarms and reminders have been removed."})
-        elif command == "/export":
-            if is_admin(uid):
-                _export_database_data(uid, cid)
-            else:
-                tg("sendMessage", {"chat_id": cid, "text": "Only an administrator can use this command."})
         return
     session=_session(uid)
     if not session or not session.get("flow") or not session.get("step"): return
@@ -9622,37 +9595,32 @@ async def _aiogram_callback_handler(callback_query: AiogramCallbackQuery, bot: A
 
 
 BOT_COMMANDS = [
-    # Canonical command names; handlers and feature modules use these same names.
-    ("settings", "Open the Bot settings"),
-    ("change", "Change captions and video covers"),
-    ("anime", "Repeated posts and updated links"),
-    ("auto", "Process and publish episodes automatically"),
-    ("auto_settings", "Manage automatic publishing settings"),
-    ("allpromo", "Broadcast to selected destinations"),
-    ("ongoing", "Publish a post with a changing button link"),
+    ("start", "Hᴇʟʟᴏ Wᴏʀʟᴅ ✨"),
     ("post", "Create multiple types of posts"),
-    ("edit", "Edit Messages in place"),
+    ("edit", "Edit messages in place"),
+    ("auto", "Process and publish episodes automatically"),
+    ("anime", "Repeated posts and updated links"),
+    ("change", "Change captions and video covers"),
+    ("ongoing", "Publish a post with a changing button link"),
     ("copy_messages", "Copy messages to selected chats"),
-    ("fake_buttons", "Add Fake Quality Buttons"),
     ("caption", "Generate and send three caption formats"),
+    ("fake_buttons", "Add Fake Quality Buttons"),
     ("extract", "Messages with selected skips"),
-    ("font_changer", "Font Changer"),
-    ("replace_links", "Replace usernames in links"),
     ("replace_media", "Replace media on forwarded channel posts"),
-    ("details", "Get Telegram I'D of Users, Bots And Chats"),
-    ("export", "Export drafts and reminders as JSON"),
+    ("allpromo", "Broadcast to selected destinations"),
     ("add_admin", "Promote selected users in a channel or group"),
+    ("font_changer", "Font Changer"),
+    ("details", "Get Telegram IDs of users, bots and chats"),
+    ("commands", "Open the main menu"),
+    ("reset", "Reset the current process"),
+    ("stop", "Stop the active process"),
     ("done", "Finish the current selection"),
     ("cancel", "Cancel the active process"),
-    ("start", "Open the main menu"),
-    ("commands", "Open the main menu"),
-    ("stop", "Stop the active process"),
-    ("reset", "Reset the current process"),
-    ("ong_settings", "Configure ongoing header, destinations and button"),
 ]
 
 
-OWNER_COMMANDS = frozenset("/" + name for name, _ in BOT_COMMANDS)
+OWNER_COMMANDS = frozenset({"/" + name for name, _ in BOT_COMMANDS} | {"/settings"}
+                           | set(owner_settings.SETTINGS) | owner_settings.PROTECTED)
 _COMMAND_SCOPE_USERS = {}
 
 async def _register_user_command_scope(uid, allowed=True):
@@ -9662,7 +9630,7 @@ async def _register_user_command_scope(uid, allowed=True):
         return
     try:
         if allowed:
-            commands = [BotCommand(command=command, description=_fontpost_small_caps(description)) for command, description in BOT_COMMANDS]
+            commands = [BotCommand(command=command, description=description if command == "start" else _fontpost_small_caps(description)) for command, description in BOT_COMMANDS]
         else:
             commands = [BotCommand(command="start", description="Hᴇʟʟᴏ Wᴏʀʟᴅ ✨")]
         await _AIROGRAM_BOT.set_my_commands(commands, scope=BotCommandScopeChat(chat_id=uid))

@@ -20,6 +20,8 @@ from features import (
 from test_private_ui import ChatHarness
 
 
+from configured_installation import setUpModule
+
 class SettingsStore(TestCase):
     def setUp(self):
         self.db = _MemoryCollection()
@@ -53,6 +55,16 @@ class SettingsStore(TestCase):
         self.assertEqual(auto._episode_display("Episode’- 007 S¹", 7), "007")
         self.assertIsNone(auto._episode_number("Episode'- 2 S¹ / Episode 3"))
         self.assertIsNone(auto._episode_number("Episode'- S¹ 720p"))
+
+    def test_intake_projection_omits_history_without_mutating_saved_policy(self):
+        doc = cfg.load(self.db)
+        cfg.save(self.db, 12, 0, doc["settings"])
+        live = cfg.load(self.db)
+        mock = Mock()
+        mock.find_one.return_value = {k:v for k,v in live.items() if k != "history"}
+        self.assertEqual(cfg.load(mock, snapshot=True)["settings"], live["settings"])
+        mock.find_one.assert_called_once_with({"_id":"auto"}, {"history":0})
+        self.assertTrue(cfg.load(self.db)["history"])
 
     def test_defaults_and_reopen(self):
         self.assertEqual(self.base["processing"], list(reversed(change._FIXED_DESTINATIONS)))
@@ -295,9 +307,12 @@ class SettingsUI(ChatHarness):
         self.open_field("Processing", "scan_workers")
         self.press("input:edit")
         total = len(self.calls)
+        # Telegram can deliver this old callback after the session has been cleared.
+        state = self.state()
+        reset = next(k for k, action in state["actions"].items() if action == "reset")
         with patch.object(bot, "ADMIN_IDS", set()):
             self.message(500, text="2")
-            self.press("reset")
+            self.tap(state["mid"], reset)
             self.message(501, text="/auto_settings")
         self.assertEqual(len(self.calls), total)
         self.assertEqual(cfg.load(auto._SETTINGS)["revision"], 0)
