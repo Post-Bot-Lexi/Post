@@ -2073,7 +2073,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             doc = policy.load(_SETTINGS, snapshot=True)
             cfg = copy.deepcopy(doc["settings"])
             if not doc["revision"]:
-                policy.validate(cfg)
+                policy.validate(cfg, saved=doc["settings"])
             # Queue only an immutable policy snapshot on the input path.
             job["configuration"] = {"change_destinations": list(cfg["processing"]),
                                     "anime_destinations": list(cfg["delivery"])}

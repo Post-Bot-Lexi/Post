@@ -1685,74 +1685,9 @@ def _caption_html_escape(value):
     return html_lib.escape(str(value or ""), quote=False)
 
 def _caption_parse_input(raw):
-    lines = str(raw or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    # Separators are optional: Telegram copy/paste may omit or convert them.
-    divider_re = re.compile(r"^[\s\u2500-\u257f\u2580-\u259f\-_=~.\u2015\u2014]+$")
-    divider_indices = [i for i, line in enumerate(lines) if line.strip() and divider_re.fullmatch(line.strip())]
-    nonempty = [i for i, line in enumerate(lines) if line.strip()]
-    if not nonempty:
-        return None, "Please send the caption text."
-    if len(divider_indices) >= 2:
-        first, second = divider_indices[:2]
-        title = "\n".join(lines[:first]).strip()
-        field_lines = [line.rstrip() for line in lines[first + 1:second] if line.strip()]
-        synopsis = "\n".join(lines[second + 1:]).strip()
-    else:
-        # Fallback layout: title first, labeled detail lines next, synopsis last.
-        title_index = nonempty[0]
-        title = lines[title_index].strip()
-        title = re.sub(r"^\s*[‣▸▶➤•]*\s*", "", title, count=1).strip()
-        remaining = [line.rstrip() for line in lines[title_index + 1:] if line.strip() and not divider_re.fullmatch(line.strip())]
-        field_pattern = re.compile(r"^\s*[•*▪‣▸➤-]?\s*[^:：]{1,48}\s*[:：]", re.I)
-        split_at = next((i for i, line in enumerate(remaining) if not field_pattern.match(line)), len(remaining))
-        field_lines = remaining[:split_at]
-        synopsis = "\n".join(remaining[split_at:]).strip()
-    title = re.sub(r"^\s*[‣▸▶➤•]*\s*", "", title, count=1).strip()
-    if not title or not field_lines:
-        return None, "Anime title and details are required. Please keep the title and labeled detail lines."
-    small_caps = str.maketrans({
-        "ᴍ":"m", "ᴏ":"o", "ᴠ":"v", "ɪ":"i", "ᴇ":"e", "ᴀ":"a",
-        "ᴜ":"u", "ᴛ":"t", "ɴ":"n", "ᴘ":"p", "ʟ":"l", "ᴄ":"c",
-        "ʜ":"h", "ʀ":"r", "ᴅ":"d", "ʙ":"b", "ғ":"f", "ɢ":"g",
-        "ʏ":"y", "ᴡ":"w", "ᴋ":"k", "ᴊ":"j", "ᴢ":"z",
-    })
-    season_value = ""
-    season_display = ""
-    episode_value = ""
-    is_movie = False
-    for line in field_lines:
-        normalized = line.translate(small_caps)
-        try:
-            import unicodedata
-            normalized = unicodedata.normalize("NFKC", normalized)
-        except Exception:
-            pass
-        normalized = normalized.strip().lstrip("•*▪‣▸➤-").strip()
-        low = normalized.casefold()
-        season_match = re.search(r"\bseason(?:\s*(?:number|no\.?))?\s*[:：#\-]?\s*([\d\s&+,-]+)", low)
-        movie_match = re.search(r"\bmovie\s*[:：#\-]?\s*(.+)$", normalized, re.I)
-        episode_match = re.search(r"\b(?:total\s*)?episodes?(?:\s*(?:count|number|no\.?))?\s*[:：#\-]?\s*(\d+)", low)
-        if movie_match:
-            movie_value = movie_match.group(1).strip()
-            is_movie, season_value = True, movie_value
-            season_display = movie_value
-        elif season_match:
-            season_value = re.sub(r"\s+", "", season_match.group(1)).strip("&+,-")
-            display_match = re.search(r"(?i)season(?:\s*(?:number|no\.?))?\s*[:：#\-]?\s*([\d\s&+,-]+)", normalized)
-            season_display = re.sub(r"\s+", "", display_match.group(1)).strip("&+,-") if display_match else season_value
-        if episode_match:
-            episode_value = episode_match.group(1)
-    if not season_value:
-        return None, "Season or Movie number was not found. Please include a Season: 03 or Movie: 01 field."
-    if not episode_value:
-        return None, "Episode count was not found. Please include Episodes: 25 (or 01 for a movie)."
-    if is_movie:
-        episode_value = "01"
-    return {
-        "title": title, "fields": field_lines, "synopsis": synopsis,
-        "season": season_value, "season_display": season_display or season_value, "episodes": episode_value, "is_movie": is_movie,
-        "label": "Movie" if is_movie else "Season",
-    }, None
+    from features.caption_details import parse
+    return parse(raw)
+
 
 def _caption_build_formats(parsed):
     from features import auto_config
@@ -1768,17 +1703,14 @@ def _caption_build_formats(parsed):
         movie_title = _caption_html_escape(parsed["season_display"])
         movie_fields = []
         duration_value = ""
+        from features.caption_details import field
         for line in parsed["fields"]:
-            norm = line.translate(str.maketrans({"ᴍ":"m","ᴏ":"o","ᴠ":"v","ɪ":"i","ᴇ":"e","ᴀ":"a","ᴜ":"u","ᴛ":"t","ɴ":"n","ᴘ":"p","ʟ":"l","ᴄ":"c","ʜ":"h","ʀ":"r","ᴅ":"d","ʙ":"b","ғ":"f","ɢ":"g","ʏ":"y","ᴡ":"w","ᴋ":"k","ᴊ":"j","ᴢ":"z"})).lower()
-            norm = re.sub(r"^\s*[•*▪‣▸➤-]\s*", "", norm)
-            if norm.startswith("movie:"):
+            key, value = field(line)
+            if key == "movie":
                 movie_fields.append(f"<b>• 𝐌ᴏᴠɪᴇ: {movie_title}</b>")
-            elif norm.startswith("episodes:"):
-                continue
-            elif norm.startswith("duration:"):
-                duration_value = line.split(":", 1)[1].strip()
-                movie_fields.append(f"<b>{_caption_html_escape(line)}</b>")
-            else:
+            elif key != "episodes":
+                if key == "duration":
+                    duration_value = value
                 movie_fields.append(f"<b>{_caption_html_escape(line)}</b>")
         format1 = f"{quoted_title}\n{_CAPTION_DIVIDER}\n" + "\n".join(movie_fields) + f"\n{_CAPTION_DIVIDER}"
         if synopsis:
@@ -1857,18 +1789,22 @@ def _caption_deliver(chat_id, parsed, media):
     # Telegram photo captions are limited to 1024 characters. Preserve the full
     # synopsis by splitting it into a continuation message if Format 1 exceeds
     # that limit, while still attaching the source photo to each of the 3 formats.
-    if is_photo and len(formats[0]) > limit:
+    def _visible_len(value):
+        plain = re.sub(r"<[^>]+>", "", value)
+        return len(html_lib.unescape(plain))
+    if is_photo and _visible_len(formats[0]) > limit:
         synopsis_match = re.search(r"\n<blockquote expandable><b>(.*?)</b></blockquote>$", formats[0], re.S)
         if synopsis_match:
             continuation = "<blockquote expandable><b>" + synopsis_match.group(1) + "</b></blockquote>"
             formats[0] = formats[0][:synopsis_match.start()]
-        if len(formats[0]) > limit:
-            return False, "Format 1 details exceed Telegram's 1024-character photo-caption limit. Please shorten the details; nothing was sent."
-    def _visible_len(value):
-        plain = re.sub(r"<[^>]+>", "", str(value))
-        return len(html_lib.unescape(plain))
     if any(_visible_len(text) > limit for text in formats):
         return False, f"A format exceeds Telegram's {limit}-character limit after formatting. Nothing was sent."
+    if continuation and _visible_len(continuation) > 4096:
+        return False, "Synopsis exceeds Telegram's text limit. Please shorten it and retry."
+    starter = _caption_tg_retry("sendMessage", {"chat_id": _CAPTION_DESTINATION,
+                                "text": _caption_build_season_message(parsed), "parse_mode": "HTML"})
+    if not starter.get("ok"):
+        return False, "Season or movie heading could not be confirmed. Check the destination before retrying."
     for index, text in enumerate(formats, 1):
         payload = {"chat_id": _CAPTION_DESTINATION, "parse_mode": "HTML"}
         if (index == 1 and parsed["is_movie"]) or index == 3:
@@ -1924,7 +1860,7 @@ def _caption_feature_handle(msg, uid, chat_id):
     command = incoming.split(maxsplit=1)[0].split("@", 1)[0].lower() if incoming.startswith("/") else ""
     if command == "/caption":
         _set_session(uid, {"flow": "caption", "step": "input"})
-        tg("sendMessage", {"chat_id": chat_id, "text": "Send each Format 1 message separately (text or photo with caption). I will immediately deliver its three formats in order, then wait for the next message. No confirmation is needed. Use /cancel to stop."})
+        tg("sendMessage", {"chat_id": chat_id, "text": "Send Season Details as text or a photo caption. Include the title, season and episode count, or a Movie field. Fonts, field order and dividers can vary. Valid posts are delivered immediately. Use /cancel to stop."})
         return True
     state = _session(uid)
     if state.get("flow") != "caption" or state.get("step") != "input":
@@ -1944,7 +1880,6 @@ def _caption_feature_handle(msg, uid, chat_id):
     if media and media.get("type") != "photo":
         send(chat_id, "Only a photo attachment is supported for this caption workflow. Please resend as an image.")
         return True
-    _caption_tg_retry("sendMessage", {"chat_id": _CAPTION_DESTINATION, "text": _caption_build_season_message(parsed), "parse_mode": "HTML"})
     try:
         ok, result_text = _caption_deliver(chat_id, parsed, media)
     except Exception as caption_delivery_exc:

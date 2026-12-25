@@ -76,9 +76,13 @@ def defaults():
     }
 
 
+class SettingsError(ValueError):
+    """A validation message safe to show in the owner's settings panel."""
+
+
 def require(condition, message):
     if not condition:
-        raise ValueError(message)
+        raise SettingsError(message)
 
 
 def string(value, limit, empty=False):
@@ -224,7 +228,7 @@ def validate_template(key, template):
                 require(re.fullmatch(r"\d{1,24}", button["icon_custom_emoji_id"]), "Invalid button icon.")
 
 
-def validate(cfg, *, allow_empty_destination=False):
+def validate(cfg, *, allow_empty_destination=False, saved=None):
     base = defaults()
     require(type(cfg) is dict and set(cfg) == set(base), "Unknown or missing configuration fields.")
     encoded = json.dumps(cfg, ensure_ascii=False, allow_nan=False)
@@ -287,7 +291,8 @@ def validate(cfg, *, allow_empty_destination=False):
         return sources & final, sources & output, final & output
 
     require(
-        all(current <= original for current, original in zip(overlaps(cfg), overlaps(base))),
+        all(current <= (original | prior) for current, original, prior in
+            zip(overlaps(cfg), overlaps(base), overlaps(saved or base))),
         "Choose separate destinations for new routes.",
     )
     unique_strings(cfg["helpers"], 8, 32)
@@ -329,7 +334,7 @@ def validate(cfg, *, allow_empty_destination=False):
     return cfg
 
 
-def load(collection, *, snapshot=False):
+def load(collection, *, snapshot=False, editor=False):
     if collection is None:
         raise RuntimeError("Settings storage is unavailable.")
     initial = {
@@ -370,7 +375,17 @@ def load(collection, *, snapshot=False):
         for k in (*DESTINATIONS, "helpers", "audio", "branding"):
             if not doc["settings"].get(k):
                 doc["settings"][k] = initial_values[k]
-    validate(doc["settings"], allow_empty_destination=doc["revision"] == 0)
+    # Role overlaps saved by the original installation remain valid even after
+    # its global defaults have been removed. Draft edits still use the prior route.
+    try:
+        validate(doc["settings"], allow_empty_destination=doc["revision"] == 0, saved=doc["settings"])
+    except SettingsError as exc:
+        # Show repairable values only in the editor. Never run a job or migrate
+        # a broken revision until a corrected draft passes normal validation.
+        if (not editor or not isinstance(doc["settings"], dict)
+                or set(doc["settings"]) != set(defaults()) or "credential" in str(exc)):
+            raise
+        return dict(doc, validation_error=str(exc))
     if not doc.get("processing_order_swapped"):
         # Migrate the live policy once; never alter settings snapshots in jobs.
         prior = copy.deepcopy(doc["settings"])
@@ -394,14 +409,15 @@ def load(collection, *, snapshot=False):
 
 
 def save(collection, uid, revision, settings):
-    doc = load(collection)
+    doc = load(collection, editor=True)
     require(doc["revision"] == revision, "Settings changed. Open /auto_settings again.")
-    validate(settings)
+    validate(settings, saved=doc["settings"])
     previous = {k: doc[k] for k in ("revision", "settings", "updated_at", "updated_by")}
     changes = dict(
         settings=copy.deepcopy(settings),
         revision=revision + 1,
         updated_by=uid,
+        processing_order_swapped=True,
         updated_at=datetime.now(timezone.utc),
         history=([previous] + doc["history"])[:HISTORY_LIMIT],
     )
@@ -413,7 +429,7 @@ def save(collection, uid, revision, settings):
 
 
 def export_data(doc):
-    validate(doc["settings"])
+    validate(doc["settings"], saved=doc["settings"])
     return json.dumps(
         {k: doc[k] for k in ("schema", "defaults_version", "settings")},
         ensure_ascii=False,
@@ -421,7 +437,7 @@ def export_data(doc):
     ).encode()
 
 
-def import_data(data):
+def import_data(data, *, saved=None):
     require(len(data) <= MAX_BYTES + 512, "File too large.")
 
     def unique(pairs):
@@ -440,7 +456,7 @@ def import_data(data):
         "Unsupported backup version or fields.",
     )
     clear_legacy_stickers(obj["settings"])
-    return validate(obj["settings"])
+    return validate(obj["settings"], saved=saved)
 
 
 def keys(cfg):
@@ -558,12 +574,12 @@ def extra_request(chat_id, item):
     return method, payload
 
 
-def check_resources(tg, cfg, previous=None):
+def check_resources(tg, cfg, previous=None, *, saved=None):
     """Read-only checks. No sample data is ever sent to helpers or destinations."""
     import asyncio
 
     previous = previous or {}
-    validate(cfg)
+    validate(cfg, saved=saved or previous)
     if any(cfg[k] != previous.get(k) for k in DESTINATIONS + ("helpers",)):
         bot_id = None
         for dest in cfg["processing"] + cfg["delivery"]:
