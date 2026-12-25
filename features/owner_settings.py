@@ -29,10 +29,13 @@ FEATURES = {
     "details": ("details", "Details", ()),
 }
 COMMANDS = {"/" + value[0]: key for key, value in FEATURES.items()}
+# Ongoing has a dedicated editor instead of installation fields.
+EDITABLE = {key for key, (_, _, fields) in FEATURES.items() if fields}
 SETTINGS = {"/" + name + "_settings": key for key, value in FEATURES.items()
-            for name in (key, value[0]) if key != "ongoing"}
+            if key in EDITABLE for name in (key, value[0])}
 SETTINGS.update({"/ong_settings": "ongoing", "/mtproto_settings": "mtproto",
-                 "/file_bots_settings": "files", "/copy_message_settings": "copy"})
+                 "/file_bots_settings": "files"})
+SETTINGS_PAGES = frozenset(SETTINGS.values())
 PROTECTED = {"/export", "/replace_links", "/add_admin", "/access_settings", "/nonuser_message_settings"}
 FIELDS = {
     "post_chat": ("Default channels", "Select a channel. Each new draft can override these defaults."),
@@ -129,11 +132,13 @@ def save(ui, key, value, *, name=None):
 def rows(ui, settings=False):
     actions = []
     for key, (_, label, _) in FEATURES.items():
-        if key == "details" and not settings:
-            continue
         if settings:
+            if key not in SETTINGS_PAGES:
+                continue
             callback = "as:open" if key == "auto" else "cfg:open:" + key
         else:
+            if key == "details":
+                continue
             callback = key if key in ("font", "post") else "admin_feature:" + key
         actions.append(ui.btn(label, callback))
     if settings:
@@ -299,6 +304,8 @@ def test_files(ui, uid, mid):
 
 def show(ui, uid, key, mid=None, notice=""):
     ui._clear_session(uid)
+    if key not in SETTINGS_PAGES:
+        return ui.settings_menu(uid, uid, mid)
     if key == "ongoing":
         return ui._feature_panel_call(ui._ongoing_feature, "open_settings", ui.tg, uid, mid)
     if key == "auto" and not missing(ui, key):
@@ -308,12 +315,12 @@ def show(ui, uid, key, mid=None, notice=""):
     lines = [notice] if notice else []
     if key == "mtproto":
         title = "MTProto setup"
-        lines.extend(["1. Create an application at my.telegram.org/apps.",
-                      "2. On your own computer install the project requirements and run python -m scripts.mtproto_auth.",
-                      "3. Enter API ID, API hash, phone and login code locally. Add API_ID, API_HASH and MT_SESSION to your hosting environment and restart.",
-                      "4. Verify here. Never send a session or login code in Telegram.",
-                      "Environment keys present" if mt_ready() else "Setup incomplete"])
-        buttons.append([ui.btn("Verify account", "cfg:verify:mtproto")])
+        missing_keys = [k for k in ("API_ID", "API_HASH", "MT_SESSION") if not os.getenv(k, "").strip()]
+        lines.append("Missing in hosting · " + ", ".join(missing_keys) if missing_keys else
+                     "MT_SESSION configured. Use Existing Session to verify the account without requesting a login code.")
+        lines.append("Keep session keys and login codes out of chat.")
+        buttons.append([ui.btn("Use Existing Session", "cfg:verify:mtproto"),
+                        ui.btn("New Login", "cfg:new:mtproto")])
         if connected():
             lines.append("Verified account · " + _VERIFIED.get("id", ""))
             buttons.append([ui.btn("Disconnect", "cfg:disconnect:mtproto")])
@@ -332,15 +339,10 @@ def show(ui, uid, key, mid=None, notice=""):
             lines.append("Complete shared defaults first. Auto uses reverse processing order initially. Saved Auto revisions remain independent.")
         if key in {"auto", "anime"}:
             buttons.append([ui.btn("MTProto setup", "cfg:open:mtproto")])
-        if key == "copy":
-            lines.append("Destination reuse lasts only until a new command starts.")
         if key == "post":
             lines.append("Applies only to new drafts. Remove or change the destination in each draft.")
         if key in {"change", "anime", "caption"}:
             lines.append("These defaults also seed first-time Auto setup. Review saved Auto routes separately.")
-        if key != "auto" and (key != "anime" or verified()):
-            buttons.append([ui.btn("Open " + FEATURES[key][1],
-                                   key if key in ("post", "font") else "admin_feature:" + key)])
     else:
         return
     values = current(ui)
@@ -463,6 +465,10 @@ def callback(ui, uid, mid, data):
     _, action, key, *fields = data.split(":")
     if ui._session(uid).get("picker"):
         ui._dismiss_native_reply_keyboard(uid)
+    if key not in SETTINGS_PAGES or action == "toggle":
+        # Retired controls on old Telegram panels cannot change Start visibility.
+        ui._clear_session(uid)
+        return ui.settings_menu(uid, uid, mid)
     allowed = ("helpers", "links_chat") if key == "files" else FEATURES.get(key, ("", "", ()))[2]
     if action in {"edit", "remove"}:
         if not fields or fields[0] not in allowed:
@@ -503,11 +509,22 @@ def callback(ui, uid, mid, data):
             prompt += " Use the picker or forward a post from a chat you manage."
         return _panel(ui, uid, mid, FIELDS[field][0], prompt,
                       [[ui.btn("Back", "cfg:open:" + key)]])
+    if key == "mtproto" and action in {"new", "replace"}:
+        if action == "new":
+            title = "New MTProto login"
+            instructions = ("1. Get API_ID and API_HASH from my.telegram.org/apps.\n"
+                            "2. On your own computer run python -m scripts.mtproto_auth and sign in locally.\n"
+                            "3. Save API_ID, API_HASH and the resulting MT_SESSION in Render. Restart and verify here.")
+        else:
+            title = "Use a saved MT_SESSION"
+            instructions = ("Save the existing Telethon StringSession as MT_SESSION alongside API_ID and API_HASH "
+                            "in Render. Restart the service and use Existing Session. "
+                            "You can check the session locally with python -m scripts.mtproto_auth --existing.")
+        return _panel(ui, uid, mid, title, instructions + "\nNever send credentials in chat.",
+                      [[ui.btn("Back", "cfg:open:mtproto")]])
     if action == "disconnect":
         save(ui, "verified", {"disabled": session_key()})
         return show(ui, uid, key, mid, "Disconnected. Remove MT_SESSION in hosting or revoke it under Telegram Devices to sign out.")
-    if action == "replace":
-        return show(ui, uid, key, mid, "Replace API_ID, API_HASH and MT_SESSION in hosting. Restart and verify the new account.")
     if action == "confirm" and not connected():
         return show(ui, uid, "mtproto", mid)
     if action == "confirm" and connected():
@@ -521,10 +538,14 @@ def callback(ui, uid, mid, data):
             if not connected() or fields != [route_key()[:12]]:
                 return show(ui, uid, "anime", mid, "Setup changed. Review and verify again.")
             return test_files(ui, uid, mid)
+        if key != "mtproto":
+            return
+        if not _configured():
+            return callback(ui, uid, mid, "cfg:replace:mtproto")
         try:
             account = asyncio.run(verify_account())
         except Exception:
-            return show(ui, uid, key, mid, "Verification failed. Check the session in hosting.")
+            return show(ui, uid, key, mid, "Could not verify MT_SESSION. Check connectivity and credentials. If revoked, replace the session or use New Login.")
         save(ui, "verified", {"session": session_key(), "id": account,
                               "files": _VERIFIED.get("files", "") if connected() else ""})
         return show(ui, uid, "anime", mid, "Account verified.")

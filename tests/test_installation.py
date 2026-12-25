@@ -236,3 +236,81 @@ class Installation(ChatHarness):
         self.assertEqual({item["type"] for item in entities}, {"bold", "text_link"})
         self.assertEqual(entities[1]["url"], "https://t.me/lexxiowner")
         self.assertEqual(text[entities[0]["offset"]:], "Lexi")
+
+    def test_settings_do_not_launch_features_or_toggle_visibility(self):
+        self.message(1, text="/settings")
+        for page in setup.SETTINGS_PAGES:
+            with self.subTest(page=page):
+                self.calls.clear()
+                self.tap(401, "as:open" if page == "auto" else "cfg:open:" + page, text="BOT SETTINGS")
+                controls = [button.get("callback_data", "") for method, payload in self.calls
+                            for row in payload.get("reply_markup", {}).get("inline_keyboard", [])
+                            for button in row]
+                self.assertTrue(controls)
+                self.assertFalse(any(data.startswith(("cfg:toggle:", "admin_feature:"))
+                                     or data in {"post", "font"} for data in controls))
+
+    def test_retired_settings_return_to_settings_without_changing_start_or_locks(self):
+        start = bot.root_menu_rows()
+        controls = {button["callback_data"] for row in start for button in row}
+        self.assertTrue({"admin_feature:edit", "admin_feature:copy", "admin_feature:replace_media",
+                         "admin_feature:allpromo", "font"} <= controls)
+        self.assertNotIn("admin_feature:details", controls)
+        visible = dict(bot.BOT_COMMANDS)
+        self.assertIn("details", visible)
+        self.assertIn("edit", visible)
+        self.assertNotIn("settings", visible)
+        self.assertNotIn("/settings", setup.PROTECTED)
+        self.assertFalse(setup.PROTECTED.intersection("/" + cmd for cmd in visible))
+        self.message(1, text="/settings")
+        for data in ("cfg:open:edit", "cfg:open:copy", "cfg:toggle:post"):
+            self.calls.clear()
+            self.tap(401, data)
+            self.assertIn("cfg:open:post", str(self.calls))
+            self.assertNotIn("admin_feature:", str(self.calls))
+        self.assertEqual(bot.root_menu_rows(), start)
+        self.assertIsNone(setup._STORE.find_one({}))
+
+    def test_existing_session_and_new_login_are_separate(self):
+        with patch.dict(os.environ, API_ID="7", API_HASH="example-hash", MT_SESSION="demo-session"), \
+                patch.object(setup, "verify_account", return_value="42") as check:
+            self.message(1, text="/mtproto_settings")
+            self.assertIn("cfg:verify:mtproto", str(self.calls))
+            self.tap(401, "cfg:new:mtproto")
+            self.assertIn("scripts.mtproto_auth", str(self.calls))
+            check.assert_not_called()
+            self.tap(401, "cfg:open:mtproto")
+            self.tap(401, "cfg:verify:mtproto")
+            check.assert_awaited_once()
+            self.assertTrue(setup.connected())
+            for secret in ("demo-session", "example-hash"):
+                self.assertNotIn(secret, str(self.calls) + str(setup._STORE.find_one({})))
+
+    def test_missing_session_shows_setup_without_attempting_login(self):
+        with patch.dict(os.environ, MT_SESSION=""), patch.object(setup, "verify_account") as check:
+            self.message(1, text="/mtproto_settings")
+            self.tap(401, "cfg:verify:mtproto")
+            self.assertIn("Telethon StringSession", str(self.calls))
+            check.assert_not_called()
+
+    def test_local_existing_session_never_requests_a_code_or_prints_the_key(self):
+        import asyncio
+        from scripts import mtproto_auth
+        from unittest.mock import AsyncMock
+        client = AsyncMock()
+        with patch.dict(os.environ, API_ID="7", API_HASH="example-hash", MT_SESSION="demo-session"), \
+                patch.object(mtproto_auth, "StringSession") as session, \
+                patch.object(mtproto_auth, "TelegramClient", return_value=client), \
+                patch("builtins.input", side_effect=AssertionError), patch("builtins.print") as output:
+            for authorized in (True, False):
+                client.is_user_authorized.return_value = authorized
+                if authorized:
+                    asyncio.run(mtproto_auth.main(existing=True))
+                else:
+                    with self.assertRaises(SystemExit):
+                        asyncio.run(mtproto_auth.main(existing=True))
+            session.assert_called_with("demo-session")
+            client.send_code_request.assert_not_called()
+            client.sign_in.assert_not_called()
+            self.assertNotIn("demo-session", str(output.call_args_list))
+            self.assertEqual(client.disconnect.await_count, 2)

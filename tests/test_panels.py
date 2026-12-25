@@ -261,7 +261,11 @@ class SettingsMenuTests(unittest.TestCase):
         rows = bot.settings_menu_rows()
         callbacks = [button.get("callback_data") for row in rows for button in row]
         self.assertIn("cfg:open:post", callbacks)
-        self.assertIn("cfg:open:copy", callbacks)
+        self.assertCountEqual(callbacks, [
+            "cfg:open:post", "as:open", "cfg:open:anime", "cfg:open:change",
+            "cfg:open:ongoing", "cfg:open:caption", "cfg:open:fake",
+            "cfg:open:mtproto", "cfg:open:files", "root",
+        ])
         self.assertNotIn("cfg:open:extract", callbacks)
         self.assertIn("cfg:open:fake", callbacks)
         self.assertNotIn("settings_feature:empty", callbacks)
