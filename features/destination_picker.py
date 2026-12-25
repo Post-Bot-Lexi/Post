@@ -132,3 +132,27 @@ def show(tg, uid, state, notice=None, destinations=None, prompt_id_key="destinat
         else:
             print(f"DESTINATION KEYBOARD SEND FAILED uid={uid}: {keyboard_result}", flush=True)
     return panel_result or {"ok": True, "result": {"message_id": message_id}}
+
+
+def can_manage(tg, uid, chat_id):
+    response = tg("getChatMember", {"chat_id": int(chat_id), "user_id": int(uid)})
+    member = response.get("result") or {}
+    return response.get("ok") and (member.get("status") == "creator" or
+        (member.get("status") == "administrator" and member.get("can_manage_chat") is True))
+
+
+def selection(tg, uid, state, msg):
+    # Native service messages are filtered by Telegram. A forward has no such guarantee.
+    if msg.get("chat_shared"):
+        return msg["chat_shared"]
+    origin = msg.get("forward_origin") or {}
+    chat = origin.get("chat") or origin.get("sender_chat") or msg.get("forward_from_chat") or {}
+    if not chat and not origin and not msg.get("forward_from_chat"):
+        return {}
+    chat_type = chat.get("type") or {"channel": "channel", "chat": "group"}.get(origin.get("type"))
+    if chat_type not in {"channel", "group", "supergroup"} or not chat.get("id"):
+        raise ValueError("Source hidden. Select the chat using the picker.")
+    if not can_manage(tg, uid, chat["id"]):
+        raise ValueError("Cannot verify Can Manage Chat. Select a chat you manage.")
+    kind = "channel" if chat_type == "channel" else "group"
+    return dict(chat_id=chat["id"], title=chat.get("title"), request_id=request_ids(state)[kind])

@@ -91,16 +91,12 @@ class OwnerChat(ChatHarness):
         self.assertEqual([a.args[0] for a in request.call_args_list], ["sendMessage"])
         self.assertEqual(bot._active_panel_for_chat(self.uid), (self.uid, 401))
 
-    def test_plain_feature_prompt_and_input_cleanup_only_after_navigation(self):
+    def test_widget_removed_and_drafts_still_in_post(self):
         self.message(1, text="/post")
+        self.assertNotIn("post_widget", str(self.calls))
+        self.assertIn("post_drafts", str(self.calls))
         self.tap(401, "post_widget")
-        self.message(2, text="m" * 32769)
-        self.assertEqual(self.calls[-1][0], "sendMessage")
-        self.assertIn("<i>", self.calls[-1][1]["text"])
-        self.assertEqual(bot._active_panel_for_chat(self.uid), (self.uid, 401))
-        self.tap(401, "post")
-        self.assertEqual(self.calls[-2][0], "editMessageText")
-        self.assertEqual(set(self.calls[-1][1]["message_ids"]), {2, 402})
+        self.assertNotEqual(bot._session(self.uid).get("flow"), "widget")
 
     def test_command_before_cleanup_and_prompt_separate(self):
         self.message(5, text="/edit")
@@ -296,6 +292,12 @@ class CommandMenus(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(calls[1].kwargs["scope"].chat_id, 42)
 
 class TaskMessages(ChatHarness):
+    def telegram(self, method, payload):
+        if method == "getChatMember" and payload.get("user_id") == self.uid:
+            self.calls.append((method, payload))
+            return {"ok": True, "result": {"status": "administrator", "can_manage_chat": True}}
+        return super().telegram(method, payload)
+
     def setUp(self):
         super().setUp()
         from features import anime, auto, change, copy_queue, forward, addadmin

@@ -1036,6 +1036,9 @@ def _anime_queue_recover_active(tg, uid, state):
     _ANIME_QUEUE_RUNNING.add(int(uid))
     step = str(state.get("step") or "")
     if step in {"range_incomplete", "range_ready", "range_skip_confirm", "auto_error"}:
+        if step == "auto_error" and state.get("mt_reconnect"):
+            _ANIME_QUEUE_RUNNING.discard(int(uid))
+            return _reconnect_prompt(tg, uid, state)
         if step == "auto_error":
             issue = (
                 "Automatic link generation stopped before mapping completed: "
@@ -2116,6 +2119,23 @@ def _anime_auto_prompt_range(tg, uid, state, notice=None):
     return result
 
 
+def _reconnect_prompt(tg, uid, state):
+    text = "Restore MTProto access and reconnect to continue the saved task."
+    markup = {"inline_keyboard": [
+        [{"text": "Reconnect & Continue", "callback_data": "anime:auto:reconnect"}],
+        [{"text": "Manual Link Entry", "callback_data": "anime:auto:manual"}],
+        [{"text": "Cancel", "callback_data": "anime:cancel"}]]}
+    if not _anime_process_panel_edit(tg, uid, state, text, markup):
+        result = tg("sendMessage", {"chat_id": uid, "text": text, "reply_markup": markup})
+        if result.get("ok"):
+            state["reconnect_panel_id"] = result["result"]["message_id"]
+            _persist_state(uid, state)
+    else:
+        state["reconnect_panel_id"] = _anime_process_message_id(state)
+        _persist_state(uid, state)
+    return True
+
+
 def _anime_auto_range_worker(tg, uid, state, source_chat, first_id, last_id):
     try:
         import asyncio
@@ -2155,6 +2175,16 @@ def _anime_auto_range_worker(tg, uid, state, source_chat, first_id, last_id):
                 _anime_generated_links_store_batch(uid, state, pending_link_payloads)
                 pending_link_payloads.clear()
 
+        def save_progress(progress):
+            with _LOCK:
+                if _get_state(uid) is not state or state.get("step") != "auto_generating":
+                    raise RuntimeError("Task stopped.")
+                state["mt_progress"] = progress
+                if not _persist_state(uid, state):
+                    raise RuntimeError("Cannot save helper progress.")
+
+        status.save_progress = save_progress
+        status.progress_state = state.get("mt_progress")
         result = asyncio.run(run_range(
             source_chat, first_id, last_id, status,
             payload_callback=persist_link_payload,
@@ -2184,8 +2214,13 @@ def _anime_auto_range_worker(tg, uid, state, source_chat, first_id, last_id):
             if _get_state(uid) is not state:
                 return
             state["step"] = "auto_error"
+            from features.anime_autolinks import connection_failure
+            state["mt_reconnect"] = connection_failure(exc)
             state["auto_error"] = f"{type(exc).__name__}: {exc}"
             _persist_state(uid, state)
+        if state.get("mt_reconnect"):
+            _ANIME_QUEUE_RUNNING.discard(int(uid))
+            return _reconnect_prompt(tg, uid, state)
         error_text = (
             "Automatic link generation stopped safely.\n\n"
             + str(exc)[:2500]
@@ -3398,11 +3433,11 @@ def _bulk_source_prompt(tg, uid, state, notice=None):
         [
             {"text": "Select Channel", "request_chat": {
                 "request_id": base, "chat_is_channel": True, "bot_is_member": True,
-                "request_title": True, "request_username": True,
+                "request_title": True, "request_username": True, "user_administrator_rights": {"can_manage_chat": True},
             }},
             {"text": "Select Group", "request_chat": {
                 "request_id": base + 1, "chat_is_channel": False, "bot_is_member": True,
-                "request_title": True, "request_username": True,
+                "request_title": True, "request_username": True, "user_administrator_rights": {"can_manage_chat": True},
             }},
         ],
         [{"text": "Cancel"}],
@@ -3725,6 +3760,8 @@ def handle_callback(cq, tg, is_admin, admin_ids):
         if uid not in admin_ids or not is_admin(uid) or str(chat.get("type") or "") != "private" or not state:
             return True
         expected = int(state.get("queue_control_panel_id") or _anime_process_message_id(state) or 0)
+        if state.get("mt_reconnect") and not state.get("queue_recovery_pending"):
+            expected = int(state.get("reconnect_panel_id") or expected)
         if state.get("animeT_process") and expected and mid and mid != expected:
             return True
         if data == "animeT:queue:continue" and state.get("queue_recovery_pending"):
@@ -3826,8 +3863,22 @@ def handle_callback(cq, tg, is_admin, admin_ids):
             state["prompt_ids"] = [panel_id] if panel_id else []
             _animeT_starters_finish(tg, uid, state, none=(data == "animeT:starter:none"))
             return True
+        if data == "anime:auto:reconnect" and state.get("mt_reconnect") and state.get("step") == "auto_error":
+            from features import owner_settings
+            if not owner_settings.mt_ready():
+                return _reconnect_prompt(tg, uid, state)
+            state.update(step="auto_generating", mt_reconnect=False)
+            if not _persist_state(uid, state):
+                state.update(step="auto_error", mt_reconnect=True)
+                return _reconnect_prompt(tg, uid, state)
+            if not _anime_queue_recover_active(tg, uid, state):
+                threading.Thread(target=_anime_auto_range_worker, args=(tg, uid, state,
+                    state["auto_source_chat_id"], state["auto_source_first_id"], state["auto_source_last_id"]),
+                    daemon=True).start()
+            return True
         if data == "anime:auto:manual" and state.get("step") in {"auto_source_first", "auto_source_last", "auto_error"}:
             state.pop("auto_generated_links", None)
+            state.pop("mt_reconnect", None)
             state.pop("auto_error", None)
             state["step"] = "links"
             _cleanup_prompt(tg, uid, state)
@@ -4152,22 +4203,6 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _cleanup_prompt(tg, uid, state, mid)
             _send_mode_prompt(tg, uid, state)
             return True
-        if command == "/reset" and state:
-            if state.get("step") in {"paused_delivery", "bulk_paused", "bulk_processing"}:
-                _delete(tg, cid, mid)
-                _send_prompt(tg, uid, state, "Processing is paused or still in progress. Use Retry or Cancel before starting another run. Counters have not been reset, to prevent duplicate posts.")
-                return True
-            state["count"] = 0
-            state["quality_count"] = 0
-            state["post_counts"] = [0] * len(state.get("posts") or [])
-            state["post_quality_counts"] = [0] * len(state.get("posts") or [])
-            state["round_deliveries"] = {}
-            state.pop("delivery_error", None)
-            state.pop("delivery_progress", None)
-            _persist_state(uid, state)
-            _delete(tg, cid, mid)
-            _send_prompt(tg, uid, state, "Count and quality progress reset. Next processed post starts from the selected starting quality.")
-            return True
         if command == "/anime":
             if str(chat.get("type") or "") != "private" or uid not in admin_ids or not is_admin(uid):
                 return True
@@ -4294,7 +4329,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return False
         if str(chat.get("type") or "") != "private" or uid not in admin_ids or not is_admin(uid):
             return False
-        if command in {"/cancel", "/stop"}:
+        if command == "/cancel":
             if msg.get("superseding_workflow"):
                 if uid in _ANIME_QUEUE_RUNNING:
                     return True
@@ -4408,7 +4443,11 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _send_prompt(tg, uid, state, "Post 1 saved. Send next direct post, or tap Done.", done=True)
             return True
         if state.get("step") == "destination":
-            shared = msg.get("chat_shared") or {}
+            try:
+                shared = _destination_picker.selection(tg, uid, state, msg)
+            except ValueError as exc:
+                tg("sendMessage", {"chat_id": uid, "text": str(exc)})
+                return True
             req = state.get("request_ids") or {}
             if normalized_text in {"cancel", "back"}:
                 _cleanup_prompt(tg, uid, state, mid)

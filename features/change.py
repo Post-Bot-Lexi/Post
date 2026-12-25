@@ -1722,7 +1722,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
         return False
     with _LOCK:
         state = _STATES.get(uid)
-        if command in {"/cancel", "/stop"} and msg.get("superseding_workflow"):
+        if command == "/cancel" and msg.get("superseding_workflow"):
             if uid in _TASK_QUEUE_RUNNING:
                 return True
             if state:
@@ -1731,7 +1731,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return True
         if not state:
             return False
-        if command in {"/cancel", "/stop"} or text.lower() == "cancel":
+        if command == "/cancel" or text.lower() == "cancel":
             queue_cleared = not state.get("queue_mode") or _queue_clear(uid)
             _cleanup(tg, uid, state, mid, keep_progress=False)
             _STATES.pop(uid, None)
@@ -1741,13 +1741,6 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 else "Change cancelled, but MongoDB could not clear the saved /change queue. Its tasks remain saved; check the database before retrying."
             )
             tg("sendMessage", {"chat_id": uid, "text": text})
-            return True
-        if command == "/reset":
-            state["count"] = 0
-            state["quality_count"] = 0
-            state["multiple_quality_position"] = 0
-            _delete(tg, cid, mid)
-            _progress_prompt(tg, uid, state, "Count and quality progress reset. Next message starts from the selected starting quality.\n" + _quality_progress(state))
             return True
         if state["step"] == "caption":
             caption = msg.get("text") or msg.get("caption")
@@ -2030,7 +2023,11 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 tg("sendMessage", {"chat_id": uid, "text": "Change cancelled.", "reply_markup": {"remove_keyboard": True}})
                 return True
 
-            shared_chat = msg.get("chat_shared") or {}
+            try:
+                shared_chat = _destination_picker.selection(tg, uid, state, msg)
+            except ValueError as exc:
+                tg("sendMessage", {"chat_id": uid, "text": str(exc)})
+                return True
             request_id = int(shared_chat.get("request_id") or 0)
             if text.strip().lower() == "confirm":
                 destinations = list(dict.fromkeys(state.get("destination_ids") or []))

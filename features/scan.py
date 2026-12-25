@@ -405,7 +405,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
         return False
     if chat.get("type") != "private" or uid not in admin_ids or not is_admin(uid):
         return False
-    if command in {"/cancel", "/stop"}:
+    if command == "/cancel":
         _delete(tg, uid, mid)
         with _LOCK:
             _STATES.pop(uid, None)

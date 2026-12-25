@@ -12,7 +12,7 @@ BUTTONS = [
     [{"text": "480p [SD]", "url": LINK, "style": "danger", "_preserve_button_content": True},
      {"text": "720p [HD]", "url": LINK, "style": "danger", "_preserve_button_content": True}],
     [{"text": "1080p [FHD]", "url": LINK, "style": "danger", "_preserve_button_content": True}],
-]
+] if LINK else []
 
 
 def _delete(tg, chat_id, message_id):

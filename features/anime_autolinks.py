@@ -1,5 +1,6 @@
 """MTProto automation for collecting links from the configured File Bots."""
 import asyncio
+import copy
 import logging
 import os
 import random
@@ -17,6 +18,17 @@ PROMPT_TIMEOUT = 10
 COUNT_TIMEOUT = 30
 MAX_COUNT_RETRIES = 2
 _RUN_LOCK = threading.Lock()
+
+
+def connection_failure(exc):
+    while exc:
+        if isinstance(exc, (ConnectionError, TimeoutError)) or any(word in
+                (type(exc).__name__ + " " + str(exc)).lower() for word in
+                ("authkey", "sessionrevoked", "sessionexpired", "mt_session", "unauthorized",
+                 "disconnected", "account is unavailable", "userdeactivated", "network is unreachable")):
+            return True
+        exc = exc.__cause__
+    return False
 
 
 def _read_settings():
@@ -331,49 +343,70 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
         return links_channel, ids[0], ids[-1], links_channel, ids, []
 
 
-    # Snapshot the dedicated output channel before any bot can generate links.
-    before = await client.get_messages(links_channel, limit=1)
-    before_id = int(before[0].id) if before else 0
+    saved = getattr(status_callback, "progress_state", None)
+    store = getattr(status_callback, "save_progress", None)
+    async def persist():
+        if store:
+            await asyncio.to_thread(store, copy.deepcopy(saved))
 
-    # Shuffle once, then balance the random order across responding bots.
-    random.shuffle(messages)
-    sent_at_by_bot = {}
-    responders = []
-    # Start all configured sessions concurrently under the same timeout.
-    prompt_results = await asyncio.gather(
-        *(_start_collecting(client, bot, prompt_timeout) for bot in bots),
-        return_exceptions=True,
-    )
-    for bot, result in zip(bots, prompt_results):
-        if isinstance(result, Exception):
-            log.warning("%s prompt request failed: %s", bot, result)
-            await progress(f"{bot}: prompt request failed; skipped.")
-            continue
-        sent_at, prompt = result
-        if prompt is not None:
-            responders.append(bot)
-            sent_at_by_bot[bot] = sent_at
-            await progress(f"{bot}: ready.")
-        else:
-            await progress(f"{bot}: prompt timed out; skipped.")
+    if saved:
+        allocation = saved["allocation"]
+        if (saved["channel"] != links_channel or saved["source"] != source_chat
+                or not set(allocation).issubset(bots)
+                or sorted(i for ids in allocation.values() for i in ids) != sorted(messages)):
+            raise RuntimeError("Saved route or source changed. Check existing links before retrying.")
+        responders = list(allocation)
+        before_id = saved["before"]
+        sent_at_by_bot = saved["started"]
+    else:
+        # Snapshot the dedicated output channel before any bot can generate links.
+        before = await client.get_messages(links_channel, limit=1)
+        before_id = int(before[0].id) if before else 0
 
-    if not responders:
-        raise RuntimeError(f"No helper bot responded within {prompt_timeout} seconds.")
-
-    allocation = {bot: [] for bot in responders}
-    mappings = {q["key"]: q["helper"] for q in options.get("qualities", []) if q["helper"]}
-    for message in messages:
-        if mappings:
-            from features.auto import _quality
-            assigned_helper = mappings.get(_quality(source_metadata[message], cfg))
-            if assigned_helper:
-                if assigned_helper not in allocation:
-                    raise RuntimeError("The assigned File Bot did not respond.")
-                allocation[assigned_helper].append(message)
+        # Shuffle once, then balance the random order across responding bots.
+        random.shuffle(messages)
+        sent_at_by_bot = {}
+        responders = []
+        # Start all configured sessions concurrently under the same timeout.
+        prompt_results = await asyncio.gather(
+            *(_start_collecting(client, bot, prompt_timeout) for bot in bots),
+            return_exceptions=True,
+        )
+        for bot, result in zip(bots, prompt_results):
+            if isinstance(result, Exception):
+                if connection_failure(result):
+                    raise result
+                log.warning("%s prompt request failed: %s", bot, result)
+                await progress(f"{bot}: prompt request failed; skipped.")
                 continue
-        minimum = min(len(allocation[bot]) for bot in responders)
-        choices = [bot for bot in responders if len(allocation[bot]) == minimum]
-        allocation[random.choice(choices)].append(message)
+            sent_at, prompt = result
+            if prompt is not None:
+                responders.append(bot)
+                sent_at_by_bot[bot] = sent_at
+                await progress(f"{bot}: ready.")
+            else:
+                await progress(f"{bot}: prompt timed out; skipped.")
+
+        if not responders:
+            raise RuntimeError(f"No helper bot responded within {prompt_timeout} seconds.")
+
+        allocation = {bot: [] for bot in responders}
+        mappings = {q["key"]: q["helper"] for q in options.get("qualities", []) if q["helper"]}
+        for message in messages:
+            if mappings:
+                from features.auto import _quality
+                assigned_helper = mappings.get(_quality(source_metadata[message], cfg))
+                if assigned_helper:
+                    if assigned_helper not in allocation:
+                        raise RuntimeError("The assigned File Bot did not respond.")
+                    allocation[assigned_helper].append(message)
+                    continue
+            minimum = min(len(allocation[bot]) for bot in responders)
+            choices = [bot for bot in responders if len(allocation[bot]) == minimum]
+            allocation[random.choice(choices)].append(message)
+        saved = dict(allocation=allocation, channel=links_channel, source=source_chat,
+                     before=before_id, started=sent_at_by_bot, counts={}, launched=[], pending=None)
+        await persist()
     checkpoint = options.get("_checkpoint") if exact_ids is not None else None
     if checkpoint:
         await asyncio.to_thread(checkpoint, allocation, before_id, None)
@@ -390,7 +423,19 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
             continue
         expected = len(assigned)
         last_error = None
-        for attempt in range(1 if exact_ids is not None else MAX_COUNT_RETRIES + 1):
+        if bot in saved["launched"]:
+            ready.append((bot, expected, sent_at_by_bot[bot]))
+            continue
+        count = saved["counts"].get(bot, 0)
+        if saved["pending"] == bot:
+            panel, actual = await _find_count_panel(client, bot, sent_at_by_bot[bot], count + 1)
+            if actual != count + 1:
+                raise RuntimeError("Last forward unconfirmed. Check helper output before replay.")
+            count += 1
+            saved["counts"][bot] = count
+            saved["pending"] = None
+            await persist()
+        for attempt in range(1 if store or exact_ids is not None else MAX_COUNT_RETRIES + 1):
             if attempt:
                 sent_at, prompt = await _start_collecting(client, bot, prompt_timeout)
                 if prompt is None:
@@ -399,8 +444,13 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
             else:
                 sent_at = sent_at_by_bot[bot]
             try:
-                for source_message_id in assigned:
+                for index, source_message_id in enumerate(assigned[count:], count + 1):
+                    saved["pending"] = bot
+                    await persist()
                     await _forward_range_message(client, bot, source, source_message_id)
+                    saved["pending"] = None
+                    saved["counts"][bot] = index
+                    await persist()
                     await asyncio.sleep(options.get("forward_delay_ms", 120) / 1000)
                 panel, actual = await _find_count_panel(client, bot, sent_at, expected,
                                                         options.get("count_timeout", COUNT_TIMEOUT))
@@ -421,7 +471,7 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
                     continue
                 break
             except Exception as exc:
-                if exact_ids is not None:
+                if store or exact_ids is not None:
                     raise RuntimeError("Unconfirmed helper collection. Automatic replay blocked.") from exc
                 last_error = exc
                 log.exception("Helper bot %s retry %s failed", bot, attempt + 1)
@@ -429,6 +479,8 @@ async def _run(client, source_chat, first_id, last_id, links_channel, status_cal
             raise RuntimeError(f"Failed to collect exact count from {bot}: {last_error}")
 
         # A timeout after the click may already have started generation.
+        saved["launched"].append(bot)
+        await persist()
         await button.click()
         ready.append((bot, expected, sent_at))
         await progress(f"{bot}: confirmed {expected}/{expected}; generation started.")

@@ -10,7 +10,7 @@ from test_private_ui import ChatHarness
 class Installation(ChatHarness):
     def setUp(self):
         super().setUp()
-        original = dict(setup.current(bot), hidden=list(setup._HIDDEN))
+        original = dict(setup.current(bot), verified=dict(setup._VERIFIED), chat_names=dict(setup._NAMES))
         self.addCleanup(setup.apply, bot, original)
         self.stack.enter_context(patch.object(setup, "_STORE", _MemoryCollection()))
         self.stack.enter_context(patch.object(setup, "_FAILURES", {}))
@@ -57,16 +57,15 @@ class Installation(ChatHarness):
         self.message(1, text="/post_settings")
         self.tap(401, "cfg:edit:post:post_chat")
         with patch.object(anime, "_validate_target", return_value=(False,"No access",{},None)):
-            self.message(2, text="-1001234567890")
+            self.message(2, chat_shared=dict(request_id=bot._session(self.uid)["request_ids"]["channel"], chat_id=-1001234567890))
         self.assertIsNone(setup._STORE.find_one({}))
         with patch.object(anime, "_validate_target", return_value=(True,"",{"type":"channel"},7)):
-            self.message(3, text="-1001234567890")
+            self.message(3, chat_shared=dict(request_id=bot._session(self.uid)["request_ids"]["channel"], chat_id=-1001234567890))
         self.assertEqual(bot.new_draft(self.uid)["target"], "-1001234567890")
         bot._POST_DEFAULT = ""
-        setup.configure(bot, {"feature_settings": setup._STORE})
+        setup.configure(bot, {k: setup._STORE for k in ("settings","feature_settings","auto_settings","ongoing_settings")})
         self.assertEqual(bot.new_draft(self.uid)["target"], "-1001234567890")
-        self.tap(401, "cfg:edit:post:post_chat")
-        self.message(4, text="off")
+        self.tap(401, "cfg:remove:post:post_chat:-1001234567890")
         self.assertEqual(bot.new_draft(self.uid)["targets"], [])
 
     def test_first_time_auto_and_settings_menu(self):
@@ -117,7 +116,7 @@ class Installation(ChatHarness):
         setup.apply(bot, dict(change_chats=[-10011], anime_chats=[-10012],
                               links_chat=-10013, helpers=["TestFileBot"], audio="Dual", branding="@Example"))
         with patch.object(setup, "mt_ready", return_value=False):
-            for feature in ("/auto", "/anime", "/add_admin"):
+            for feature in ("/auto", "/anime"):
                 self.calls.clear()
                 self.message(1, text=feature)
                 self.assertIn("cfg:verify:mtproto", str(self.calls))
@@ -128,3 +127,112 @@ class Installation(ChatHarness):
             self.tap(401, "cfg:toggle:edit")
             self.message(2, text="/export")
         self.assertEqual(self.calls, [])
+
+    def test_admin_requires_password_and_menu_is_clean(self):
+        self.message(1, text="/add_admin")
+        self.assertEqual(bot._session(self.uid)["flow"], "password")
+        rows = str(setup.rows(bot))
+        self.assertNotIn("settings", rows)
+        self.assertNotIn("add_admin", rows)
+        self.assertFalse({"reset","stop","extract","commands","add_admin"} & dict(bot.BOT_COMMANDS).keys())
+
+    def test_forwarded_chat_and_three_optional_defaults(self):
+        setup.apply(bot, dict(post_chat=[]))
+        with patch.object(anime, "_validate_target", return_value=(True,"",{"type":"channel"},7)):
+            self.message(1, text="/post_settings")
+            self.tap(401, "cfg:edit:post:post_chat")
+            self.forward(2, 11)
+            self.assertFalse(bot._POST_DEFAULT)
+            with patch("features.destination_picker.can_manage", return_value=True):
+                self.forward(3, 11)
+            self.assertEqual(bot._POST_DEFAULT, [-10019])
+            for chat in [-10021,-10022]:
+                self.tap(401, "cfg:edit:post:post_chat")
+                self.message(6, chat_shared=dict(request_id=bot._session(self.uid)["request_ids"]["channel"], chat_id=chat))
+            self.assertEqual(len(bot.new_draft(self.uid)["targets"]), 3)
+            self.tap(401, "cfg:edit:post:post_chat")
+            self.message(7, chat_shared=dict(request_id=bot._session(self.uid)["request_ids"]["channel"], chat_id=-10023))
+            self.assertEqual(bot._POST_DEFAULT, [-10019,-10021,-10022])
+
+    def test_legacy_settings_copy_only_once(self):
+        db = {k: _MemoryCollection() for k in ("settings","feature_settings","auto_settings","ongoing_settings")}
+        for collection, key in (("feature_settings","installation"), ("auto_settings","auto"), ("ongoing_settings","ongoing:shared")):
+            db[collection].update_one({"_id":key}, {"$set":{"marker": "old"}}, upsert=True)
+        setup.configure(bot, db)
+        db["settings"].update_one({"_id":"auto"}, {"$set":{"marker":"new"}})
+        setup.configure(bot, db)
+        self.assertEqual(db["settings"].find_one({"_id":"auto"})["marker"], "new")
+        self.assertEqual(db["auto_settings"].find_one({"_id":"auto"})["marker"], "old")
+        self.assertEqual(db["settings"].find_one({"_id":"ongoing:shared"})["marker"], "old")
+
+    def test_button_layout_survives_caption_url_changes(self):
+        message = {"reply_markup":{"inline_keyboard":[[{"text":"One","url":"https://example.org"}],
+            [{"text":"Copy","copy_text":{"text":"Exact"}}]]}}
+        setup.save(bot, "fake_rows", setup.keyboard_from_post(bot, message))
+        setup.save(bot, "button_url", "https://example.com")
+        rows = setup.current(bot)["fake_rows"]
+        self.assertEqual(rows[0][0]["url"], "https://example.org")
+        self.assertEqual(rows[1][0]["copy_text"]["text"], "Exact")
+
+    def test_reconnect_only_from_current_task_panel(self):
+        state = dict(animeT_process=True, animeT_process_message_id=414, queue_control_panel_id=410,
+                     mt_reconnect=True, step="auto_error", mt_progress={"counts":{"DemoBot":3}})
+        with patch.dict(anime._STATES, {self.uid:state}), patch.object(anime, "_persist_state", return_value=True), \
+                patch.object(setup,"mt_ready",return_value=True), patch.object(anime,"_anime_queue_recover_active",return_value=True) as recover:
+            anime._reconnect_prompt(self.telegram, self.uid, state)
+            def tap(mid):
+                anime.handle_callback({"from":{"id":self.uid}, "data":"anime:auto:reconnect",
+                    "message":{"chat":self.chat, "message_id":mid}}, self.telegram, lambda uid: True, {self.uid})
+            tap(410)
+            recover.assert_not_called()
+            tap(414)
+            tap(414)
+            recover.assert_called_once()
+            self.assertEqual(state["mt_progress"]["counts"]["DemoBot"], 3)
+            self.assertEqual(state["step"], "auto_generating")
+
+    def test_auto_reconnect_uses_saved_step(self):
+        job = dict(uid=self.uid, job_id="sample", step="mt_reconnect", mt_resume="filebots_ready",
+                   panel_message_id=420, mt_progress={"counts":{"DemoBot":2}})
+        def save(target, **changes):
+            target.update(changes)
+            return True
+        with patch.object(auto,"_load_job",return_value=job), patch.object(auto,"_save_job",side_effect=save), \
+                patch.object(setup,"mt_ready",return_value=True), patch.object(setup,"verify_account",return_value="1"), \
+                patch.object(auto, "_start_worker") as start:
+            auto.handle_callback({"from":{"id":self.uid}, "data":"auto:reconnect:sample",
+                "message":{"chat":self.chat, "message_id":420}}, self.telegram, lambda uid:True, {self.uid})
+            start.assert_called_once()
+            self.assertEqual(job["step"], "filebots_ready")
+            self.assertEqual(job["mt_progress"]["counts"]["DemoBot"], 2)
+
+    def test_service_pass_only_bypasses_prompt_for_owners(self):
+        for panel in (setup.rows(bot), setup.rows(bot, settings=True)):
+            self.assertFalse({"settings","users","nonuser_message","admin_feature:drafts"} &
+                             {b["callback_data"] for row in panel for b in row})
+        self.assertNotIn("admin_feature:details", str(setup.rows(bot)))
+        with patch.object(bot, "users_menu") as menu, patch.dict(os.environ, PASS="wrong"), \
+                patch.object(setup, "default_password_matches", side_effect=lambda value: value == b"matching"):
+            self.message(10, text="/access_settings")
+            self.assertEqual(bot._session(self.uid)["flow"], "password")
+            self.tap(self.last, "users")
+            self.tap(self.last, "cfg:open:access")
+            menu.assert_not_called()
+            os.environ["PASS"] = "matching"
+            with patch.object(bot, "ADMIN_IDS", set()):
+                self.message(11, text="/access_settings")
+            menu.assert_not_called()
+            self.message(12, text="/access_settings")
+            menu.assert_called_once_with(self.uid)
+            self.message(13, text="/start")
+            self.tap(self.last, "public_toggle")
+            self.assertNotIn(self.uid, setup._GRANTS)
+
+    def test_default_access_message(self):
+        with patch.object(bot, "_setting", return_value=None):
+            text, entities = bot._nonuser_message_payload()
+        self.assertEqual(len(text.splitlines()), 3)
+        self.assertIn("Dᴇᴠᴇʟᴏᴘᴇʀ.", text)
+        self.assertEqual({item["type"] for item in entities}, {"bold", "text_link"})
+        self.assertEqual(entities[1]["url"], "https://t.me/lexxiowner")
+        self.assertEqual(text[entities[0]["offset"]:], "Lexi")

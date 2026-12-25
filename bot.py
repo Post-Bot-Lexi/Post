@@ -86,7 +86,7 @@ WEBHOOK_SECRET_TOKEN = os.environ.get("WEBHOOK_SECRET_TOKEN", "").strip()
 REQUIRE_WEBHOOK_SECRET = os.environ.get("REQUIRE_WEBHOOK_SECRET", "true").lower() in {"1", "true", "yes", "on"}
 WEBHOOK_URL = (os.environ.get("WEBHOOK_URL") or os.environ.get("RENDER_EXTERNAL_URL") or (("https://" + os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip()) if os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip() else "")).strip().rstrip("/")
 
-DEFAULT_NON_USER_MESSAGE = '<tg-emoji emoji-id="5929331428780151040">⛔</tg-emoji> Aᴄᴄᴇss Nᴏᴛ Aᴠᴀɪʟᴀʙʟᴇ.\n\nPʟᴇᴀsᴇ Cᴏɴᴛᴀᴄᴛ Tʜᴇ Aᴅᴍɪɴɪsᴛʀᴀᴛᴏʀ.'
+DEFAULT_NON_USER_MESSAGE = '⛔ Aᴄᴄᴇss Nᴏᴛ Aᴠᴀɪʟᴀʙʟᴇ.\nPʟᴇᴀsᴇ Cᴏɴᴛᴀᴄᴛ Tʜᴇ Dᴇᴠᴇʟᴏᴘᴇʀ.\n~ Lexi'
 
 
 def _owner_ids():
@@ -1041,7 +1041,7 @@ def _title_emoji_panel_get(uid):
 
 def _title_emoji_panel_clear(uid, chat_id=None):
     # Emoji browsing is rendered inside the active panel now. Clearing this
-    # marker must never delete a Telegram message; /commands is the only
+    # marker must never delete a Telegram message; /start is the only
     # operation allowed to replace the persistent panel.
     with TITLE_EMOJI_PANELS_LOCK:
         return TITLE_EMOJI_PANELS.pop(int(uid or 0), None)
@@ -1084,7 +1084,7 @@ def title_emoji_panel(uid, chat_id, d):
     mid = int(active[1]) if active and int(active[0]) == int(uid) else 0
     if not mid:
         print(f"TITLE EMOJI PICKER: no active panel uid={uid} chat={chat_id}; refusing to create replacement panel", flush=True)
-        return {"ok": False, "description": "Active panel is unavailable; use /commands to open a fresh panel."}
+        return {"ok": False, "description": "Active panel is unavailable; use /start to open a fresh panel."}
     result = edit(chat_id, mid, _title_emoji_panel_text(), rows, uid=uid)
     if result.get("ok") or "message is not modified" in str(result.get("description") or "").lower():
         _title_emoji_panel_store(uid, mid)
@@ -1147,7 +1147,7 @@ def _private_transient_cleanup_snapshot(chat_id, uid=None, keep_ids=None):
     # Preserve only the active destination panel. Other feature prompts remain
     # transient and are cleaned as before; the shared picker edits this one panel
     # until CONFIRM/CANCEL, so generic cleanup must not delete it mid-selection.
-    for feature in (_forward_feature, _extract_feature, _anime_feature, _change_feature, _auto_feature,
+    for feature in (_forward_feature,  _anime_feature, _change_feature, _auto_feature,
                     _scan_feature, _ongoing_feature, _allpromo_feature):
         states = getattr(feature, "_STATES", None) if feature else None
         if not isinstance(states, dict):
@@ -1273,7 +1273,7 @@ def _remember_panel(uid, chat_id, message_id):
             ACTIVE_PANELS[str(uid)] = panel
             ACTIVE_CHAT_PANELS[int(chat_id)] = (str(uid), int(message_id))
         # Once a transient sendMessage is promoted to the persistent panel,
-        # remove it from transient cleanup tracking. /commands explicitly
+        # remove it from transient cleanup tracking. /start explicitly
         # deletes the previous panel; ordinary navigation edits this same ID.
         try:
             with PRIVATE_TRANSIENT_MESSAGES_LOCK:
@@ -1482,7 +1482,7 @@ def command_panel_send(uid, chat_id, text, keyboard=None, *, direct=True):
         ]
         if stale:
             failed = _delete_command_panel_ids(stale, int(uid))
-            # Persist every failed deletion for retry on the next /commands call.
+            # Persist every failed deletion for retry on the next /start call.
             _command_panel_ids_save(chat_id, failed + [(int(chat_id), new_mid)])
         else:
             _command_panel_ids_save(chat_id, [(int(chat_id), new_mid)])
@@ -1565,7 +1565,7 @@ def _feature_panel_call(feature, method_name, *args):
 
 def panel_send(uid, chat_id, text, keyboard=None):
     # Reuse the runtime panel first, then recover the last persisted panel after
-    # a process restart. Only /commands intentionally creates a fresh panel.
+    # a process restart. Only /start intentionally creates a fresh panel.
     old = _active_panel_for_chat(chat_id)
     if not old:
         try:
@@ -1929,7 +1929,7 @@ def _caption_feature_handle(msg, uid, chat_id):
     state = _session(uid)
     if state.get("flow") != "caption" or state.get("step") != "input":
         return False
-    if command in {"/cancel", "/stop"}:
+    if command == "/cancel":
         _clear_session(uid)
         send(chat_id, "Caption workflow cancelled.")
         return True
@@ -1983,6 +1983,10 @@ def _settings_row(key):
     if not supabase:
         return None
     try:
+        if key in {"public_mode", "non_user_message"} and hasattr(supabase, "raw_db"):
+            saved = supabase.raw_db["settings"].find_one({"_id": "general"}) or {}
+            if key in saved:
+                return saved[key]
         rows = supabase.table("bot_settings").select("key,value").eq("key", key).limit(1).execute().data or []
         value = rows[0].get("value") if rows else None
         with CACHE_LOCK:
@@ -2005,12 +2009,15 @@ def _save_setting(key, value, actor_uid=None):
     if key == "emoji_packs":
         return False
     try:
-        supabase.table("bot_settings").upsert({
-            "key": key,
-            "value": value,
-            "updated_by": int(actor_uid) if actor_uid else None,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        }, on_conflict="key").execute()
+        if key in {"public_mode", "non_user_message"} and hasattr(supabase, "raw_db"):
+            supabase.raw_db["settings"].update_one({"_id": "general"}, {"$set": {key: value}}, upsert=True)
+        else:
+            supabase.table("bot_settings").upsert({
+                "key": key,
+                "value": value,
+                "updated_by": int(actor_uid) if actor_uid else None,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }, on_conflict="key").execute()
         with CACHE_LOCK:
             SETTINGS_CACHE[key] = (time.time(), copy.deepcopy(value))
         return True
@@ -2750,7 +2757,7 @@ def _finish_details_workflow(uid, chat_id):
 
 
 def _details_keyboard():
-    return {"keyboard": [[{"text": "👤 User", "request_users": {"request_id": 78101, "user_is_bot": False, "max_quantity": 1, "request_name": True, "request_username": True}}, {"text": "🤖 Bot", "request_users": {"request_id": 78102, "user_is_bot": True, "max_quantity": 1, "request_name": True, "request_username": True}}], [{"text": "📢 Channel", "request_chat": {"request_id": 78103, "chat_is_channel": True, "request_title": True, "request_username": True}}, {"text": "👥 Group", "request_chat": {"request_id": 78104, "chat_is_channel": False, "request_title": True, "request_username": True}}], [{"text": "🏠 My Channel", "request_chat": {"request_id": 78105, "chat_is_channel": True, "chat_is_created": True, "request_title": True, "request_username": True}}, {"text": "🏠 My Group", "request_chat": {"request_id": 78106, "chat_is_channel": False, "chat_is_created": True, "request_title": True, "request_username": True}}]], "resize_keyboard": True, "is_persistent": True}
+    return {"keyboard": [[{"text": "👤 User", "request_users": {"request_id": 78101, "user_is_bot": False, "max_quantity": 1, "request_name": True, "request_username": True}}, {"text": "🤖 Bot", "request_users": {"request_id": 78102, "user_is_bot": True, "max_quantity": 1, "request_name": True, "request_username": True}}], [{"text": "📢 Channel", "request_chat": {"request_id": 78103, "user_administrator_rights": {"can_manage_chat": True}, "chat_is_channel": True, "request_title": True, "request_username": True}}, {"text": "👥 Group", "request_chat": {"request_id": 78104, "user_administrator_rights": {"can_manage_chat": True}, "chat_is_channel": False, "request_title": True, "request_username": True}}], [{"text": "🏠 My Channel", "request_chat": {"request_id": 78105, "user_administrator_rights": {"can_manage_chat": True}, "chat_is_channel": True, "chat_is_created": True, "request_title": True, "request_username": True}}, {"text": "🏠 My Group", "request_chat": {"request_id": 78106, "user_administrator_rights": {"can_manage_chat": True}, "chat_is_channel": False, "chat_is_created": True, "request_title": True, "request_username": True}}]], "resize_keyboard": True, "is_persistent": True}
 
 def _details_copy_markup(value):
     return {"inline_keyboard": [[{"text": "Copy " + str(value), "copy_text": {"text": str(value)}}]]}
@@ -3062,7 +3069,13 @@ BUTTON_EMOJI_DEFAULTS = {
 }
 
 def _nonuser_message_payload():
-    raw=_setting("non_user_message", DEFAULT_NON_USER_MESSAGE)
+    raw=_setting("non_user_message")
+    if not raw:
+        offset = len(DEFAULT_NON_USER_MESSAGE[:-4].encode("utf-16-le")) // 2
+        return DEFAULT_NON_USER_MESSAGE, [
+            dict(type="bold", offset=offset, length=4),
+            dict(type="text_link", offset=offset, length=4, url="https://t.me/lexxiowner"),
+        ]
     if isinstance(raw,dict): return str(raw.get("text") or ""), _entity_payload(raw.get("entities") or [])
     return str(raw or DEFAULT_NON_USER_MESSAGE),[]
 
@@ -3457,7 +3470,7 @@ def new_draft(uid):
         "button_row_explicit": [False],
         "button_format": None,
         "targets": _post_defaults(),
-        "target": _POST_DEFAULT,
+        "target": (_post_defaults() or [{}])[0].get("id", ""),
         "target_type": "chat" if _POST_DEFAULT else "",
         "target_name": "",
         "target_link": "",
@@ -3736,8 +3749,6 @@ def font_prompt(uid,chat_id,mid,style_id):
 def post_menu_rows(owner=False):
     rows = [[btn("New Post", "post_new"), btn("Import Post", "post_import")],
             [btn("Drafts", "post_drafts")]]
-    if owner:
-        rows[-1].append(btn("HTML Widget", "post_widget"))
     return rows + [[btn("Back", "root")]]
 
 
@@ -3748,22 +3759,6 @@ def post_menu(chat_id, mid=None, uid=None):
     if mid:
         return edit(chat_id, mid, text, rows, uid=uid)
     return command_panel_send(uid, chat_id, text, rows)
-
-
-def _send_widget(uid, msg):
-    try:
-        source = widget.read_input(msg, tg, _tg_session(), BOT_TOKEN)
-        result = tg("sendWidget", widget.build_payload(uid, source, allow_queries=True))
-    except UnicodeDecodeError:
-        return send(uid, "Save your HTML as UTF-8 and try again.")
-    except ValueError as exc:
-        return send(uid, str(exc))
-    except requests.RequestException:
-        return send(uid, "Telegram could not download the HTML file. Try again.")
-    if not result.get("ok"):
-        return send(uid, "Widget failed. " + str(result.get("description", ""))[:240])
-    _clear_session(uid)
-    return send(uid, "✨ Widget sent.")
 
 
 def _builder_preview_record(uid,pid):
@@ -3834,7 +3829,7 @@ def _draft_panel_delete_refs(uid, pid):
     refs = _draft_panel_refs_load(uid, pid)
     for key, item in refs.items():
         # The active Builder panel is never deleted during ordinary navigation
-        # or draft deletion. It is reused for the next screen; /commands is the
+        # or draft deletion. It is reused for the next screen; /start is the
         # only path that intentionally starts a fresh panel.
         if key in {"builder", "preview"} or not isinstance(item, dict):
             continue
@@ -4056,7 +4051,7 @@ def _edit_video_cover(payload, item, image_document):
 
 def builder(chat_id,mid,d):
     # Reuse the same Builder panel on every navigation/back/delivery return.
-    # A fresh panel is created only when no active panel exists (e.g. /commands).
+    # A fresh panel is created only when no active panel exists (e.g. /start).
     uid=int(d.get("created_by") or 0)
     pid=str(d.get("id") or "")
     active_panel=_active_panel_for_chat(chat_id)
@@ -4639,9 +4634,8 @@ _POST_DEFAULT = os.getenv("POST_DESTINATION_ID", "").strip()
 
 
 def _post_defaults():
-    if not _POST_DEFAULT:
-        return []
-    return [{"type": "channel", "id": _POST_DEFAULT, "title": ""}]
+    values = _POST_DEFAULT if isinstance(_POST_DEFAULT, (list, tuple)) else [_POST_DEFAULT]
+    return [{"type": "channel", "id": str(value), "title": ""} for value in values[:3] if value]
 
 
 def _destination_targets(d):
@@ -5939,6 +5933,11 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         ])
         return True
 
+    if (s.get("flow") == "users" and owner_settings._GRANTS.get(uid) != "/access_settings" or
+            s.get("flow") == "admin" and step == "nonuser" and owner_settings._GRANTS.get(uid) != "/nonuser_message_settings"):
+        _clear_session(uid)
+        return True
+
     if s.get("flow") == "users" and step == "add":
         if not is_admin(uid):
             _clear_session(uid); return True
@@ -6007,7 +6006,8 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             input_entities=msg.get("entities") if msg.get("text") is not None else msg.get("caption_entities")
             ok, err = _save_nonuser_message(uid, text, input_entities or [])
             _clear_session(uid)
-            panel_send(uid, chat_id, _page_text("admin_root"), [[btn("🔤 FONT","font")],[btn("📝 POST","post")],[btn("👥 USERS","users")],[btn("🚫 NON-USER MESSAGE","nonuser_message")]])
+            owner_settings._GRANTS.pop(uid, None)
+            panel_send(uid, chat_id, _page_text("admin_root"), root_menu_rows(True))
             if not ok:
                 send(chat_id, f"❌ {err}")
             return True
@@ -6832,7 +6832,7 @@ def callback(cq):
                 print("SETTINGS ERROR", type(exc).__name__, flush=True)
                 return send(uid, "Could not open settings. Check storage and retry.")
         if is_admin(uid) and (data.startswith("settings_feature:")
-                or data in {"post", "font", "users", "nonuser_message", "admin_feature:drafts"}):
+                or data in {"post", "font"}):
             _cancel_user_feature_workflows(uid, cid)
         if data.startswith("as:"):
             from features import auto_settings
@@ -6887,6 +6887,14 @@ def _callback_impl(cq):
             print(f"ALLPROMO CALLBACK ERROR uid={uid}: {allpromo_callback_exc}", flush=True)
             traceback.print_exc()
             answer(cq.get("id"), "Could not process this action.", True)
+            return
+    if data == "nonuser_message" or data == "public_toggle" or data == "users" or data.startswith(("users_", "user_")):
+        expected = "/nonuser_message_settings" if data == "nonuser_message" else "/access_settings"
+        if not is_admin(uid) or cid != uid or owner_settings._GRANTS.get(uid) != expected:
+            return
+    if data.startswith(("scan:", "scam:", "addadmin_")):
+        expected = "/add_admin" if data.startswith("addadmin_") else "/replace_links"
+        if not is_admin(uid) or cid != uid or owner_settings._GRANTS.get(uid) != expected:
             return
     if _addadmin_feature and data.startswith("addadmin_"):
         try:
@@ -7050,9 +7058,6 @@ def _callback_impl(cq):
         if feature_name != "details" and _session(uid).get("flow") == "details":
             _clear_session(uid)
             _dismiss_native_reply_keyboard(cid)
-        if feature_name == "drafts":
-            drafts_menu(cid, mid, uid)
-            return
         if feature_name not in owner_settings.FEATURES or cid != uid:
             return
         TG_LOCAL.menu_task_mid = mid
@@ -7220,12 +7225,6 @@ def _callback_impl(cq):
                 return
             _prompt(uid, "post_import", "source", mid=mid, pid=pid)
             edit(cid, mid, "IMPORT INTO THIS POST\n━━━━━━━━━━━━━━━━━━\n\nForward the source post to replace text, media, and supported buttons. Name and destination stay unchanged.", [[btn("Cancel", f"p_open:{pid}", style="danger")]])
-        return
-    if data == "post_widget":
-        if is_admin(uid) and uid == cid and (message.get("chat") or {}).get("type") == "private":
-            _prompt(uid, "widget", "html", mid=mid)
-            edit(cid, mid, "HTML WIDGET\n\nSend HTML text or a UTF-8 .html file to create a protected widget here in your private chat.",
-                 [[btn("Back", "post")]])
         return
     if data == "post_import":
         _prompt(uid, "post_import", "source", mid=mid)
@@ -7884,12 +7883,6 @@ except Exception as _fake_import_error:
     print(f"FAKE FEATURE IMPORT ERROR: {_fake_import_error}", flush=True)
 
 try:
-    from features import extract as _extract_feature
-except Exception as _extract_import_error:
-    _extract_feature = None
-    print(f"EXTRACT FEATURE IMPORT ERROR: {_extract_import_error}", flush=True)
-
-try:
     from features import change as _change_feature
 except Exception as _change_import_error:
     _change_feature = None
@@ -7944,7 +7937,7 @@ if _ongoing_feature:
     try:
         _ongoing_feature.set_source_markup_lookup(_lookup_source_keyboard)
         if supabase:
-            _ongoing_feature.set_settings_collection(supabase.raw_db["ongoing_settings"])
+            _ongoing_feature.set_settings_collection(supabase.raw_db["settings"])
     except Exception as _ongoing_setup_error:
         print(f"ONGOING FEATURE STORAGE SETUP ERROR: {_ongoing_setup_error}", flush=True)
 
@@ -7987,13 +7980,18 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False, skip_auto=Fa
                     _dismiss_native_reply_keyboard(uid)
         return {"ok": True, "description": "Superseded workflow cleanup"}
 
+    owner_settings._GRANTS.pop(uid, None)
     replace_media.clear(uid)
-    for feature in (_fake_feature, _scan_feature, _forward_feature, _extract_feature, _anime_feature,
+    for feature in (_fake_feature, _scan_feature, _forward_feature,  _anime_feature,
                     _change_feature, _auto_feature, _ongoing_feature, _allpromo_feature, _addadmin_feature):
         if skip_auto and feature is _auto_feature:
             continue
         if feature is _auto_feature and feature:
+            if not explicit and (feature._load_job(uid) or {}).get("step") == "mt_reconnect":
+                continue
             feature.clear_saved(tg, uid)
+            continue
+        if feature and feature is _anime_feature and not explicit and (getattr(feature, "_STATES", {}).get(uid) or {}).get("mt_reconnect"):
             continue
         handler = getattr(feature, "handle_message", None) if feature else None
         if not callable(handler):
@@ -8012,9 +8010,9 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False, skip_auto=Fa
 
 
 PROMPT_COMMANDS = {
-    "/caption", "/copy_messages", "/allpromo", "/extract", "/change", "/auto",
+    "/caption", "/copy_messages", "/allpromo", "/change", "/auto",
     "/add_admin", "/replace_links", "/details", "/anime", "/fake_buttons",
-    "/ongoing", "/ong_settings", "/export", "/done", "/cancel", "/stop", "/reset",
+    "/ongoing", "/ong_settings", "/export", "/done", "/cancel",
 }
 
 
@@ -8035,7 +8033,7 @@ def _in_workflow(uid):
     if _session(uid).get("flow"):
         return True
     return any(uid in getattr(module, "_STATES", {}) for module in (
-        replace_media, _fake_feature, _scan_feature, _forward_feature, _extract_feature,
+        replace_media, _fake_feature, _scan_feature, _forward_feature,
         _anime_feature, _change_feature, _auto_feature, _ongoing_feature,
         _allpromo_feature, _addadmin_feature) if module)
 
@@ -8075,6 +8073,9 @@ def process_message(msg):
             _clear_session(uid)
             return
         if is_admin(uid):
+            if command in owner_settings.PROTECTED or command in owner_settings.SETTINGS:
+                if uid in PICKER_ANCHORS:
+                    _dismiss_native_reply_keyboard(uid)
             if command in owner_settings.PROTECTED:
                 _cancel_user_feature_workflows(uid, uid)
                 return owner_settings.challenge(ui, uid, command)
@@ -8092,8 +8093,6 @@ def process_message(msg):
             if editor.get("flow") == "auto_settings" and editor.get("waiting"):
                 from features import auto_settings
                 return auto_settings.message(ui, msg, command)
-        if not command and is_admin(uid) and _session(uid).get("flow") == "widget":
-            return _send_widget(uid, msg)
         if not command and is_admin(uid) and replace_media.receive(sys.modules[__name__], uid, msg):
             return
         if not command and _auto_feature and uid in _auto_feature._STATES and is_admin(uid):
@@ -8165,7 +8164,7 @@ def _process_message_impl(msg):
     incoming_text = str(msg.get("text") or "").strip()
     is_slash_command = incoming_text.startswith("/") and not _forwarded(msg)
     incoming_command = incoming_text.split(maxsplit=1)[0].split("@", 1)[0].lower() if is_slash_command else ""
-    core_panel_commands = {"/start", "/commands", "/settings", "/post", "/font_changer", "/edit", "/alarms", "/reminders", "/export"}
+    core_panel_commands = {"/start", "/settings", "/post", "/font_changer", "/edit", "/alarms", "/reminders", "/export"}
     if incoming_command in owner_settings.PROTECTED:
         return
     current_state = _session(uid)
@@ -8185,7 +8184,7 @@ def _process_message_impl(msg):
                 uid, cid,
                 notify=False,
                 skip_auto=incoming_command == "/auto",
-                explicit=incoming_command in {"/cancel", "/stop", "/reset"},
+                explicit=incoming_command in {"/cancel"},
             )
             current_state = {}
     if is_private_admin_input:
@@ -8194,18 +8193,18 @@ def _process_message_impl(msg):
             ui = sys.modules[__name__]
             try:
                 recovering = key == "auto" and _auto_feature._load_job(uid)
-                if not recovering and owner_settings.missing(ui, key):
-                    return owner_settings.show(ui, uid, key, notice="Complete setup, then reopen this feature.")
                 if not recovering and key in {"auto", "add_admin", "anime"} and not owner_settings.mt_ready():
                     return owner_settings.show(ui, uid, "mtproto")
+                if not recovering and owner_settings.missing(ui, key):
+                    return owner_settings.show(ui, uid, key, notice="Complete setup, then reopen this feature.")
             except Exception as exc:
                 print("FEATURE SETUP ERROR", type(exc).__name__, flush=True)
                 return send(uid, "Could not read setup. Check MongoDB and reopen settings.")
         if incoming_command == "/replace_media":
             replace_media.start(sys.modules[__name__], uid)
             return
-        if incoming_command in {"/cancel", "/stop", "/reset"}:
-            send(cid, "✨ Process reset." if incoming_command == "/reset" else "✨ Process cancelled.")
+        if incoming_command in {"/cancel"}:
+            send(cid, "✨ Process cancelled.")
             return
     # /caption is an isolated formatter; route it before other message consumers.
     if is_private_admin_input and (incoming_command == "/caption" or current_state.get("flow") == "caption"):
@@ -8269,7 +8268,7 @@ def _process_message_impl(msg):
             if incoming_command == "/fake_buttons":
                 send(cid, "Could not start /fake_buttons. Please check the service logs.")
 
-    if (_scan_feature and not (is_slash_command and incoming_command in core_panel_commands)
+    if (_scan_feature and owner_settings._GRANTS.get(uid) == "/replace_links" and not (is_slash_command and incoming_command in core_panel_commands)
             and not incoming_text.lower().startswith("/replace_links")):
         try:
             if _feature_panel_call(_scan_feature, "handle_message", msg, tg, is_admin, ADMIN_IDS):
@@ -8337,19 +8336,6 @@ def _process_message_impl(msg):
                     tg("sendMessage", {"chat_id": cid, "text": "Could not start /copy_messages. The error was logged; please try again shortly."})
                 except Exception:
                     pass
-    # /extract owns its private source-range forwarding workflow.
-    if _extract_feature and not (is_slash_command and incoming_command in core_panel_commands):
-        try:
-            if _feature_panel_call(_extract_feature, "handle_message", msg, tg, is_admin, ADMIN_IDS):
-                return
-        except Exception as exc:
-            print(f"EXTRACT FEATURE ERROR uid={uid} chat={cid}: {exc}", flush=True)
-            traceback.print_exc()
-            if is_slash_command and incoming_command == "/extract":
-                try:
-                    tg("sendMessage", {"chat_id": cid, "text": "<i>Could not start /extract. Please try again.</i>", "parse_mode": "HTML"})
-                except Exception:
-                    pass
     # /auto owns the complete Anime publishing pipeline; route it before the
     # legacy /anime and /change handlers so source messages stay with the job.
     if _auto_feature and not (is_slash_command and incoming_command in core_panel_commands):
@@ -8395,7 +8381,8 @@ def _process_message_impl(msg):
                     pass
     # /add_admin owns its user and chat pickers; route shared-user/chat updates
     # before the generic share-notification cleanup below.
-    if _addadmin_feature:
+    if (_addadmin_feature and owner_settings._GRANTS.get(uid) == "/add_admin"
+            and not incoming_text.lower().startswith("/add_admin")):
         try:
             if _feature_panel_call(_addadmin_feature, "handle_message", msg, tg, is_admin, ADMIN_IDS):
                 return
@@ -8659,6 +8646,9 @@ def _process_message_impl(msg):
     if state.get("active_destination_draft") and not chat_shared and not users_shared:
         forwarded_target=_forwarded_destination(msg)
         if forwarded_target:
+            from features.destination_picker import can_manage
+            if not can_manage(tg, uid, forwarded_target["id"]):
+                return send(uid, "Cannot verify Can Manage Chat. Select a chat you manage.")
             pid=str(state.get("active_destination_draft") or "")
             d=draft_load(pid,uid)
             picker_type=str((state.get("destination_picker") or {}).get("type") or "")
@@ -8726,10 +8716,10 @@ def _process_message_impl(msg):
         return
     text=str(msg.get("text") or "")
     command=text.split(maxsplit=1)[0].split("@",1)[0].lower() if text else ""
-    if command in {"/start", "/commands", "/settings", "/post", "/font_changer", "/edit", "/alarms", "/reminders", "/export"}:
+    if command in {"/start", "/settings", "/post", "/font_changer", "/edit", "/alarms", "/reminders", "/export"}:
         print(f"PROCESS COMMAND uid={uid} command={command} elapsed={time.monotonic()-started_at:.2f}s", flush=True)
         log_activity(uid, "command", {"command": command}); _clear_session(uid)
-        if command in {"/start", "/commands"}:
+        if command in {"/start"}:
             root_admin = is_admin(uid)
             rows = root_menu_rows(root_admin)
             root_text = _page_text("admin_root" if root_admin else "user_root")
@@ -9400,7 +9390,7 @@ def _owner_chat_action_for_update(data):
     )
     # Ordinary messages, menu navigation, and routine callbacks must never
     # display an Action Status. Only the task workflows below may show it.
-    task_commands = {"change", "copy_messages", "extract"}
+    task_commands = {"change", "copy_messages"}
     message = payload.get("message") if isinstance(payload.get("message"), dict) else payload
     text = str(message.get("text") or message.get("caption") or "").strip()
     command = re.match(r"^/([a-z0-9_]+)(?:@[a-z0-9_]+)?(?:\s|$)", text, re.IGNORECASE)
@@ -9409,7 +9399,7 @@ def _owner_chat_action_for_update(data):
 
     callback_data = str(payload.get("data") or "").strip().lower()
     if callback_data:
-        callback_action = re.match(r"^(change|copy|extract)(?:[:_]|$)", callback_data)
+        callback_action = re.match(r"^(change|copy)(?:[:_]|$)", callback_data)
         if callback_action:
             return "typing"
     return None
@@ -9605,15 +9595,10 @@ BOT_COMMANDS = [
     ("copy_messages", "Copy messages to selected chats"),
     ("caption", "Generate and send three caption formats"),
     ("fake_buttons", "Add Fake Quality Buttons"),
-    ("extract", "Messages with selected skips"),
     ("replace_media", "Replace media on forwarded channel posts"),
     ("allpromo", "Broadcast to selected destinations"),
-    ("add_admin", "Promote selected users in a channel or group"),
     ("font_changer", "Font Changer"),
     ("details", "Get Telegram IDs of users, bots and chats"),
-    ("commands", "Open the main menu"),
-    ("reset", "Reset the current process"),
-    ("stop", "Stop the active process"),
     ("done", "Finish the current selection"),
     ("cancel", "Cancel the active process"),
 ]

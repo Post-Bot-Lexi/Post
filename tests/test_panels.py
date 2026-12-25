@@ -262,7 +262,7 @@ class SettingsMenuTests(unittest.TestCase):
         callbacks = [button.get("callback_data") for row in rows for button in row]
         self.assertIn("cfg:open:post", callbacks)
         self.assertIn("cfg:open:copy", callbacks)
-        self.assertIn("cfg:open:extract", callbacks)
+        self.assertNotIn("cfg:open:extract", callbacks)
         self.assertIn("cfg:open:fake", callbacks)
         self.assertNotIn("settings_feature:empty", callbacks)
         self.assertNotIn("settings_feature:replace", callbacks)
@@ -690,8 +690,8 @@ class PersistentPanelTests(unittest.TestCase):
             commands,
             [
                 "start", "post", "edit", "auto", "anime", "change", "ongoing",
-                "copy_messages", "caption", "fake_buttons", "extract", "replace_media",
-                "allpromo", "add_admin", "font_changer", "details", "commands", "reset", "stop", "done", "cancel",
+                "copy_messages", "caption", "fake_buttons", "replace_media",
+                "allpromo", "font_changer", "details", "done", "cancel",
             ],
         )
         self.assertNotIn("replace", commands)
@@ -1008,7 +1008,6 @@ class ActiveWorkflowPromptCleanupTests(unittest.TestCase):
             patch.object(bot, "BUILDER_PREVIEWS", {}),
             patch.object(bot, "PRIVATE_TRANSIENT_MESSAGES", {chat_id: [77, 78, 88]}),
             patch.object(bot, "_forward_feature", feature),
-            patch.object(bot, "_extract_feature", None),
             patch.object(bot, "_anime_feature", None),
             patch.object(bot, "_change_feature", None),
             patch.object(bot, "_scan_feature", None),
@@ -1043,9 +1042,9 @@ class WorkflowCancellationKeyboardTests(unittest.TestCase):
             patch.object(bot, "tg", side_effect=fake_tg),
             patch.object(bot, "is_admin", return_value=True),
             patch.object(bot, "ADMIN_IDS", {uid}),
+            patch.dict(bot.owner_settings._GRANTS, {uid: "/replace_links"}),
             patch.object(bot, "_scan_feature", feature),
             patch.object(bot, "_forward_feature", None),
-            patch.object(bot, "_extract_feature", None),
             patch.object(bot, "_anime_feature", None),
             patch.object(bot, "_change_feature", None),
         ):
@@ -1076,12 +1075,12 @@ class DoneWorkflowRoutingTests(unittest.TestCase):
             patch.object(bot, "is_admin", return_value=True),
             patch.object(bot, "_session", return_value={}),
             patch.object(bot, "_cancel_user_feature_workflows") as cancel,
+            patch.dict(bot.owner_settings._GRANTS, {uid: "/replace_links"}),
             patch.object(bot, "_scan_feature", feature),
             patch.object(bot, "_ongoing_feature", None),
             patch.object(bot, "_allpromo_feature", None),
             patch.object(bot, "_fake_feature", None),
             patch.object(bot, "_forward_feature", None),
-            patch.object(bot, "_extract_feature", None),
             patch.object(bot, "_anime_feature", None),
             patch.object(bot, "_change_feature", None),
         ):
