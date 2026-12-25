@@ -320,8 +320,8 @@ class OngoingFeatureTests(unittest.TestCase):
             and "keyboard" in payload["reply_markup"]
         )
         keyboard = anchor["reply_markup"]["keyboard"]
-        self.assertEqual(keyboard[0][0]["text"], "ᴄʜᴀɴɴᴇʟ")
-        self.assertEqual(keyboard[0][1]["text"], "ɢʀᴏᴜᴘ")
+        self.assertEqual(keyboard[0][0]["text"], "Cʜᴀɴɴᴇʟ")
+        self.assertEqual(keyboard[0][1]["text"], "Gʀᴏᴜᴘ")
         self.assertEqual(keyboard[1][0]["text"], "ᴄᴏɴғɪʀᴍ")
         self.assertTrue(keyboard[0][0]["request_chat"]["chat_is_channel"])
         self.assertFalse(keyboard[0][1]["request_chat"]["chat_is_channel"])

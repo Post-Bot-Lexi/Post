@@ -181,3 +181,170 @@ class TestRateLimits(TestCase):
             status, _ = allpromo._copy_one(send, 1, 2, -1001, {}, cancelled)
         self.assertEqual(status, "cancelled")
         self.assertEqual(session.post.call_count, 1)
+
+
+    def test_multiple_quality_resume_keeps_receipts_and_pending_edit(self):
+        from features import change
+        db = _MemoryCollection()
+        task = dict(change_task_id="multi", multiple_quality=True, quality_final=1,
+                    caption="Episode {count}", progress_message_id=700, destination_ids=[-11, -12])
+        db.insert_one({"_id": "7:multi", "uid": 7, "task": task})
+        sends, edits = [], []
+        markup = {"inline_keyboard": [[{"text": "Watch Now", "url": "https://example.org"}]]}
+        sources = [{"message_id": mid, "video": {"file_id": str(mid)}, "reply_markup": markup}
+                   for mid in (21, 22)]
+
+        def tg(method, payload):
+            if method == "copyMessage":
+                self.assertEqual(payload["reply_markup"], markup)
+                sends.append((payload["chat_id"], payload["message_id"]))
+                return {"ok": True, "result": {"message_id": 100 + payload["message_id"]}}
+            if method == "editMessageCaption":
+                self.assertEqual(payload["reply_markup"], markup)
+                key = payload["chat_id"], payload["message_id"]
+                edits.append(key)
+                if key == (-12, 122) and edits.count(key) == 1:
+                    raise SystemExit
+            return {"ok": True, "result": {"message_id": payload.get("message_id", 0)}}
+
+        def run(job):
+            return change._copy_multiple_quality_rounds(
+                tg, 7, job, -10, 21, 22, [-11, -12], "token", source_messages=sources)
+        with patch.object(change, "_QUEUE_ITEMS_COLLECTION", db):
+            with self.assertRaises(SystemExit):
+                run(task)
+            saved = db.find_one({"_id": "7:multi"})["task"]
+            self.assertEqual(saved["change_delivery_cursors"]["-12"]["phase"], "editing")
+            self.assertEqual(saved["change_delivery_cursors"]["-11"]["message_id"], 22)
+            self.assertIn("Total deliveries: 4", run(saved))
+            self.assertCountEqual(sends, [(d, m) for d in (-11, -12) for m in (21, 22)])
+            self.assertEqual(edits.count((-12, 122)), 2)
+            self.assertEqual(len(edits), 5)
+
+    def test_change_wait_preserves_rejection_and_blocks_unknown_result(self):
+        from features import change
+        db = _MemoryCollection()
+        db.insert_one({"_id": "7:job", "uid": 7, "task": {"change_task_id": "job"}})
+        session = Mock()
+        session.post.side_effect = [response(29), TimeoutError(), response()]
+
+        def send():
+            saved = db.find_one({"_id": "7:job"})["task"]
+            receipt = change._ChangeReceipt(7, saved, -1001)
+            receipt.send(8, lambda: limits.post(session, "copyMessage").json())
+        with patch.object(change, "_QUEUE_ITEMS_COLLECTION", db):
+            with patch.object(limits.time, "sleep", side_effect=SystemExit), self.assertRaises(SystemExit):
+                send()
+            self.now += 12
+            with patch.object(limits.time, "sleep", self.sleep), self.assertRaises(TimeoutError):
+                send()
+            self.assertEqual(self.now, 129)
+            with self.assertRaises(change._ChangeQueueCheckpointFailed):
+                send()
+            self.assertEqual(session.post.call_count, 2)
+
+    def test_broadcast_restarts_at_rejected_recipient_only(self):
+        from features import allpromo
+        pending, session = _MemoryCollection(), Mock()
+        session.post.side_effect = [response(), response(45), response(), response()]
+        calls = []
+
+        def tg(method, payload):
+            if method == "copyMessage":
+                calls.append((payload["chat_id"], self.now))
+                return limits.post(session, method, json=payload).json()
+            return {"ok": True, "result": {"message_id": 101}}
+
+        state = {"step": "sending", "cancel_event": threading.Event()}
+        with patch.object(allpromo, "_PENDING", pending), patch.object(allpromo, "_STATES", {7: state}):
+            with patch.object(limits.time, "sleep", side_effect=SystemExit), self.assertRaises(SystemExit):
+                allpromo._run_delivery(tg, 7, state, 8, [-11, -12, -13], None)
+            self.assertEqual(pending.find_one({"_id": 7})["offset"], 1)
+            allpromo._STATES.clear()
+            self.now += 10
+            # Use the task's own deadline even when no global deadline survives.
+            with patch.object(limits, "gate", limits.Deadlines(clock=lambda: self.now)), \
+                    patch.object(limits.time, "sleep", self.sleep):
+                allpromo.recover_pending(tg, lambda _: True, {7}, pending)
+                allpromo._STATES[7]["worker"].join(3)
+            self.assertEqual(calls, [(-11, 100), (-12, 100), (-12, 145), (-13, 145)])
+            self.assertIsNone(pending.find_one({"_id": 7}))
+            self.assertEqual(allpromo._STATES[7]["step"], "finished")
+
+    def test_cancel_forgets_rejected_broadcast_before_restart(self):
+        from features import allpromo
+        pending = _MemoryCollection()
+        state = {"step": "sending", "cancel_event": threading.Event()}
+        with patch.object(allpromo, "_PENDING", pending), patch.object(allpromo, "_STATES", {7: state}):
+            transition = allpromo._checkpoint(7, state, {"source_mid": 8})
+            transition(3600)
+            allpromo._cancel(state)
+            self.assertIsNone(pending.find_one({"_id": 7}))
+            with self.assertRaises(limits.OperationCancelled):
+                transition(None)
+
+
+class CopyCheckpointTests(TestCase):
+    def test_two_destinations_restart_and_single_recovery_claim(self):
+        from features import copy_queue, forward
+
+        now = [100.0]
+        deadlines, items = _MemoryCollection(), _MemoryCollection()
+        gate = limits.Deadlines(deadlines, clock=lambda: now[0])
+        items.insert_one({"uid": 7, "_id": "one", "sequence": 1, "mid": 101, "status": "queued",
+                          "first": [{"message_id": i} for i in range(1, 5)], "last": None,
+                          "source": 7, "count": 4, "destinations": [{"id": -11}, {"id": -12}]})
+        sends, reports = [], []
+        session = Mock()
+
+        def post(url, json):
+            key = (json["chat_id"], json["message_id"])
+            sends.append(key)
+            if key == (-12, 3) and sends.count(key) == 1:
+                return response(37)
+            return response()
+
+        session.post.side_effect = post
+
+        def tg(method, payload):
+            if method == "copyMessage":
+                return limits.post(session, method, json=payload).json()
+            if method == "editMessageText":
+                reports.append(payload)
+            return {"ok": True}
+
+        with (patch.object(copy_queue, "_ITEMS", items), patch.object(forward, "_STATES", {}),
+              patch.object(limits, "gate", gate)):
+            with patch.object(limits.time, "sleep", side_effect=SystemExit), self.assertRaises(SystemExit):
+                copy_queue._run(tg, 7, {}, copy_queue.tasks(7), threading.Event(), forward._send_range)
+            saved = copy_queue.tasks(7)
+            checkpoint = saved[0]
+            self.assertEqual(checkpoint["status"], "waiting")
+            self.assertEqual(checkpoint["cursor"]["destination"], 1)
+            self.assertEqual(checkpoint["cursor"]["offset"], 2)
+            self.assertEqual(checkpoint["retry_at"], 137)
+            now[0] += 15
+            restored = limits.Deadlines(deadlines, clock=lambda: now[0])
+            with (patch.object(limits, "gate", restored),
+                  patch.object(limits.time, "sleep", lambda t: now.__setitem__(0, now[0] + t))):
+                forward.recover_pending(tg, lambda _: True, {7}, lambda _: [(7, 101)])
+                forward._STATES[7]["worker"].join(3)
+                copy_queue._run(tg, 7, {}, saved, threading.Event(), forward._send_range)
+            self.assertEqual(now[0], 137)
+            self.assertEqual(sends, [(-11, i) for i in (1, 2, 3, 4)] + [(-12, i) for i in (1, 2, 3, 3, 4)])
+            self.assertEqual(copy_queue.tasks(7), [])
+            self.assertEqual([r["message_id"] for r in reports], [101, 101])
+            self.assertEqual(reports[-1]["text"].count("4 copied"), 2)
+
+    def test_cancel_while_owning_retry_prevents_resume(self):
+        from features import copy_queue
+        db = _MemoryCollection()
+        key = {"uid": 7, "_id": "one"}
+        db.insert_one(dict(key, status="running"))
+        with patch.object(copy_queue, "_ITEMS", db):
+            checkpoint = copy_queue._checkpoint(key, {"offset": 3})
+            checkpoint(500)
+            copy_queue.clear(7)
+            with self.assertRaises(limits.OperationCancelled):
+                checkpoint(None)
+            self.assertFalse(copy_queue.tasks(7))

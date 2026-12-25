@@ -2,6 +2,7 @@
 import copy
 import html
 import re
+from core import telegram_limits
 import threading
 import time
 
@@ -513,7 +514,7 @@ def _apply(tg, uid, state, retry_only=False):
         if permission_key not in permission_cache:
             permission_cache[permission_key] = _can_edit(tg, record["source_chat"])
         allowed, reason = permission_cache[permission_key]
-        result = {"ok": False, "description": reason} if not allowed else tg(method, payload)
+        result = {"ok": False, "description": reason} if not allowed else telegram_limits.call(tg, method, payload)
         description = str(result.get("description") or "")
         if result.get("ok") or "message is not modified" in description.lower():
             record["edited"] = True

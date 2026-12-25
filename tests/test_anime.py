@@ -392,7 +392,7 @@ class AnimeCountTests(unittest.TestCase):
         self.assertEqual(state["post_quality_counts"], [1, 1])
 
 
-    def test_anime_sends_same_post_to_destinations_in_parallel(self):
+    def test_anime_sends_same_post_to_destinations_in_order(self):
         destinations = [
             {"id": -1001, "title": "First"},
             {"id": -1002, "title": "Second"},
@@ -403,9 +403,12 @@ class AnimeCountTests(unittest.TestCase):
             sent.append((destination, payload, count_value, quality_stage))
             return {"ok": True, "result": {"message_id": destination}}
         with patch.object(anime, "_send_post_with_retry", side_effect=fake_send):
-            results = anime._send_destinations_parallel(
+            results = anime._send_destinations_in_order(
                 lambda method, payload: {"ok": True}, destinations, post, 3, 2
             )
+            first = next(results)
+            self.assertEqual([item[0] for item in sent], [-1001])
+            results = [first, *results]
         self.assertEqual([item[1] for item in results], [-1001, -1002])
         self.assertEqual([item[0] for item in sent], [-1001, -1002])
         self.assertTrue(all(item[1] == post and item[2:] == (3, 2) for item in sent))
@@ -790,7 +793,7 @@ class AnimeDestinationPickerTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(state["request_ids"], {"channel": 123, "group": 124})
         labels = [button["text"] for row in first["keyboard"] for button in row]
-        self.assertEqual(labels, ["CHANNEL", "GROUP", "CONFIRM"])
+        self.assertEqual(labels, ["Cʜᴀɴɴᴇʟ", "Gʀᴏᴜᴘ", "ᴄᴏɴғɪʀᴍ"])
 
     def test_target_validation_reuses_bot_id_and_avoids_duplicate_lookups(self):
         calls = []
@@ -955,7 +958,7 @@ class AnimeBulkSourceRangeTests(unittest.TestCase):
         self.assertIn("Message 106: Message can't be forwarded", report)
         self.assertIn("10 (missing 1080)", report)
 
-    def test_bulk_range_retries_transient_server_error_and_records_permanent_failure(self):
+    def test_bulk_range_retries_only_flood_wait_and_records_permanent_failure(self):
         uid = 98766
         state = {
             "step": "bulk_fetching",
@@ -968,8 +971,8 @@ class AnimeBulkSourceRangeTests(unittest.TestCase):
             if method == "forwardMessage":
                 source_id = payload["message_id"]
                 calls.append(source_id)
-                if source_id == 501 and calls.count(501) == 1:
-                    return {"ok": False, "error_code": 500, "description": "Internal server error"}
+                if source_id == 501 and calls.count(501) <= 5:
+                    return {"ok": False, "error_code": 429, "parameters": {"retry_after": 2}}
                 if source_id == 501:
                     return {"ok": True, "result": {
                         "message_id": 9001,
@@ -983,11 +986,12 @@ class AnimeBulkSourceRangeTests(unittest.TestCase):
             return {"ok": True, "result": {"message_id": 7000}}
         with patch.object(anime, "_persist_state", return_value=True), \
              patch.object(anime, "_send_prompt"), patch.object(anime, "_bulk_prompt"), \
-             patch.object(anime.time, "sleep"):
+             patch.object(anime.time, "sleep") as sleep:
             anime._bulk_scan_source_range(
                 fake_tg, uid, state, 501, 502, source_chat_id=-100123456789
             )
-        self.assertEqual(calls, [501, 501, 502])
+        self.assertEqual(calls, [501] * 6 + [502])
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [2] * 5)
         self.assertEqual(state["bulk_links"]["12"]["720"]["dm_message_ids"], [9001])
         self.assertEqual(state["bulk_forward_failures"][0]["source_message_id"], 502)
 
@@ -1592,22 +1596,17 @@ class AnimeTQueueTests(unittest.TestCase):
              patch.object(anime, "_persist_state", return_value=True):
             anime.recover_queued_tasks(fake_tg, lambda user_id: True, {uid})
 
-        self.assertTrue(state["queue_recovery_separate_panel"])
-        self.assertEqual(state["queue_recovery_saved_step"], "range_complete")
-        self.assertFalse(any(
-            method == "editMessageText" and payload.get("message_id") == 990
-            for method, payload in calls
-        ))
-        self.assertTrue(any(
-            method == "sendMessage" and payload.get("message_id") is None
-            for method, payload in calls
-        ))
+        self.assertEqual(state["queue_control_panel_id"], 990)
+        self.assertEqual(state["step"], "range_complete")
+        self.assertEqual([(m, p["message_id"]) for m, p in calls], [("editMessageReplyMarkup", 990)])
+        self.assertEqual(calls[0][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
+                         "animeT:queue:continue")
 
         callback = {
             "from": {"id": uid},
             "data": "animeT:queue:continue",
             "message": {
-                "message_id": 991,
+                "message_id": 990,
                 "chat": {"id": uid, "type": "private"},
             },
         }

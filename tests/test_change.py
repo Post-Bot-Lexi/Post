@@ -106,7 +106,7 @@ class ChangePersistentPromptTests(unittest.TestCase):
         self.assertTrue(all(payload.get("_bypass_active_panel_router") for _, payload in calls))
         self.assertEqual(state["progress_message_id"], 77)
 
-    def test_failed_prompt_edit_falls_back_to_new_panel(self):
+    def test_failed_edit_preserves_original_message(self):
         calls = []
         def fake_tg(method, payload):
             calls.append((method, dict(payload)))
@@ -117,9 +117,10 @@ class ChangePersistentPromptTests(unittest.TestCase):
             return {"ok": True}
         state = {"progress_message_id": 77, "bot_messages": [77]}
         result = change._prompt(fake_tg, 123, state, "Next step")
-        self.assertTrue(result["ok"])
-        self.assertEqual(state["progress_message_id"], 88)
-        self.assertEqual([method for method, _ in calls], ["editMessageText", "sendMessage"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(state["progress_message_id"], 77)
+        self.assertEqual(state["bot_messages"], [77])
+        self.assertEqual([method for method, _ in calls], ["editMessageText"])
 
     def test_prompt_edits_existing_message_without_blank_keyboard_helper(self):
         calls = []
@@ -449,7 +450,7 @@ class ChangeQualityProgressTests(unittest.TestCase):
         selected = change._destination_keyboard(state)
         self.assertEqual(empty, selected)
         self.assertEqual(empty["keyboard"], selected["keyboard"])
-        self.assertEqual([[button["text"] for button in row] for row in empty["keyboard"]], [["CHANNEL", "GROUP"], ["CONFIRM"]])
+        self.assertEqual([[button["text"] for button in row] for row in empty["keyboard"]], [["Cʜᴀɴɴᴇʟ", "Gʀᴏᴜᴘ"], ["ᴄᴏɴғɪʀᴍ"]])
 
     def test_destination_prompt_creates_one_persistent_keyboard_message(self):
         calls = []
@@ -464,7 +465,7 @@ class ChangeQualityProgressTests(unittest.TestCase):
         self.assertNotIn("reply_markup", calls[0][1])
         self.assertEqual(
             [[button["text"] for button in row] for row in calls[1][1]["reply_markup"]["keyboard"]],
-            [["CHANNEL", "GROUP"], ["CONFIRM"]],
+            [["Cʜᴀɴɴᴇʟ", "Gʀᴏᴜᴘ"], ["ᴄᴏɴғɪʀᴍ"]],
         )
 
     def test_multiple_quality_mode_is_offered_and_selected_explicitly(self):
@@ -1436,9 +1437,10 @@ class ChangeTaskQueueTests(unittest.TestCase):
             for method, payload in calls
         ))
         self.assertTrue(any(
-            method == "sendMessage" and payload.get("reply_markup", {}).get("inline_keyboard")
-            for method, payload in calls
+            method == "editMessageReplyMarkup" and payload["message_id"] == 990
+            and payload.get("reply_markup", {}).get("inline_keyboard") for method, payload in calls
         ))
+        self.assertFalse(any(method == "sendMessage" for method, _ in calls))
 
     def test_changeT_continue_callback_starts_only_after_owner_choice(self):
         uid = 70112

@@ -73,7 +73,7 @@ class OwnerChat(ChatHarness):
         first = self.calls[0][1]
         self.assertEqual(self.calls[0][0], "sendMessage")
         self.assertEqual(self.back(first), [])
-        self.assertEqual(first["text"], "<u><b>POST</b></u>\n\n<i>Create, edit, preview, and publish posts.</i>")
+        self.assertEqual(first["text"], "<u><b>POST</b></u>\n\n<i>Create a post, edit a saved draft, or preview it before publishing.</i>")
         self.tap(401, "post_import")
         self.assertEqual(self.back(self.calls[-1][1]), ["post"])
         self.tap(401, "post")
@@ -109,6 +109,7 @@ class OwnerChat(ChatHarness):
         self.assertNotIn("reply_markup", self.calls[0][1])
         self.assertIn("Format 1", self.calls[0][1]["text"])
         deleted = {n for m, p in self.calls if m == "deleteMessages" for n in p["message_ids"]}
+        self.assertEqual(sum(m == "deleteMessages" for m, _ in self.calls), 1)
         self.assertTrue({401, 402, 6}.issubset(deleted))
         self.assertNotIn(403, deleted)
 
@@ -126,18 +127,19 @@ class OwnerChat(ChatHarness):
         second.action()
         state = replace_media._STATES[self.uid]
         old = "rm:apply:" + state.revision
-        self.assertEqual(state.panel, 402)
+        self.assertEqual(state.panel, 401)
         self.forward(5, 6)
-        self.tap(402, old)
+        self.tap(401, old)
         self.assertFalse(any(m == "editMessageMedia" for m, _ in self.calls))
         self.calls.clear()
         Timer.pending[-1].action()
-        self.assertEqual(self.calls[0][0], "sendMessage")
-        self.assertIn(402, self.calls[1][1]["message_ids"])
+        self.assertEqual(self.calls[0][0], "editMessageText")
+        self.assertEqual(self.calls[0][1]["message_id"], 401)
+        self.assertEqual(self.last, 401)
         token = "rm:apply:" + state.revision
         with patch.object(bot, "_edit_source_permission", return_value=(True, "")):
-            self.tap(403, token)
-            self.tap(403, token)
+            self.tap(401, token)
+            self.tap(401, token)
         edits = [p for m, p in self.calls if m == "editMessageMedia"]
         self.assertEqual([p["message_id"] for p in edits], [5, 6])
         self.assertTrue(all(p["chat_id"] == -10019 for p in edits))
@@ -214,7 +216,7 @@ class OwnerChat(ChatHarness):
             sent = [p for m,p in self.calls if m == "sendMessage"]
             self.assertEqual(len(sent), 2)
             self.assertIn("keyboard", sent[1]["reply_markup"])
-            self.assertEqual(sent[1]["text"], "<i>Select Option Below.👇</i>")
+            self.assertEqual(sent[1]["text"], "<i>Select a option below.👇</i>")
             picker = sent[0]
             self.assertNotIn("reply_markup", picker)
             self.assertIn("DESTINATION SELECTION", picker["text"])
@@ -238,7 +240,7 @@ class OwnerChat(ChatHarness):
         Timer.pending[-1].action()
         state = replace_media._STATES[self.uid]
         with patch.object(bot, "_edit_source_permission", return_value=(False, "Missing edit permission")):
-            self.tap(402, "rm:apply:" + state.revision)
+            self.tap(401, "rm:apply:" + state.revision)
         self.assertFalse(any(m == "editMessageMedia" for m,p in self.calls))
         self.assertEqual(len(state.posts), 1)
 
@@ -246,7 +248,7 @@ class OwnerChat(ChatHarness):
 class Presentation(unittest.TestCase):
     def test_mixed_html_and_small_caps(self):
         text = formatting.panel("main heading\n\nHello <code>Ab</code> and <b>World</b> ᴄᴀᴘꜱ")
-        self.assertEqual(text, "<u><b>MAIN HEADING</b></u>\n\n<i>Hello</i> <code>Ab</code> <i>and</i> <b>World</b> ᴄᴀᴘꜱ")
+        self.assertEqual(text, "<u><b>MAIN HEADING</b></u>\n\n<i>Hello</i> <code>Ab</code> <i>and</i> <b><i>World</i></b> <i>ᴄᴀᴘꜱ</i>")
         self.assertEqual(formatting.panel(text), text)
         self.assertEqual(bot.btn("✚ Add Link", "add")["text"], "✚ ᴀᴅᴅ ʟɪɴᴋ")
         self.assertEqual(bot.btn("❮❮ Back", "back")["text"], "❮❮ ʙᴀᴄᴋ")
@@ -362,16 +364,14 @@ class TaskMessages(ChatHarness):
         with patch.object(auto,"_scan_range",side_effect=run), patch.object(auto,"_run_delivery",side_effect=lambda t,j: completed.append(j["panel_message_id"])), patch.object(auto,"_start_worker",side_effect=auto._run_job):
             self.tap(401, "auto:start:" + saved[0]["job_id"])
             self.assertFalse(completed)
+            self.assertEqual(auto._load_job(self.uid)["panel_message_id"], 402)
             self.tap(402, "auto:start:" + saved[1]["job_id"])
-            self.assertFalse(completed)
-            self.assertEqual(auto._load_job(self.uid)["panel_message_id"], 403)
-            self.tap(403, "auto:start:" + saved[1]["job_id"])
-            self.tap(403, "auto:start:" + saved[1]["job_id"])
+            self.tap(402, "auto:start:" + saved[1]["job_id"])
         self.assertEqual(auto._validate_configuration.call_count, 2)
-        self.assertEqual(completed, [401,403])
+        self.assertEqual(completed, [401,402])
         self.assertEqual(auto._active_jobs(self.uid), [])
         self.assertEqual([p["message_id"] for m,p in self.calls if "Posted episodes" in p.get("text","")],completed)
-        self.assertEqual(self.last,403)
+        self.assertEqual(self.last,402)
 
     def test_change_two_tasks_are_distinct_and_cancel_clears(self):
         self.message(1, text="/change")
@@ -530,11 +530,11 @@ class TaskMessages(ChatHarness):
         self.assertFalse(any(m=="deleteMessage" and p.get("message_id")==401 for m,p in self.calls))
         self.check_controls()
 
-    def test_anime_replaces_a_missing_report_but_never_on_timeout(self):
+    def test_anime_keeps_fixed_report_id_on_rejected_and_uncertain_edits(self):
         self.message(1, text="/anime")
         state = self.anime._STATES[self.uid]
         original = self.telegram
-        for description, expected in (("Read timed out", 401), ("Bad Request: message to edit not found", 402)):
+        for description, expected in (("Read timed out", 401), ("Bad Request: message to edit not found", 401)):
             def transport(method, payload):
                 if method == "editMessageText":
                     return {"ok": False, "description": description}
@@ -682,3 +682,40 @@ class TaskMessages(ChatHarness):
         self.assertFalse(locked)
         self.assertEqual(self.change._STATES[self.uid]["progress_message_id"], 402)
         self.check_controls()
+
+
+class UniversalPrivateUI(ChatHarness):
+    def test_details_separates_chat_and_account_pickers(self):
+        self.message(1, text="/details")
+        sent = [p for m, p in self.calls if m == "sendMessage"]
+        self.assertEqual(len(sent), 2)
+        self.assertNotIn("keyboard", sent[0]["reply_markup"])
+        self.assertEqual(sent[1]["text"], "<i>Select a option below.👇</i>")
+        self.assertEqual([b["text"] for row in sent[1]["reply_markup"]["keyboard"] for b in row],
+                         ["Cʜᴀɴɴᴇʟ", "Gʀᴏᴜᴘ"])
+        self.tap(401, "details:accounts")
+        self.assertEqual(self.back(self.calls[-2][1]), ["details:chats"])
+        self.assertIn("request_users", str(self.calls[-1]))
+        self.assertNotIn("request_chat", str(self.calls[-1]))
+
+    def test_queue_ids_are_excluded_from_unrelated_page_cleanup(self):
+        from core.mongo_storage import _MemoryCollection
+        from features import anime, change
+        a, c = _MemoryCollection(), _MemoryCollection()
+        a.insert_one({"uid": self.uid, "task": {"animeT_process_message_id": 801}})
+        c.insert_one({"uid": self.uid, "task": {"change_report_message_id": 901}})
+        bot._command_panel_ids_save(self.uid, [(self.uid, i) for i in (801, 901, 990)])
+        with patch.object(anime, "_QUEUE_ITEMS_COLLECTION", a), patch.object(change, "_QUEUE_ITEMS_COLLECTION", c):
+            self.message(42, text="/start")
+        self.assertEqual(self.calls[0][0], "sendMessage")
+        self.assertEqual({i for m, p in self.calls if m == "deleteMessages" for i in p["message_ids"]}, {42, 990})
+
+    def test_short_panel_guidance_and_stable_format(self):
+        import re
+        for label in ("Confirm", "Back", "Add Item", "Preview", "Remove", "Start", "Edit"):
+            rows = [[bot.btn(label, "sample")]]
+            text = formatting.panel("settings\n\nDraft", rows=rows)
+            self.assertTrue(text.startswith("<u><b>SETTINGS</b></u>\n\n<i>"))
+            self.assertGreaterEqual(len(re.sub("<[^>]+>", "", text.split("\n\n", 1)[1])), 48)
+            self.assertEqual(formatting.panel(text, rows=rows), text)
+            self.assertNotIn("Could not open settings.", text)

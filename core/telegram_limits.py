@@ -60,6 +60,32 @@ def rejected(data, status=0, headers=None):
         return 1
 
 
+def call(tg, method, payload, *, check=None, cancel_event=None):
+    """Handle explicit rejections from adapters that return Bot API dictionaries."""
+    while True:
+        check_pending()
+        if check:
+            check()
+        result = tg(method, payload)
+        if not isinstance(result, dict) or result.get("ok"):
+            return result
+        delay = rejected(result)
+        if delay is None:
+            return result
+        checkpoint = _checkpoint.get()
+        deadline = gate.clock() + delay
+        if checkpoint:
+            checkpoint(deadline)
+        remaining = max(0, deadline - gate.clock()) if checkpoint else delay
+        if cancel_event is None:
+            time.sleep(remaining)
+        elif cancel_event.wait(remaining):
+            raise OperationCancelled()
+        check_pending()
+        if checkpoint:
+            checkpoint(None)
+
+
 class Deadlines:
     def __init__(self, collection=None, clock=time.time):
         self.collection = collection
@@ -83,12 +109,14 @@ class Deadlines:
         with self.lock:
             return max(0, self.until.get(scope, 0) - self.clock())
 
-    def wait(self, scope, check=None):
+    def wait(self, scope, check=None, *, until=0):
         while True:
             check_pending()
             if check:
                 check()
             delay = self.remaining(scope)
+            if until:
+                delay = max(delay, until - self.clock())
             if not delay:
                 return
             time.sleep(min(delay, 1) if check or _guard.get() else delay)
@@ -144,6 +172,9 @@ def post(session, url, *args, check=None, **kwargs):
                 stream.seek(offset)
             if _checkpoint.get():
                 _checkpoint.get()(None)
+            check_pending()
+            if check:
+                check()
         response = session.post(url, *args, **kwargs)
         # Bot API successes cannot be rate-limit rejections. Let the caller
         # decode each successful payload once, especially large sticker sets.
@@ -160,6 +191,9 @@ def post(session, url, *args, check=None, **kwargs):
         )
         if delay is None:
             return response
+        response_close = getattr(response, "close", None)
+        if response_close:
+            response_close()
         pending = gate.defer("bot", delay)
         if _checkpoint.get():
             _checkpoint.get()(pending)

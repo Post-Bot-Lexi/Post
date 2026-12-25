@@ -36,7 +36,7 @@ class ForwardPersistentPromptTests(unittest.TestCase):
         self.assertTrue(any(method == "sendMessage" and payload.get("reply_markup") == {"remove_keyboard": True}
                             for method, payload in calls))
 
-    def test_failed_prompt_edit_deletes_old_prompt_before_replacement(self):
+    def test_failed_edit_preserves_original_message(self):
         calls = []
         def fake_tg(method, payload):
             calls.append((method, dict(payload)))
@@ -47,11 +47,10 @@ class ForwardPersistentPromptTests(unittest.TestCase):
             return {"ok": True}
         state = {"step": "source", "progress_message_id": 77, "bot_messages": [77]}
         result = forward._prompt(fake_tg, 123, state, "Source range prompt")
-        self.assertTrue(result["ok"])
-        self.assertEqual(state["progress_message_id"], 88)
-        self.assertIn(("deleteMessage", {"chat_id": 123, "message_id": 77}), calls)
-        sent = next(payload for method, payload in calls if method == "sendMessage" and payload.get("text") != "\u2063")
-        self.assertEqual(sent["reply_markup"], {"remove_keyboard": True})
+        self.assertFalse(result["ok"])
+        self.assertEqual(state["progress_message_id"], 77)
+        self.assertEqual(state["bot_messages"], [77])
+        self.assertEqual([method for method, _ in calls], ["editMessageText"])
 
     def test_prompt_edit_uses_existing_message_id(self):
         calls = []

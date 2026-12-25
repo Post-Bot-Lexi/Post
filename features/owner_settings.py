@@ -400,20 +400,21 @@ def callback(ui, uid, mid, data):
         if field in CHAT_LIMITS:
             if len(fields) == 2:
                 state["replace"] = int(fields[1])
-            kb = destination_picker.keyboard(state)
-            kb.update(one_time_keyboard=True, is_persistent=False)
-            kb["keyboard"] = [kb["keyboard"][0][:1 if field in ("post_chat", "links_chat") else 2]]
-            result = ui.tg("sendMessage", {"chat_id": uid, "text": ui.PICKER_TEXT,
-                                           "parse_mode": "HTML", "reply_markup": kb})
-            if not result.get("ok"):
-                return ui.send(uid, "Could not open the picker. Try again.")
             state["picker"] = True
-        ui._set_session(uid, state)
         prompt = FIELDS[field][1]
-        if field in CHAT_LIMITS:
-            prompt += " Use the picker or forward a post from a chat you manage."
-        return _panel(ui, uid, mid, FIELDS[field][0], prompt,
-                      [[ui.btn("Back", "cfg:open:" + key)]])
+        if state.get("picker"):
+            prompt += " Use the picker, forward a post, or send a chat link or ID."
+        result = _panel(ui, uid, mid, FIELDS[field][0], prompt,
+                        [[ui.btn("Back", "cfg:open:" + key)]])
+        if not result.get("ok"):
+            return result
+        if state.get("picker"):
+            kb = destination_picker.keyboard(state, confirm=False)
+            opened = destination_picker.open_keyboard(ui.tg, uid, kb)
+            if not opened.get("ok"):
+                ui.send(uid, "Could not open the picker. Forward a post or send a chat link or ID.")
+        ui._set_session(uid, state)
+        return result
     if key == "mtproto" and action in {"new", "replace"}:
         if action == "new":
             title = "New MTProto login"

@@ -3,13 +3,13 @@ import copy
 import html
 import re
 import threading
-import time
 
 from core import telegram_limits
 from features import forward as _forward_feature
 
 _LOCK = threading.RLock()
 _STATES = {}
+_PENDING = None
 _SMALL_CAPS_MAP = {
     "a": "ᴀ", "b": "ʙ", "c": "ᴄ", "d": "ᴅ", "e": "ᴇ", "f": "ғ",
     "g": "ɢ", "h": "ʜ", "i": "ɪ", "j": "ᴊ", "k": "ᴋ", "l": "ʟ",
@@ -96,12 +96,7 @@ def _panel(tg, uid, state, message, buttons=None):
         if result.get("ok") or "message is not modified" in description:
             return result if result.get("ok") else {"ok": True, "result": {"message_id": current}}
         print("ALLPROMO PANEL EDIT FAILED uid={} message_id={}: {}".format(uid, current, result), flush=True)
-        try:
-            tg("deleteMessage", {"chat_id": int(uid), "message_id": current})
-        except Exception:
-            pass
-        state["bot_messages"] = [int(mid) for mid in state.get("bot_messages") or [] if int(mid or 0) != current]
-        state.pop("panel_message_id", None)
+        return result
     result = tg("sendMessage", payload)
     if result.get("ok"):
         mid = int((result.get("result") or {}).get("message_id") or 0)
@@ -142,45 +137,104 @@ def _copy_one(tg, uid, source_mid, destination_id, source_markup, cancel_event):
     }
     if source_markup and source_markup.get("inline_keyboard"):
         payload["reply_markup"] = _forward_feature._preserve_inline_button_labels(source_markup)
-    while True:
-        if cancel_event.is_set():
-            return "cancelled", "Cancelled before delivery."
-        try:
-            with telegram_limits.cancellable(cancel_event):
-                result = tg("copyMessage", payload)
-        except telegram_limits.OperationCancelled:
-            return "cancelled", "Cancelled during Telegram flood wait."
-        if result.get("ok"):
-            return "ok", ""
-        description = str(result.get("description") or "Telegram copy failed")
-        params = result.get("parameters") or {}
-        is_flood_wait = int(result.get("error_code") or 0) == 429 or params.get("retry_after") is not None
-        if not is_flood_wait:
-            return "failed", description[:240]
-        try:
-            delay = max(1, int(float(params.get("retry_after") or 1)))
-        except (TypeError, ValueError):
-            delay = 1
-        # Telegram explicitly rejected this attempt, so retrying cannot duplicate a delivery.
-        if cancel_event.wait(delay):
-            return "cancelled", "Cancelled during Telegram flood wait."
+    try:
+        with telegram_limits.cancellable(cancel_event):
+            result = telegram_limits.call(tg, "copyMessage", payload, cancel_event=cancel_event)
+    except telegram_limits.OperationCancelled:
+        return "cancelled", "Cancelled during Telegram flood wait."
+    if result.get("ok"):
+        return "ok", ""
+    return "failed", str(result.get("description") or "Telegram copy failed")[:240]
 
 
-def _run_delivery(tg, uid, state, source_mid, destinations, source_markup):
-    delivered = 0
-    failed = []
+def _cancel(state):
+    event = state.get("cancel_event")
+    if event is not None:
+        event.set()
+    if state.get("checkpoint") and _PENDING is not None:
+        _PENDING.delete_one(state["checkpoint"])
+
+
+def _checkpoint(uid, state, progress):
+    """Store the interrupted recipient only on a confirmed rejection."""
+    def transition(deadline):
+        if _PENDING is None:
+            return
+        with _LOCK:
+            if state["cancel_event"].is_set() or _STATES.get(uid) is not state:
+                raise telegram_limits.OperationCancelled()
+            if deadline is None:
+                claimed = _PENDING.update_one(dict(state["checkpoint"], waiting=True),
+                                              {"$set": {"waiting": False}})
+                if not claimed.matched_count:
+                    raise telegram_limits.OperationCancelled()
+                return
+            key = {"_id": uid, "source_mid": progress["source_mid"], "retry_at": deadline}
+            row = dict(progress, **key, waiting=True, panel_message_id=state.get("panel_message_id"),
+                       bot_messages=state.get("bot_messages", []))
+            _PENDING.replace_one({"_id": uid}, row, upsert=True)
+            state["checkpoint"] = key
+    return transition
+
+
+def recover_pending(tg, is_admin, admin_ids, collection):
+    global _PENDING
+    _PENDING = collection
+    for uid in admin_ids:
+        if not is_admin(uid):
+            continue
+        row = collection.find_one({"_id": uid, "waiting": True})
+        if not row:
+            continue
+        with _LOCK:
+            if uid in _STATES:
+                continue
+            state = {"step": "sending", "cancel_event": threading.Event(),
+                     "bot_messages": row["bot_messages"], "panel_message_id": row["panel_message_id"],
+                     "checkpoint": {k: row[k] for k in ("_id", "source_mid", "retry_at")}}
+            _STATES[uid] = state
+            _start(tg, uid, state, row["source_mid"], row["destinations"], row["markup"], row)
+
+
+def _start(tg, uid, state, source_mid, destinations, markup, saved=None):
+    worker = threading.Thread(target=_run_delivery, daemon=True, name=f"allpromo-{uid}",
+                              args=(tg, uid, state, source_mid, destinations, markup, saved))
+    state["worker"] = worker
+    worker.start()
+
+
+def _run_delivery(tg, uid, state, source_mid, destinations, source_markup, saved=None):
+    progress = saved or {"source_mid": source_mid, "destinations": destinations, "markup": source_markup,
+                         "offset": 0, "delivered": 0, "failed": []}
+    delivered = progress["delivered"]
+    failed = progress["failed"]
     cancel_event = state["cancel_event"]
     total = len(destinations)
-    _panel(tg, uid, state, "Sending one exact copy to each of {} selected chats.\nDelivered: 0/{}.".format(total, total), [
-        [{"text": _small_caps("Cancel"), "callback_data": "allpromo:cancel"}]
-    ])
-    for index, destination_id in enumerate(destinations, 1):
+    checkpoint = _checkpoint(uid, state, progress)
+    if saved:
+        try:
+            with telegram_limits.cancellable(cancel_event):
+                telegram_limits.gate.wait("bot", until=saved["retry_at"])
+                checkpoint(None)
+        except telegram_limits.OperationCancelled:
+            return
+    else:
+        _panel(tg, uid, state, f"Sending one exact copy to each of {total} selected chats.\nDelivered: 0/{total}.", [
+            [{"text": _small_caps("Cancel"), "callback_data": "allpromo:cancel"}]
+        ])
+    for offset in range(progress["offset"], total):
+        index = offset + 1
+        destination_id = destinations[offset]
         if cancel_event.is_set():
             break
+        progress.update(offset=offset, delivered=delivered)
         try:
-            status, error = _copy_one(tg, uid, source_mid, destination_id, source_markup, cancel_event)
+            with telegram_limits.operation(checkpoint=checkpoint):
+                status, error = _copy_one(tg, uid, source_mid, destination_id, source_markup, cancel_event)
         except Exception as exc:
             status, error = "failed", "{}: {}".format(type(exc).__name__, exc)[:240]
+        if status == "cancelled":
+            break
         if status == "ok":
             delivered += 1
         elif status == "failed":
@@ -192,6 +246,8 @@ def _run_delivery(tg, uid, state, source_mid, destinations, source_markup):
     with _LOCK:
         if _STATES.get(int(uid)) is not state:
             return
+        if state.get("checkpoint") and _PENDING is not None:
+            _PENDING.delete_one(state.pop("checkpoint"))
     cancelled = cancel_event.is_set()
     report = "Delivery cancelled.\n" if cancelled else "Delivery complete.\n"
     report += "Selected chats: {}\nDelivered: {}\nFailed: {}".format(total, delivered, len(failed))
@@ -206,7 +262,7 @@ def _run_delivery(tg, uid, state, source_mid, destinations, source_markup):
     with _LOCK:
         if _STATES.get(int(uid)) is state:
             state["step"] = "finished"
-    _panel(tg, uid, state, "Review your delivery report below.", [[{"text": _small_caps("Close"), "callback_data": "allpromo:close"}]])
+    _panel(tg, uid, state, "Review the delivery totals and any failed chats in the report below.", [[{"text": _small_caps("Close"), "callback_data": "allpromo:close"}]])
     _prompt(tg, uid, state, ("✨ " if not failed and not cancelled else "") + report)
     # Keep the original message if any destination failed or the job was cancelled,
     # so the admin can safely inspect it and manually retry only the failed targets.
@@ -225,9 +281,7 @@ def cleanup_transients(tg, uid, preserve_state=False):
             return
         if preserve_state:
             return
-        event = state.get("cancel_event")
-        if event is not None:
-            event.set()
+        _cancel(state)
         ids = list(state.get("bot_messages") or [])
         if _STATES.get(uid) is state:
             _STATES.pop(uid, None)
@@ -252,8 +306,12 @@ def handle_callback(cq, tg, is_admin, admin_ids, answer):
         if not state:
             answer(cq.get("id"), "This All Promo panel has expired.", True)
             return True
+        mid = (cq.get("message") or {}).get("message_id")
+        if mid and state.get("panel_message_id") != mid:
+            answer(cq.get("id"), "This All Promo panel has expired.", True)
+            return True
         if data == "allpromo:cancel" and state.get("step") == "sending":
-            state["cancel_event"].set()
+            _cancel(state)
             answer(cq.get("id"), "Cancellation requested.")
             return True
         if data == "allpromo:close" and state.get("step") == "finished":
@@ -286,9 +344,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     _prompt(tg, cid, {"bot_messages": []}, "Only configured admins can use /allpromo in private chat.")
                 return True
             if state:
-                event = state.get("cancel_event")
-                if event is not None:
-                    event.set()
+                _cancel(state)
                 old_message_ids = list(state.get("bot_messages") or [])
                 _STATES.pop(uid, None)
                 for old_mid in old_message_ids:
@@ -309,9 +365,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if not state:
             return False
         if command == "/cancel":
-            event = state.get("cancel_event")
-            if event is not None:
-                event.set()
+            _cancel(state)
             _STATES.pop(uid, None)
             ids = list(state.get("bot_messages") or [])
             for message_id in ids:
@@ -327,9 +381,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _prompt(tg, uid, {"bot_messages": []}, "All Promo cancelled.")
             return True
         if command.startswith("/"):
-            event = state.get("cancel_event")
-            if event is not None:
-                event.set()
+            _cancel(state)
             ids = list(state.get("bot_messages") or [])
             _STATES.pop(uid, None)
             for message_id in ids:
@@ -376,13 +428,6 @@ def handle_message(msg, tg, is_admin, admin_ids):
             source_markup = _source_markup(msg)
             state["step"] = "sending"
             state["cancel_event"] = threading.Event()
-            worker = threading.Thread(
-                target=_run_delivery,
-                args=(tg, uid, state, mid, destinations, source_markup),
-                daemon=True,
-                name="allpromo-{}".format(uid),
-            )
-            state["worker"] = worker
-            worker.start()
+            _start(tg, uid, state, mid, destinations, source_markup)
             return True
     return False

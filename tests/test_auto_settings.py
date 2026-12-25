@@ -373,7 +373,12 @@ class SettingsUI(ChatHarness):
         self.message(510, chat_shared={"request_id": -1, "chat_id": -1004321})
         self.assertEqual(self.state()["screen"], "field")
         req = self.state()["request_ids"]["channel"]
-        self.message(511, chat_shared={"request_id": req, "chat_id": -1004321})
+        selection = {"request_id": req, "chat_id": -1004321}
+        with patch.object(anime, "_validate_target", return_value=(False, "No access", {}, None)):
+            self.message(511, chat_shared=selection)
+        self.assertIn(self.uid, bot.PICKER_ANCHORS)
+        with patch.object(anime, "_validate_target", return_value=(True, "", {"type": "channel"}, 7)):
+            self.message(512, chat_shared=selection)
         self.assertEqual(self.state()["draft"]["delivery"], [-1004321])
         self.assertNotIn(self.uid, bot.PICKER_ANCHORS)
         self.assertEqual(self.state()["mid"], 401)

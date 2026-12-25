@@ -1,5 +1,5 @@
 """Repeated multi-post publishing with per-round inline-button URL updates."""
-from core import delivery_pin
+from core import delivery_pin, telegram_limits
 import copy
 import concurrent.futures
 import html
@@ -462,9 +462,6 @@ def _anime_queue_prompt(tg, uid, state, message, allow_actions=True, recovery=Fa
     payload = {"chat_id": int(uid), "text": message + "\nUse /cancel to cancel the queue.", "reply_markup": markup}
     if panel_id:
         result = tg("editMessageText", dict(payload, message_id=panel_id))
-        if not result.get("ok") and "message to edit not found" in str(result.get("description", "")).lower():
-            print(f"ANIME QUEUE PANEL EDIT ERROR uid={uid} message_id={panel_id}: {result}", flush=True)
-            result = tg("sendMessage", payload)
     else:
         result = tg("sendMessage", payload)
     if result.get("ok"):
@@ -477,14 +474,10 @@ def _anime_queue_prompt(tg, uid, state, message, allow_actions=True, recovery=Fa
 
 
 def _anime_queue_offer_recovery(tg, uid, state, message):
-    separate_panel = bool(
-        state.get("queue_task_active") and state.get("step") == "range_complete"
-    )
+    completed = state.get("queue_task_active") and state.get("step") == "range_complete"
     report_mid = _anime_process_message_id(state)
-    if separate_panel:
-        state["queue_recovery_saved_step"] = state.get("step")
-        state["queue_recovery_separate_panel"] = True
-        state["queue_control_panel_id"] = 0
+    if completed and report_mid:
+        state["queue_control_panel_id"] = report_mid
     state["queue_recovery_pending"] = True
     state["prompt_ids"] = list(state.get("prompt_ids") or [])
     if not _persist_state(uid, state):
@@ -499,7 +492,15 @@ def _anime_queue_offer_recovery(tg, uid, state, message):
         rows.append([{"text": "Continue", "callback_data": "animeT:queue:continue"}])
     rows.append([{"text": "Clear Queue", "callback_data": "animeT:queue:clear"}])
     markup = {"inline_keyboard": rows}
-    if state.get("queue_task_active") and not separate_panel:
+    if completed and report_mid:
+        result = tg("editMessageReplyMarkup", {
+            "chat_id": uid, "message_id": report_mid, "reply_markup": markup,
+        })
+        if not result.get("ok") and "message is not modified" not in str(result.get("description", "")).lower():
+            state.pop("queue_recovery_pending", None)
+            _persist_state(uid, state)
+            return False
+    elif state.get("queue_task_active"):
         if not _anime_process_panel_edit(tg, uid, state, message, markup):
             state.pop("queue_recovery_pending", None)
             _persist_state(uid, state)
@@ -509,22 +510,15 @@ def _anime_queue_offer_recovery(tg, uid, state, message):
             })
             return False
     else:
-        if not separate_panel:
-            state["queue_control_panel_id"] = int(
-                state.get("queue_control_panel_id")
-                or state.get("animeT_queue_panel_id")
-                or state.get("animeT_details_message_id")
-                or 0
-            )
+        state["queue_control_panel_id"] = int(
+            state.get("queue_control_panel_id") or state.get("animeT_queue_panel_id")
+            or state.get("animeT_details_message_id") or 0
+        )
         result = _anime_queue_prompt(tg, uid, state, message, recovery=True)
         if not result.get("ok"):
             state.pop("queue_recovery_pending", None)
             _persist_state(uid, state)
             return False
-        if separate_panel:
-            controller_mid = int((result.get("result") or {}).get("message_id") or 0)
-            state["prompt_ids"] = [mid for mid in (report_mid, controller_mid) if mid]
-            _persist_state(uid, state)
     return True
 
 def _next_process_panel(tg, uid, state):
@@ -551,8 +545,6 @@ def _animeT_starters_prompt(tg, uid, state, notice=None):
     }
     if panel_id:
         result = tg("editMessageText", dict(payload, message_id=panel_id))
-        if not result.get("ok") and "message to edit not found" in str(result.get("description", "")).lower():
-            result = tg("sendMessage", payload)
     else:
         result = tg("sendMessage", payload)
     if result.get("ok"):
@@ -672,19 +664,6 @@ def _anime_process_panel_edit(tg, uid, state, text, reply_markup=None):
         "text": str(text),
         "reply_markup": reply_markup or {"inline_keyboard": []},
     })
-    if not result.get("ok") and "message to edit not found" in str(result.get("description") or "").lower():
-        payload = {"chat_id": int(uid), "text": str(text), "_new_task_report": True}
-        if reply_markup:
-            payload["reply_markup"] = reply_markup
-        result = tg("sendMessage", payload)
-        if result.get("ok"):
-            mid = int(result["result"]["message_id"])
-            for key in ("animeT_process_message_id", "animeT_details_message_id", "animeT_status_message_id",
-                        "range_panel_id", "animeT_panel_id", "anime_posts_panel_id", "animeT_queue_panel_id"):
-                state[key] = mid
-            state["prompt_ids"] = [mid]
-            _persist_state(uid, state)
-            return True
     if not result.get("ok") and "message is not modified" not in str(result.get("description") or "").lower():
         print(f"ANIME PROCESS PANEL EDIT ERROR uid={uid} message_id={message_id}: {result}", flush=True)
         return False
@@ -747,6 +726,20 @@ def _anime_queue_save_task(tg, uid, state):
     return True
 
 
+def _pin_confirmed(tg, uid, state, destination_id, message_id):
+    """The delivery is durable before a pin can block on Telegram."""
+    def checkpoint(deadline):
+        if deadline is not None:
+            state["pending_pin"] = [destination_id, message_id]
+            _persist_state(uid, state)
+    with telegram_limits.operation(checkpoint=checkpoint):
+        pinned = delivery_pin.first(tg, state, destination_id, message_id)
+    if pinned is not None:
+        state.pop("pending_pin", None)
+        _persist_state(uid, state)
+    return pinned
+
+
 def _animeT_deliver_saved_starters(tg, uid, task):
     starters = list(task.get("animeT_starter_messages") or [])
     destinations = list(task.get("destinations") or [])
@@ -776,7 +769,9 @@ def _animeT_deliver_saved_starters(tg, uid, task):
                 else:
                     sent_mid = int(((sent.get("result") or {}).get("message_id") or 0))
                     ledger[key] = {"sent": True, "message_id": sent_mid}
-                    pinned = delivery_pin.first(tg, task, destination_id, sent_mid)
+                    if not _persist_state(uid, task):
+                        return errors + ["Starter delivered. Check the saved progress before retrying."]
+                    pinned = _pin_confirmed(tg, uid, task, destination_id, sent_mid)
                     if pinned:
                         ledger[key]["pinned"] = True
                     elif pinned is False:
@@ -1034,6 +1029,10 @@ def _anime_queue_recover_active(tg, uid, state):
         tg("sendMessage", {"chat_id": int(uid), "text": "This /anime process is already running. Its saved queue and delivery progress were kept."})
         return True
     _ANIME_QUEUE_RUNNING.add(int(uid))
+    if state.get("pending_pin"):
+        destination_id, message_id = state["pending_pin"]
+        state.get("first_delivery_ids", {}).pop(str(destination_id), None)
+        _pin_confirmed(tg, uid, state, destination_id, message_id)
     step = str(state.get("step") or "")
     if step in {"range_incomplete", "range_ready", "range_skip_confirm", "auto_error"}:
         if step == "auto_error" and state.get("mt_reconnect"):
@@ -1307,12 +1306,6 @@ def _send_prompt(tg, uid, state, text, done=False, done_cancel=True, done_label=
         description = str(result.get("description") or "").lower()
         if not result.get("ok") and "message is not modified" in description:
             return result
-        if not result.get("ok") and "message to edit not found" in description:
-            payload.pop("message_id", None)
-            payload["_new_task_report"] = True
-            state.pop("anime_posts_panel_id", None)
-            state.pop("animeT_panel_id", None)
-            result = tg("sendMessage", payload)
     else:
         result = tg("sendMessage", payload)
     if result.get("ok"):
@@ -1667,25 +1660,24 @@ def _wait_destination_send_slot(destination):
         time.sleep(delay)
 
 
-def _send_destinations_parallel(tg, destinations, post, count_value, quality_stage=0):
-    """Deliver strictly in destination order; no parallel send races."""
-    results = []
-    for destination in list(destinations or []):
+def _send_destinations_in_order(tg, destinations, post, count_value, quality_stage=0):
+    """Yield one receipt at a time. The caller must commit it before the next send."""
+    for destination in destinations:
         destination_id = int(destination.get("id") or destination.get("chat_id") or 0)
         result = _send_post_with_retry(tg, destination_id, post, count_value, quality_stage)
-        results.append((destination, destination_id, result))
-        if not isinstance(result, dict) or not result.get("ok"):
-            # Stop at the first failure so later destinations cannot get ahead.
-            break
-    return results
+        if not isinstance(result, dict) or (result.get("ok") and not (result.get("result") or {}).get("message_id")):
+            result = {"ok": False, "description": "Delivery is unverified. Check the destination before retrying."}
+        yield destination, destination_id, result
+        if not result.get("ok"):
+            return
 
 
 def _send_post_with_retry(tg, destination, post, count_value, quality_stage=0):
     """Retry explicit flood-control rejections only, never ambiguous sends."""
-    result = None
+    _wait_destination_send_slot(destination)
     while True:
         try:
-            _wait_destination_send_slot(destination)
+            telegram_limits.check_pending()
             result = _send_post(tg, destination, post, count_value, quality_stage)
         except Exception as exc:
             result = {"ok": False, "description": f"{type(exc).__name__}: {exc}"}
@@ -1693,16 +1685,10 @@ def _send_post_with_retry(tg, destination, post, count_value, quality_stage=0):
             result = {"ok": False, "description": "Telegram returned an invalid response."}
         if result.get("ok"):
             return result
-        parameters = result.get("parameters") or {}
-        retry_after = parameters.get("retry_after")
-        if retry_after is None and result.get("error_code") != 429:
-            return result
-        try:
-            delay = max(1, int(retry_after or 1))
-        except (TypeError, ValueError):
+        delay = telegram_limits.rejected(result)
+        if delay is None:
             return result
         time.sleep(delay)
-    return result
 
 
 def _send_multiple_qualities_round(tg, uid, state):
@@ -1727,7 +1713,7 @@ def _send_multiple_qualities_round(tg, uid, state):
     report = []
     delivery_failed = False
 
-    # Complete each post/episode quality across all destinations concurrently.
+    # Save each receipt before advancing to another destination or quality.
     for post_index, post in enumerate(posts):
         count_value = post_counts[post_index] + 1
         for stage in stages:
@@ -1737,7 +1723,7 @@ def _send_multiple_qualities_round(tg, uid, state):
                     f"{int(destination.get('id') or destination.get('chat_id') or 0)}:{post_index}:{stage}"
                 )
             ]
-            results = _send_destinations_parallel(tg, pending, post, count_value, stage)
+            results = _send_destinations_in_order(tg, pending, post, count_value, stage)
             stage_failed = False
             for destination, destination_id, result in results:
                 delivery_key = f"{destination_id}:{post_index}:{stage}"
@@ -1761,7 +1747,6 @@ def _send_multiple_qualities_round(tg, uid, state):
                     "message_id": message_id, "destination_id": destination_id,
                     "post_index": post_index, "quality_stage": stage,
                 }
-                delivery_pin.first(tg, state, destination_id, message_id)
                 if not _persist_state(uid, state):
                     delivery_failed = True
                     stage_failed = True
@@ -1772,6 +1757,7 @@ def _send_multiple_qualities_round(tg, uid, state):
                     )
                     _persist_state(uid, state)
                     break
+                _pin_confirmed(tg, uid, state, destination_id, message_id)
                 report.append(
                     f"{destination.get('title') or destination_id} · Post {post_index + 1} · "
                     f"{('480p', '720p', '1080p', '4K')[stage]}: sent"
@@ -1935,8 +1921,7 @@ def _send_round(tg, uid, state):
     report = []
     delivery_failed = False
 
-    # Deliver each post to all destinations concurrently while retaining
-    # an independent delivery ledger and rate limit for every destination.
+    # Keep the delivery ledger in sync with each confirmed destination.
     for index, post in enumerate(posts, 1):
         post_index = index - 1
         quality_done = post_quality_counts[post_index]
@@ -1950,7 +1935,7 @@ def _send_round(tg, uid, state):
                 f"{int(destination.get('id') or destination.get('chat_id') or 0)}:{post_index}"
             )
         ]
-        results = _send_destinations_parallel(tg, pending, post, local_count, stage)
+        results = _send_destinations_in_order(tg, pending, post, local_count, stage)
         post_failed = False
         for destination, destination_id, result in results:
             delivery_key = f"{destination_id}:{post_index}"
@@ -1973,7 +1958,6 @@ def _send_round(tg, uid, state):
                 "message_id": message_id, "destination_id": destination_id,
                 "post_index": post_index,
             }
-            delivery_pin.first(tg, state, destination_id, message_id)
             if not _persist_state(uid, state):
                 delivery_failed = True
                 post_failed = True
@@ -1984,6 +1968,7 @@ def _send_round(tg, uid, state):
                 )
                 _persist_state(uid, state)
                 break
+            _pin_confirmed(tg, uid, state, destination_id, message_id)
             report.append(f"{destination.get('title') or destination_id} · Post {index}: sent")
         if post_failed:
             break
@@ -2541,33 +2526,13 @@ def _anime_links_range_worker(tg, uid, state, first_id, last_id, source_chat_id,
         }
 
     def forward_one(source_id):
-        # Parallel requests are bounded to five, and transient Telegram errors
-        # (including flood waits) are retried without losing the source ID.
-        result = None
-        for attempt in range(4):
-            try:
-                result = tg("forwardMessage", {
-                    "chat_id": int(uid), "from_chat_id": int(source_chat_id),
-                    "message_id": int(source_id), "disable_notification": True,
-                })
-            except Exception as exc:
-                result = {"ok": False, "description": str(exc)}
-            if isinstance(result, dict) and result.get("ok"):
-                return result
-            params = (result or {}).get("parameters") or {} if isinstance(result, dict) else {}
-            code = int((result or {}).get("error_code") or 0) if isinstance(result, dict) else 0
-            desc = str((result or {}).get("description") or "").lower() if isinstance(result, dict) else ""
-            transient = params.get("retry_after") is not None or code >= 500 or any(
-                term in desc for term in ("timeout", "timed out", "connection reset", "temporarily unavailable", "network")
-            )
-            if not transient or attempt == 3:
-                break
-            try:
-                wait = float(params.get("retry_after") or min(2 ** attempt, 5))
-            except (TypeError, ValueError):
-                wait = min(2 ** attempt, 5)
-            time.sleep(max(0.1, wait))
-        return result
+        try:
+            return telegram_limits.call(tg, "forwardMessage", {
+                "chat_id": int(uid), "from_chat_id": int(source_chat_id),
+                "message_id": int(source_id), "disable_notification": True,
+            })
+        except Exception as exc:
+            return {"ok": False, "description": str(exc)}
 
     # Increase scan concurrency moderately (5 -> 8) for faster detection.
     # Mapping remains metadata-driven, never positional; Telegram flood waits
@@ -3270,7 +3235,7 @@ def _bulk_process(tg, uid, state):
                 if not deliveries.get(delivery_key):
                     pending.append(destination)
                     delivery_keys[destination_id] = delivery_key
-            results = _send_destinations_parallel(tg, pending, post, count_value, quality_stage)
+            results = _send_destinations_in_order(tg, pending, post, count_value, quality_stage)
             post_failed = False
             for destination, destination_id, result in results:
                 delivery_key = delivery_keys[destination_id]
@@ -3294,7 +3259,6 @@ def _bulk_process(tg, uid, state):
                     "episode": episode,
                     "post_index": post_index,
                 }
-                delivery_pin.first(tg, state, destination_id, deliveries[delivery_key]["message_id"])
                 sent_count += 1
                 state["bulk_progress"] = {
                     "episode": episode, "post_index": post_index,
@@ -3311,6 +3275,7 @@ def _bulk_process(tg, uid, state):
                         "reply_markup": {"inline_keyboard": [[{"text": "Retry", "callback_data": "anime:bulk_retry"}]]},
                     })
                     return
+                _pin_confirmed(tg, uid, state, destination_id, deliveries[delivery_key]["message_id"])
             if post_failed:
                 tg("sendMessage", {
                     "chat_id": uid, "text": "⏸ Bulk processing paused.\n\n" + state["bulk_last_error"] +
@@ -3373,7 +3338,7 @@ def _bulk_process_without_links(tg, uid, state):
             if not deliveries.get(key):
                 pending.append(destination)
                 keys[destination_id] = key
-        results = _send_destinations_parallel(tg, pending, post, post_index + 1, 0)
+        results = _send_destinations_in_order(tg, pending, post, post_index + 1, 0)
         failed = False
         for destination, destination_id, result in results:
             key = keys[destination_id]
@@ -3386,17 +3351,17 @@ def _bulk_process_without_links(tg, uid, state):
                 continue
             payload = result.get("result") or {}
             deliveries[key] = {"message_id": int(payload.get("message_id") or 0), "destination_id": destination_id, "post_index": post_index}
-            delivery_pin.first(tg, state, destination_id, deliveries[key]["message_id"])
+            if not _persist_state(uid, state):
+                state["step"] = "bulk_paused"
+                state["bulk_last_error"] = "The post was delivered, but progress could not be saved. Processing was paused to prevent a duplicate."
+                state["bulk_no_links"] = True
+                _persist_state(uid, state)
+                tg("sendMessage", {"chat_id": uid, "text": state["bulk_last_error"], "reply_markup": {"inline_keyboard": [[{"text": "Retry", "callback_data": "anime:bulk_retry"}], [{"text": "Cancel", "callback_data": "anime:cancel"}]]}})
+                return
+            _pin_confirmed(tg, uid, state, destination_id, deliveries[key]["message_id"])
             sent += 1
         if failed:
             tg("sendMessage", {"chat_id": uid, "text": "⏸ Bulk delivery paused.\n\n" + state["bulk_last_error"], "reply_markup": {"inline_keyboard": [[{"text": "Retry", "callback_data": "anime:bulk_retry"}], [{"text": "Cancel", "callback_data": "anime:cancel"}]]}})
-            return
-        if not _persist_state(uid, state):
-            state["step"] = "bulk_paused"
-            state["bulk_last_error"] = "The post was delivered, but progress could not be saved. Processing was paused to prevent a duplicate."
-            state["bulk_no_links"] = True
-            _persist_state(uid, state)
-            tg("sendMessage", {"chat_id": uid, "text": state["bulk_last_error"], "reply_markup": {"inline_keyboard": [[{"text": "Retry", "callback_data": "anime:bulk_retry"}], [{"text": "Cancel", "callback_data": "anime:cancel"}]]}})
             return
     _cleanup_prompt(tg, uid, state)
     if _anime_queue_task_finished(tg, uid, state):
@@ -3421,38 +3386,6 @@ def _send_mode_prompt(tg, uid, state):
         tg, uid, state,
         "Automatic source mode: forward the FIRST and LAST message from the same chat for Range processing. Send direct (not forwarded) posts for automatic One-by-One processing; send up to 5, then Done."
     )
-
-
-def _bulk_source_prompt(tg, uid, state, notice=None):
-    base = int(state.get("bulk_source_request_base") or 0)
-    if not base:
-        base = secrets.randbelow(1_700_000_000) + 100_000_000
-        state["bulk_source_request_base"] = base
-        _persist_state(uid, state)
-    rows = [
-        [
-            {"text": "Select Channel", "request_chat": {
-                "request_id": base, "chat_is_channel": True, "bot_is_member": True,
-                "request_title": True, "request_username": True, "user_administrator_rights": {"can_manage_chat": True},
-            }},
-            {"text": "Select Group", "request_chat": {
-                "request_id": base + 1, "chat_is_channel": False, "bot_is_member": True,
-                "request_title": True, "request_username": True, "user_administrator_rights": {"can_manage_chat": True},
-            }},
-        ],
-        [{"text": "Cancel"}],
-    ]
-    result = tg("sendMessage", {
-        "chat_id": int(uid),
-        "text": str(notice or "Select the chat where you will post episode links. Bot must be an administrator there. After sending links, DM the first and last message links to set the exact range."),
-        "reply_markup": {"keyboard": rows, "resize_keyboard": True, "one_time_keyboard": True},
-    })
-    if result.get("ok"):
-        mid = int((result.get("result") or {}).get("message_id") or 0)
-        if mid and mid not in state.setdefault("prompt_ids", []):
-            state["prompt_ids"].append(mid)
-        _persist_state(uid, state)
-    return result
 
 
 def _bulk_parse_message_link(msg, tg):
@@ -3543,41 +3476,13 @@ def _bulk_scan_source_range(tg, uid, state, first_id, last_id, source_chat_id):
             if current is not state or state.get("step") != "bulk_fetching":
                 return
 
-        result = None
-        # Retry transient Telegram/network failures as well as explicit flood waits.
-        # Permanent errors (deleted/protected/inaccessible messages) are recorded immediately.
-        for attempt in range(4):
-            try:
-                result = tg("forwardMessage", {
-                    "chat_id": int(uid),
-                    "from_chat_id": int(source_chat_id),
-                    "message_id": source_id,
-                    "disable_notification": True,
-                })
-            except Exception as exc:
-                result = {"ok": False, "description": f"{type(exc).__name__}: {exc}"}
-
-            if isinstance(result, dict) and result.get("ok"):
-                break
-
-            description = str((result or {}).get("description") or "Unknown Telegram error").lower() if isinstance(result, dict) else "Invalid Telegram response"
-            parameters = (result or {}).get("parameters") or {} if isinstance(result, dict) else {}
-            retry_after = parameters.get("retry_after")
-            error_code = int((result or {}).get("error_code") or 0) if isinstance(result, dict) else 0
-            transient = (
-                retry_after is not None or error_code >= 500
-                or any(token in description for token in (
-                    "timed out", "timeout", "connection reset", "temporarily unavailable",
-                    "server error", "network", "try again",
-                ))
-            )
-            if attempt >= 3 or not transient:
-                break
-            try:
-                delay = max(20, int(retry_after)) if retry_after is not None else 20
-            except (TypeError, ValueError):
-                delay = 20
-            time.sleep(delay)
+        try:
+            result = telegram_limits.call(tg, "forwardMessage", {
+                "chat_id": int(uid), "from_chat_id": int(source_chat_id),
+                "message_id": source_id, "disable_notification": True,
+            })
+        except Exception as exc:
+            result = {"ok": False, "description": f"{type(exc).__name__}: {exc}"}
 
         with _LOCK:
             current = _get_state(uid)
@@ -3617,8 +3522,6 @@ def _bulk_scan_source_range(tg, uid, state, first_id, last_id, source_chat_id):
             }
             if scanned % 10 == 0 or source_id == last_id:
                 _persist_state(uid, state)
-        if source_id < last_id:
-            time.sleep(1.05)
 
     with _LOCK:
         current = _get_state(uid)
@@ -3777,6 +3680,10 @@ def handle_callback(cq, tg, is_admin, admin_ids):
                 )
                 return True
             if state.get("queue_task_active"):
+                if state.get("step") == "range_complete" and mid == _anime_process_message_id(state):
+                    tg("editMessageReplyMarkup", {"chat_id": uid, "message_id": mid,
+                                                  "reply_markup": {"inline_keyboard": []}})
+                # Support a controller created by an earlier installation.
                 if state.get("queue_recovery_separate_panel"):
                     state["step"] = str(state.pop("queue_recovery_saved_step", "range_complete"))
                     state["queue_recovery_separate_panel"] = False
@@ -3812,7 +3719,10 @@ def handle_callback(cq, tg, is_admin, admin_ids):
                 or state.get("animeT_details_message_id")
                 or 0
             )
-            if panel_id:
+            if panel_id and state.get("step") == "range_complete" and panel_id == _anime_process_message_id(state):
+                tg("editMessageReplyMarkup", {"chat_id": uid, "message_id": panel_id,
+                                              "reply_markup": {"inline_keyboard": []}})
+            elif panel_id:
                 tg("editMessageText", {
                     "chat_id": uid,
                     "message_id": panel_id,
@@ -4458,12 +4368,13 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 if not state.get("destinations"):
                     _show_destination_picker(tg, uid, state, "Please select at least one destination first.", mid)
                     return True
+                if not _destination_picker.dismiss(tg, uid, state):
+                    return True
                 state["destination_ids"] = [int(item["id"]) for item in state["destinations"]]
                 state["destination_id"] = int(state["destination_ids"][0])
                 state["step"] = "posts"
                 _persist_state(uid, state)
                 _cleanup_prompt(tg, uid, state, mid)
-                tg("sendMessage", {"chat_id": uid, "text": "Destination selection complete.", "reply_markup": {"remove_keyboard": True}})
                 _send_mode_prompt(tg, uid, state)
                 return True
             if not shared or int(shared.get("request_id") or 0) not in {int(req.get("channel") or -1), int(req.get("group") or -1)}:
@@ -4528,9 +4439,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             state.pop("bulk_range_last_id", None)
             _persist_state(uid, state)
             _cleanup_prompt(tg, uid, state, mid)
-            keyboard_clear = tg("sendMessage", {"chat_id": uid, "text": "\u2063", "reply_markup": {"remove_keyboard": True}})
-            if keyboard_clear.get("ok"):
-                _delete(tg, uid, int((keyboard_clear.get("result") or {}).get("message_id") or 0))
+            _destination_picker.dismiss(tg, uid, state)
             _send_prompt(
                 tg, uid, state,
                 "Bulk mode has been updated. Send the FIRST link message from the source channel/group here (or paste its Telegram link), then send the LAST link message. The links identify the source chat; no separate chat selection is needed."

@@ -58,24 +58,18 @@ def _confirmation(tg, uid, state):
         {"text": "Done", "callback_data": "fake:done:" + token, "style": "success"},
         {"text": "Cancel", "callback_data": "fake:cancel:" + token, "style": "danger"},
     ]]}
-    result = tg("sendMessage", {
-        "chat_id": int(uid), "text": panel_text, "reply_markup": keyboard,
-        "disable_web_page_preview": True,
-    })
+    payload = {"chat_id": int(uid), "text": panel_text, "reply_markup": keyboard,
+               "disable_web_page_preview": True}
+    result = (tg("editMessageText", dict(payload, message_id=old_mid))
+              if old_mid else tg("sendMessage", payload))
     if not result.get("ok"):
-        print(f"FAKE CONFIRMATION ERROR uid={uid}: {result}", flush=True)
         return
-    mid = int((result.get("result") or {}).get("message_id") or 0)
+    mid = old_mid or int((result.get("result") or {}).get("message_id") or 0)
     with _LOCK:
         if _STATES.get(uid) is state and not state.get("cancelled"):
-            previous_mid = int(state.get("panel_mid") or 0)
             state["panel_mid"] = mid
-        else:
-            previous_mid = 0
-            if mid:
-                _delete(tg, uid, mid)
-    if previous_mid and previous_mid != mid:
-        _delete(tg, uid, previous_mid)
+        elif mid and not old_mid:
+            _delete(tg, uid, mid)
 
 
 def _schedule_confirmation(tg, uid, state):
@@ -129,7 +123,9 @@ def handle_message(msg, tg, is_admin, admin_ids):
             "chat_id": cid,
             "text": "FAKE POST\n\nForward one or more channel posts here. A confirmation appears 1 second after your latest forwarded post.",
         })
-        if not result.get("ok"):
+        if result.get("ok"):
+            state["panel_mid"] = int((result.get("result") or {}).get("message_id") or 0)
+        else:
             print(f"FAKE START NOTICE ERROR uid={uid}: {result}", flush=True)
         return True
 

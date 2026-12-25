@@ -271,7 +271,7 @@ def _claim(job, key, kind):
         if saved and saved.get("kind") == "waiting" and saved.get("operation") == kind:
             # A server rejection is the only unfinished mutation safe to replay.
             with telegram_limits.operation(lambda: _check_cancel(job["uid"])):
-                telegram_limits.gate.wait("bot")
+                telegram_limits.gate.wait("bot", until=saved.get("retry_at"))
             _wait_checkpoint(job, key)(None)
             return True
         if saved and saved.get("kind") == kind:
@@ -735,17 +735,7 @@ def _panel(tg, job, text, rows=None):
         "_bypass_active_panel_router": True,
     }
     if panel_id:
-        result = tg("editMessageText", dict(payload, message_id=panel_id))
-        if result.get("ok") and isinstance(result.get("result"), dict):
-            actual = int(result["result"].get("message_id") or panel_id)
-            if actual != panel_id:
-                job["panel_message_id"] = actual
-                _save_job(job)
-        error = str(result.get("description") or "").lower()
-        if result.get("ok") or "message is not modified" in error:
-            return result
-        if "message to edit not found" not in error:
-            return result
+        return tg("editMessageText", dict(payload, message_id=panel_id))
     if not rows:
         payload.pop("reply_markup", None)
     result = tg("sendMessage", payload)
@@ -1914,11 +1904,16 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if existing:
             if uid in _RUNNING:
                 tg("sendMessage", {"chat_id": uid, "text": "The /auto queue is already running."})
-            elif existing.get("step") == "queued":
-                existing["panel_message_id"] = 0
-                _queue_controls(tg, existing)
             else:
-                _recovery_panel(tg, existing)
+                if existing.get("panel_message_id"):
+                    opened = tg("sendMessage", {"chat_id": uid, "text":
+                                "Your saved Auto tasks are available. Use the controls on the current task to continue."})
+                    if not opened.get("ok"):
+                        return True
+                if existing.get("step") == "queued":
+                    _queue_controls(tg, existing)
+                else:
+                    _recovery_panel(tg, existing)
             _delete_input(tg, cid, mid)
             return True
         jobs, items = _collections()
@@ -2306,11 +2301,7 @@ def _copy_check(tg, job, pending, notice="", confirm=False, accept=False):
     else:
         text += notice or "Check whether this video was posted. Other confirmed deliveries will be kept."
         rows = [[_action("Already Posted", "proof:" + token)], [_action("Not Posted", "absent:" + token)]]
-    result = _panel(tg, job, text, rows)
-    if not result.get("ok") and job.get("panel_message_id"):
-        job["panel_message_id"] = 0
-        result = _panel(tg, job, text, rows)
-    return result
+    return _panel(tg, job, text, rows)
 
 
 def _resolve_copy(tg, job, pending, mid=None):
@@ -2393,13 +2384,8 @@ def _recovery_panel(tg, job):
             rows.append([_action("Skip This Task", "omit")])
         rows.append([_action("Continue", "start" if step == "queued" else "resume")])
     rows.append([_action("Remove All Saved Tasks", "remove")])
-    old_panel = job.get("panel_message_id")
-    job["panel_message_id"] = 0
     pending = _pending_copy(job)
-    result = _copy_check(tg, job, pending) if pending else _panel(tg, job, "\n".join(lines), rows)
-    if result.get("ok") and job.get("panel_message_id") and old_panel and old_panel != job["panel_message_id"]:
-        _delete_input(tg, uid, old_panel)
-    return result
+    return _copy_check(tg, job, pending) if pending else _panel(tg, job, "\n".join(lines), rows)
 
 
 def _scan_action(tg, job, action):

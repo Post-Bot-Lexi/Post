@@ -208,16 +208,7 @@ def _edit_or_send_panel(tg, uid, state, text, inline_keyboard=None):
             "ONGOING PANEL EDIT FAILED uid={} message_id={}: {}".format(uid, current_id, result),
             flush=True,
         )
-        try:
-            tg("deleteMessage", {"chat_id": int(uid), "message_id": current_id})
-        except Exception as exc:
-            print("ONGOING STALE PANEL DELETE ERROR uid={}: {}".format(uid, exc), flush=True)
-        state["bot_messages"] = [
-            int(value) for value in state.get("bot_messages") or []
-            if int(value or 0) != current_id
-        ]
-        state.pop("destination_prompt_id", None)
-        state.pop("progress_message_id", None)
+        return result
 
     result = tg("sendMessage", payload)
     message_id = _track_message(state, result, "destination_prompt_id")
@@ -290,6 +281,7 @@ def _render_destinations(tg, uid, state, settings, notice=None):
         "callback_data": "ongoing:dest:done",
         "style": "primary",
     }])
+    rows.append([{"text": _small_caps("Back"), "callback_data": "ongoing:home"}])
     state.update({"flow": "config", "step": "destinations"})
     return _edit_or_send_panel(
         tg, uid, state,
@@ -299,31 +291,8 @@ def _render_destinations(tg, uid, state, settings, notice=None):
 
 
 def _dismiss_reply_keyboard(tg, uid, state):
-    anchor_id = int(state.get("destination_keyboard_message_id") or 0)
-    if not anchor_id:
-        return
-    try:
-        result = tg("sendMessage", {
-            "chat_id": int(uid),
-            "text": "<i>Destination selector closed.</i>",
-            "parse_mode": "HTML",
-            "reply_markup": {"remove_keyboard": True},
-        })
-        helper_id = int((result.get("result") or {}).get("message_id") or 0) if result.get("ok") else 0
-        if helper_id:
-            tg("deleteMessage", {"chat_id": int(uid), "message_id": helper_id})
-    except Exception as exc:
-        print("ONGOING REPLY KEYBOARD DISMISS ERROR uid={}: {}".format(uid, exc), flush=True)
-    if anchor_id:
-        try:
-            tg("deleteMessage", {"chat_id": int(uid), "message_id": anchor_id})
-        except Exception as exc:
-            print("ONGOING PICKER ANCHOR DELETE ERROR uid={}: {}".format(uid, exc), flush=True)
-    state["bot_messages"] = [
-        int(value) for value in state.get("bot_messages") or []
-        if int(value or 0) != anchor_id
-    ]
-    state.pop("destination_keyboard_message_id", None)
+    if state.get("destination_keyboard_message_id"):
+        return _destination_picker.dismiss(tg, uid, state)
 
 
 def _delete_user_message(tg, uid, message_id):
@@ -502,7 +471,7 @@ def _render_picker_prompt(tg, uid, state, settings, notice):
     return _edit_or_send_panel(
         tg, uid, state,
         _panel_text("ONGOING DESTINATIONS", lines),
-        [],
+        [[{"text": _small_caps("Back"), "callback_data": "ongoing:destination"}]],
     )
 
 
@@ -510,23 +479,13 @@ def _show_picker(tg, uid, state, settings):
     state.update({"flow": "config", "step": "destination"})
     state.pop("destination_keyboard_message_id", None)
     _destination_picker.request_ids(state)
-    # Keep the shared /copy request_chat schema, while styling only this
-    # feature's keyboard labels in Small Caps.
     result = _render_picker_prompt(
         tg, uid, state, settings,
-        "Select CHANNEL or GROUP below, then tap CONFIRM.",
+        "Choose channels or groups, forward a post, or send a chat link or ID. Tap Confirm when finished.",
     )
-    reply_keyboard = copy.deepcopy(_destination_picker.keyboard(state))
-    for row in reply_keyboard.get("keyboard") or []:
-        for button in row or []:
-            if isinstance(button, dict) and button.get("text"):
-                button["text"] = _small_caps(button["text"])
-    anchor = tg("sendMessage", {
-        "chat_id": int(uid),
-        "text": "<i>Select Option Below.👇</i>",
-        "parse_mode": "HTML",
-        "reply_markup": reply_keyboard,
-    })
+    if not result.get("ok"):
+        return result
+    anchor = _destination_picker.open_keyboard(tg, uid, _destination_picker.keyboard(state))
     _track_message(state, anchor, "destination_keyboard_message_id")
     return result
 
@@ -540,11 +499,10 @@ def _send_html_message(tg, uid, text):
 
 
 def _render_prompt(tg, uid, state, text):
-    return _edit_or_send_panel(
-        tg, uid, state,
-        "<i>{}</i>".format(html.escape(str(text or ""))),
-        [],
-    )
+    if state.get("flow") == "config":
+        return _edit_or_send_panel(tg, uid, state, _panel_text("SET ONGOING BUTTON", [text]),
+                                   [[{"text": _small_caps("Back"), "callback_data": "ongoing:home"}]])
+    return _edit_or_send_panel(tg, uid, state, "<i>{}</i>".format(html.escape(str(text or ""))), [])
 
 
 def open_settings(tg, uid, mid=None):
@@ -992,7 +950,7 @@ def handle_callback(cq, tg, is_admin, admin_ids, answer=None):
                 "Send or forward a post containing exactly one inline button.",
                 "Only its label and button colour will be saved. The previous button will be replaced.",
             ]),
-            [],
+            [[{"text": _small_caps("Back"), "callback_data": "ongoing:home"}]],
         )
         return True
     if data == "ongoing:dest:add":

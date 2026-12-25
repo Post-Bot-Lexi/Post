@@ -213,19 +213,25 @@ def _queue_pop(uid, task_id):
         print(f"CHANGE QUEUE ADVANCE ERROR uid={uid}: {exc}", flush=True)
         return False
 
-def _queue_progress_persist(uid, task):
+def _queue_progress_persist(uid, task, destination=None):
     items = _queue_items_collection()
     task_id = str((task or {}).get("change_task_id") or "")
     if items is None or not task_id:
         return False
     try:
+        cursors = task.get("change_delivery_cursors") or {}
+        pins = task.get("first_delivery_ids") or {}
+        # Concurrent destinations must never overwrite each other's newer receipts.
+        if destination is None:
+            fields = {"task.change_delivery_cursors": dict(cursors), "task.first_delivery_ids": dict(pins)}
+        else:
+            key = str(int(destination))
+            fields = {"task.change_delivery_cursors." + key: dict(cursors[key])}
+            if key in pins:
+                fields["task.first_delivery_ids." + key] = pins[key]
         result = items.update_one(
             {"_id": f"{int(uid)}:{task_id}", "uid": int(uid)},
-            {"$set": {
-                "task.change_delivery_cursors": dict(task.get("change_delivery_cursors") or {}),
-                "task.first_delivery_ids": dict(task.get("first_delivery_ids") or {}),
-                "updated_at": time.time(),
-            }},
+            {"$set": dict(fields, updated_at=time.time())},
         )
         return getattr(result, "matched_count", 1) > 0
     except Exception as exc:
@@ -375,9 +381,7 @@ def _progress_prompt(tg, uid, state, text, reply_markup=None):
         result = tg("editMessageText", payload)
         if result.get("ok") or "message is not modified" in str(result.get("description") or "").lower():
             return result if result.get("ok") else {"ok": True, "result": {"message_id": progress_mid}}
-        if not any(e in str(result.get("description", "")).lower() for e in ("message to edit not found", "message can't be edited")):
-            return result
-        state["progress_message_id"] = 0
+        return result
     return _prompt(tg, uid, state, text, reply_markup)
 
 
@@ -415,11 +419,7 @@ def _prompt(tg, uid, state, text, reply_markup=None):
         result = tg("editMessageText", payload)
         if result.get("ok") or "message is not modified" in str(result.get("description") or "").lower():
             return result if result.get("ok") else {"ok": True, "result": {"message_id": progress_mid}}
-        if not any(e in str(result.get("description", "")).lower() for e in ("message to edit not found", "message can't be edited")):
-            return result
-        # Stale, deleted, or non-editable panel IDs must not block workflow
-        # transitions. Fall through to send a new prompt and replace the ID.
-        state["progress_message_id"] = 0
+        return result
     payload = {"chat_id": int(uid), "text": raw, "parse_mode": "HTML", "_bypass_active_panel_router": True}
     if reply_markup and not reply_markup.get("remove_keyboard"):
         payload["reply_markup"] = reply_markup
@@ -650,36 +650,6 @@ def _destination_prompt(tg, uid, state, message):
 
 def _destination_keyboard(state):
     return _destination_picker.keyboard(state)
-
-
-def _forwarded_chat_target(msg):
-    """Return a visible forwarded channel/group as a destination candidate."""
-    origin = msg.get("forward_origin") or {}
-    source = {}
-    forced_type = ""
-    if origin.get("type") == "channel":
-        source = origin.get("chat") or {}
-        forced_type = "channel"
-    elif origin.get("type") == "chat":
-        source = origin.get("sender_chat") or {}
-        forced_type = "group"
-    if not source:
-        source = msg.get("forward_from_chat") or {}
-    source_id = source.get("id")
-    source_type = str(source.get("type") or forced_type).lower()
-    if source_type == "channel":
-        destination_type = "channel"
-    elif source_type in {"group", "supergroup"} or (forced_type == "group" and source_id is not None):
-        destination_type = "group"
-    else:
-        return None
-    try:
-        source_id = int(source_id)
-    except (TypeError, ValueError):
-        return None
-    if not source_id:
-        return None
-    return {"chat_id": source_id, "type": destination_type}
 
 
 def _forwarded_source_message(msg, tg=None):
@@ -944,6 +914,43 @@ def _telegram_with_retry(call, *args, **kwargs):
         time.sleep(_telegram_retry_delay(result, attempt))
         attempt += int(not is_flood_wait)
 
+class _ChangeReceipt:
+    """Checkpoint non-idempotent sends separately from subsequent caption edits."""
+    def __init__(self, uid, task, destination):
+        self.uid, self.task, self.destination = uid, task, destination
+        self.enabled = bool(task and task.get("change_task_id"))
+        self.cursor = (task.setdefault("change_delivery_cursors", {}).setdefault(str(destination), {})
+                       if self.enabled else {})
+
+    def save(self, **values):
+        if self.enabled:
+            self.cursor.update(values)
+            if not _queue_progress_persist(self.uid, self.task, self.destination):
+                raise _ChangeQueueCheckpointFailed("Could not save the delivery position. Check the destination.")
+
+    def send(self, source_mid, action):
+        if not self.enabled:
+            return action()
+        telegram_limits.check_pending()
+        if self.cursor.get("phase") == "sending":
+            raise _ChangeQueueCheckpointFailed("Unconfirmed delivery. Check the destination before continuing.")
+        if self.cursor.get("phase") in {"editing", "waiting"} and self.cursor["pending_id"] != source_mid:
+            raise _ChangeQueueCheckpointFailed("The source changed. Check the saved copy before continuing.")
+        if self.cursor.get("phase") == "editing":
+            return {"ok": True, "result": {"message_id": self.cursor["copy_id"]}}
+        if self.cursor.get("phase") == "waiting":
+            telegram_limits.gate.wait("bot", until=self.cursor["retry_at"])
+        def transition(deadline):
+            self.save(phase="waiting" if deadline is not None else "sending",
+                      pending_id=source_mid, retry_at=deadline)
+        transition(None)
+        with telegram_limits.operation(checkpoint=transition):
+            result = action()
+        if not result.get("ok") and _telegram_source_message_missing(result):
+            self.save(phase="ready")
+        return result
+
+
 def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption, entities, count_start, token="", cover_id=None, metadata_chat_id=None, start_ordinal=1, source_message_override=None, quality_shift=0, quality_start=0, quality_final=3, progress_callback=None, quality_stage_override=None, round_count=False, resume_after_id=0, completed_before=0, pin_state=None):
     """Copy in ascending message-ID order; stop at the first unavailable or failed item."""
     copied = max(0, int(completed_before or 0))
@@ -954,6 +961,7 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
     quality_start_stage = min(quality_final_stage, max(0, int(quality_start or 0)))
     metadata_chat_id = int(metadata_chat_id or destination)
 
+    receipt = _ChangeReceipt(metadata_chat_id, pin_state, destination)
     resume_after_id = max(int(first_id) - 1, int(resume_after_id or 0))
     for source_mid in range(resume_after_id + 1, last_id + 1):
         _check_process_cancelled()
@@ -1001,11 +1009,11 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
         dest_mid = 0
         delivered_mid = 0
         if not (cover_id and video_file and token):
-            result = _telegram_with_retry(tg, "copyMessage", {
-                "chat_id": int(destination),
-                "from_chat_id": int(source_chat),
-                "message_id": source_mid,
-            })
+            payload = {"chat_id": int(destination), "from_chat_id": int(source_chat), "message_id": source_mid}
+            markup = source_message.get("reply_markup")
+            if markup and markup.get("inline_keyboard"):
+                payload["reply_markup"] = markup
+            result = receipt.send(source_mid, lambda: telegram_limits.call(tg, "copyMessage", payload))
             if not result.get("ok"):
                 description = str(result.get("description") or "Copy failed")
                 if _telegram_source_message_missing(result):
@@ -1081,15 +1089,16 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
                         skipped += 1
                         break
                     with open(source_path, "rb") as source_file:
-                        sent = _telegram_http_post(
+                        sent = receipt.send(source_mid, lambda: _telegram_http_post(
                             API.format(token) + "/sendVideo",
                             data={key: value for key, value in upload.items() if key != "video"},
                             files={"video": (safe_name, source_file, mime_type)},
                             timeout=300,
-                        ).json()
+                        ).json())
             else:
                 # Existing Telegram video file_ids can be reused directly.
-                sent = _telegram_http_post(API.format(token) + "/sendVideo", data=upload, timeout=180).json()
+                sent = receipt.send(source_mid, lambda: _telegram_http_post(
+                    API.format(token) + "/sendVideo", data=upload, timeout=180).json())
 
             if sent and sent.get("ok"):
                 replacement_mid = int((sent.get("result") or {}).get("message_id") or 0)
@@ -1119,6 +1128,7 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
                 break
         else:
             if caption is not None:
+                receipt.save(phase="editing", copy_id=dest_mid)
                 edited = _edit_copied_caption(
                     tg, destination, dest_mid, source_message, new_value, new_entities, source_mid, errors
                 )
@@ -1139,8 +1149,10 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
         copied += 1
         if delivered_mid:
             delivered_message_ids.append(int(delivered_mid))
+            receipt.save(phase="done", message_id=source_mid, copied=copied, copy_id=delivered_mid)
             if pin_state is not None and copied == 1:
-                delivery_pin.first(tg, pin_state, destination, delivered_mid)
+                if delivery_pin.first(tg, pin_state, destination, delivered_mid) is not None:
+                    receipt.save()
         if callable(progress_callback):
             try:
                 progress_callback(copied, skipped, source_mid)
@@ -1172,6 +1184,8 @@ def _edit_copied_caption(tg, destination, dest_mid, source_message, value, entit
         entity_key = "entities" if method == "editMessageText" else "caption_entities"
         if entities:
             payload[entity_key] = entities
+        if (source_message.get("reply_markup") or {}).get("inline_keyboard"):
+            payload["reply_markup"] = source_message["reply_markup"]
         last = _telegram_with_retry(tg, method, payload)
         if last.get("ok") or "message is not modified" in str(last.get("description") or "").lower():
             return True
@@ -1227,7 +1241,18 @@ def _copy_multiple_quality_rounds(tg, uid, state, source_chat, first_id, last_id
         for post in source_messages
     )
 
+    queued = bool(state.get("change_task_id") and delivery_callback is None)
     base_count = int(state.get("count") or 0)
+    if queued:
+        ids = [int(post.get("_change_source_message_id") or post.get("message_id") or 0) for post in source_messages]
+        if "change_quality_sources" in state:
+            if ids != state["change_quality_sources"]:
+                raise _ChangeQueueCheckpointFailed("The source range changed. Check the saved deliveries before resuming.")
+            base_count = state["change_base_count"]
+        else:
+            state.update(change_quality_sources=ids, change_base_count=base_count)
+            if not _queue_update_task(uid, state):
+                raise _ChangeQueueCheckpointFailed("Could not save the source order. No outputs were sent.")
     round_total = (total_sources + len(stages) - 1) // len(stages)
     total_delivered = 0
     completed_rounds = 0
@@ -1250,16 +1275,15 @@ def _copy_multiple_quality_rounds(tg, uid, state, source_chat, first_id, last_id
                 errors.append("Round {} {}: invalid source message ID".format(round_index + 1, labels[stage]))
                 continue
 
-            # Deliver the exact same source/quality/count output to every
-            # destination at once; don't advance to the next source until all
-            # destination attempts for this output have finished.
-            # Strict FIFO delivery: finish this source+quality at each destination
-            # before proceeding; avoid fan-out workers racing the Telegram queue.
             output_results = {}
             def _deliver_quality_output(destination):
+                if queued:
+                    cursor = state.get("change_delivery_cursors", {}).get(str(destination), {})
+                    if source_mid <= cursor.get("message_id", 0):
+                        return {"copied": 1, "errors": []}
                 factory = state.get("checkpoint_for")
                 checkpoint = factory(destination) if factory else None
-                with telegram_limits.operation(checkpoint=checkpoint):
+                with telegram_limits.operation(check=getattr(tg, "check_worker", None), checkpoint=checkpoint):
                     return _send_quality_output(destination)
 
             def _send_quality_output(destination):
@@ -1280,6 +1304,8 @@ def _copy_multiple_quality_rounds(tg, uid, state, source_chat, first_id, last_id
                         for delivered_mid in result.get("message_ids") or []:
                             delivery_callback(int(destination), int(source_mid), int(delivered_mid), int(stage))
                     return result
+                except (_ChangeQueueCheckpointFailed, _ChangeProcessCancelled):
+                    raise
                 except Exception as exc:
                     return {"copied": 0, "skipped": 1, "errors": [str(exc)]}
             # Parallel fan-out across destinations, but source+quality outputs
@@ -1291,6 +1317,10 @@ def _copy_multiple_quality_rounds(tg, uid, state, source_chat, first_id, last_id
                     output_results[futures[future]] = future.result()
 
             output_copied = sum(int(result.get("copied") or 0) for result in output_results.values())
+            if queued and output_copied != len(destinations):
+                raise _ChangeQueueCheckpointFailed(
+                    f"Delivery stopped at source {source_mid}. Check the destination before resuming."
+                )
             round_delivered += output_copied
             processed_outputs += 1
             if output_copied == len(destinations):
@@ -1447,22 +1477,9 @@ def _run_change_task_queue(uid, tg, is_admin, admin_ids):
                     edit_payload["reply_markup"] = {"inline_keyboard": []}
                     edit_payload["chat_id"] = int(uid)
                     edit_payload["message_id"] = int(report["message_id"])
-                    result = tg("editMessageText", edit_payload)
-                    # A later command may have retired this saved task's old DM.
-                    # Never send a duplicate after a timeout or flood limit.
-                    if not result.get("ok") and "message to edit not found" in str(result.get("description", "")).lower():
-                        edit_payload.pop("message_id")
-                        edit_payload.pop("reply_markup")
-                        result = tg("sendMessage", edit_payload)
-                        new_mid = int((result.get("result") or {}).get("message_id") or 0)
-                        if result.get("ok") and new_mid:
-                            report["message_id"] = new_mid
-                            task.update(change_report_message_id=new_mid, progress_message_id=new_mid,
-                                        bot_messages=[new_mid])
-                            if not _queue_update_task(uid, task):
-                                raise _ChangeQueueCheckpointFailed("Could not store the new report message.")
-                    return result
+                    return tg("editMessageText", edit_payload)
                 return tg(method, payload)
+            task_tg.check_worker = getattr(tg, "check_worker", None)
             if task.get("change_report_completed"):
                 if not _queue_pop(uid, task["change_task_id"]):
                     _queue_set_status(uid, running=False, active_task_id="")
@@ -1513,11 +1530,6 @@ def _run_change_task_queue(uid, tg, is_admin, admin_ids):
             if task.get("change_task_failed"):
                 _queue_update_task(uid, task)
                 _queue_set_status(uid, running=False, active_task_id="")
-                tg("sendMessage", {
-                    "chat_id": int(uid),
-                    "text": "The /change task was paused with its MongoDB delivery cursor saved. Review its report before restarting.",
-                    "reply_markup": {"remove_keyboard": True},
-                })
                 break
             if not task.get("change_report_completed"):
                 task["change_task_failed"] = True
@@ -1549,7 +1561,10 @@ def _offer_change_queue_recovery(tg, uid, task, queue_count, active_task_id):
         return False
     completed_report = bool(task.get("change_report_completed"))
     report_mid = int(task.get("change_report_message_id") or 0)
-    blocked = bool(active_task_id and task.get("multiple_quality"))
+    blocked = (not completed_report and not task.get("change_report_pending") and (
+        (bool(active_task_id) and task.get("multiple_quality") and "change_quality_sources" not in task)
+        or any(c.get("phase") == "sending" for c in (task.get("change_delivery_cursors") or {}).values())
+    ))
     state = {
         "step": "queue_confirm",
         "count": int(task.get("count") or 0),
@@ -1559,10 +1574,10 @@ def _offer_change_queue_recovery(tg, uid, task, queue_count, active_task_id):
         "queue_mode": True,
         "queue_recovery_pending": True,
         "queue_recovery_blocked": blocked,
-        "change_recovery_separate_panel": completed_report or not report_mid,
+        "change_recovery_separate_panel": not report_mid,
         "change_report_completed": completed_report,
         "change_task_id": str(task.get("change_task_id") or ""),
-        "progress_message_id": 0 if completed_report or not report_mid else report_mid,
+        "progress_message_id": report_mid,
     }
     if state["progress_message_id"]:
         state["bot_messages"] = [state["progress_message_id"]]
@@ -1571,16 +1586,16 @@ def _offer_change_queue_recovery(tg, uid, task, queue_count, active_task_id):
         rows.append([{"text": "Cᴏɴᴛɪɴᴜᴇ", "callback_data": "change:queue:continue"}])
     rows.append([{"text": "Cʟᴇᴀʀ Qᴜᴇᴜᴇ", "callback_data": "change:queue:clear"}])
     message = (
-        "An interrupted /change Multiple task has no safe delivery checkpoint. "
-        "Automatic replay is disabled; clear the queue only if you intend to discard it."
+        "Automatic replay is disabled because the delivery could not be verified. Check the destination before clearing the queue."
         if blocked
         else "Recovered {} saved /change tasks in order. Continue to resume the saved queue, or clear it.".format(queue_count)
     )
     _STATES[int(uid)] = state
-    result = _progress_prompt(
-        tg, int(uid), state, message,
-        {"inline_keyboard": rows},
-    )
+    if completed_report and report_mid:
+        result = tg("editMessageReplyMarkup", {"chat_id": uid, "message_id": report_mid,
+                                               "reply_markup": {"inline_keyboard": rows}})
+    else:
+        result = _progress_prompt(tg, int(uid), state, message, {"inline_keyboard": rows})
     if not result or not result.get("ok"):
         _STATES.pop(int(uid), None)
         return False
@@ -1732,7 +1747,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if not state:
             return False
         if command == "/cancel" or text.lower() == "cancel":
-            queue_cleared = not state.get("queue_mode") or _queue_clear(uid)
+            queue_cleared = not (state.get("queue_mode") or state.get("change_task_id")
+                                 or uid in _TASK_QUEUE_RUNNING) or _queue_clear(uid)
             _cleanup(tg, uid, state, mid, keep_progress=False)
             _STATES.pop(uid, None)
             text = (
@@ -2034,6 +2050,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 if not destinations:
                     _destination_prompt(tg, uid, state, "Select at least one destination first.")
                     _delete(tg, cid, mid)
+                    return True
+                if not _destination_picker.dismiss(tg, uid, state):
                     return True
                 state["destination_ids"] = destinations
                 state["destination_id"] = destinations[0]
@@ -2346,6 +2364,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
                         tg, source_chat, first_id, source_mid, uid,
                         cover_required=bool(state.get("cover_id")),
                     )
+                    if scan_errors and state.get("change_task_id"):
+                        raise _ChangeQueueCheckpointFailed("Could not verify the source order. Retry the range scan.")
                     state["preflight_missing"] = missing_sources
                     state["preflight_ignored"] = ignored_sources
                     report = _copy_multiple_quality_rounds(
@@ -2389,16 +2409,6 @@ def handle_message(msg, tg, is_admin, admin_ids):
 
                     def _range_progress(done, skipped, source_message_id):
                         _check_process_cancelled()
-                        if state.get("change_task_id"):
-                            cursors = state.setdefault("change_delivery_cursors", {})
-                            cursors[str(int(destination))] = {
-                                "message_id": int(source_message_id),
-                                "copied": int(done),
-                            }
-                            if not _queue_progress_persist(uid, state):
-                                raise _ChangeQueueCheckpointFailed(
-                                    "MongoDB could not save the /change delivery cursor."
-                                )
                         with progress_lock:
                             destination_progress[int(destination)] = {
                                 "done": int(done), "skipped": int(skipped)
@@ -2463,6 +2473,10 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 # messages inside a destination.
                 results_by_destination = {}
                 def _run_destination_range(destination):
+                    with telegram_limits.operation(check=getattr(tg, "check_worker", None)):
+                        return _deliver_range(destination)
+
+                def _deliver_range(destination):
                     _check_process_cancelled()
                     cursor = (
                         state.get("change_delivery_cursors") or {}
@@ -2697,6 +2711,9 @@ def handle_callback(cq, tg, is_admin, admin_ids):
                 return True
             if state.get("change_recovery_separate_panel"):
                 _delete(tg, uid, callback_mid)
+            elif state.get("change_report_completed"):
+                tg("editMessageReplyMarkup", {"chat_id": uid, "message_id": callback_mid,
+                                              "reply_markup": {"inline_keyboard": []}})
             _STATES.pop(uid, None)
             _TASK_QUEUE_RUNNING.add(uid)
             threading.Thread(
@@ -2714,11 +2731,12 @@ def handle_callback(cq, tg, is_admin, admin_ids):
                     {"inline_keyboard": []},
                 )
                 return True
-            _progress_prompt(
-                tg, uid, state,
-                "The saved /change queue was cleared by the owner.",
-                {"inline_keyboard": []},
-            )
+            if state.get("change_report_completed"):
+                tg("editMessageReplyMarkup", {"chat_id": uid, "message_id": callback_mid,
+                                              "reply_markup": {"inline_keyboard": []}})
+            else:
+                _progress_prompt(tg, uid, state, "✨ The saved /change queue was cleared by the owner.",
+                                 {"inline_keyboard": []})
             _STATES.pop(uid, None)
             return True
         if state.get("queue_recovery_pending"):

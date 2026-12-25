@@ -178,7 +178,7 @@ def _show(ui, uid, state, page):
         add("Back", "root")
     elif page == "group":
         title = group
-        body = sequence(cfg) if group == "Delivery" else "Choose a setting."
+        body = sequence(cfg) if group == "Delivery" else f"Choose a setting to review or update in {group.lower()}."
         pairs([(label(k), "field:" + k) for k in GROUPS[group]])
         if group in ("Validation", "Quality"):
             add("Test detection", "input:detect")
@@ -289,6 +289,9 @@ def _review(ui, uid, state, name="Review changes", confirm=False):
                 auto._episode_number(text, cfg) == 1 and auto._quality(text, cfg) == q["key"],
                 "Video captions need a detectable Episode and Quality for every source.",
             )
+    if state.get("picker"):
+        ui._dismiss_native_reply_keyboard(uid)
+        state.pop("picker", None)
     state.update(review_title=name, confirm=confirm, back=state["screen"])
     _show(ui, uid, state, "review")
 
@@ -438,22 +441,20 @@ def _act(ui, uid, state, action):
     if op == "export":
         return _export(ui, uid)
     if op == "pick":
+        hint = ("Select the File Bot output channel" if k == "links_channel" else "Select a destination channel or group")
+        _panel(ui, uid, state, "field", label(k),
+               hint + ". You can also forward a post or send a chat link or ID.",
+               [[("Back", "field:" + k)]])
         state.update(waiting="pick", picker=True, index=arg)
-        state.pop("destination_request_ids", None)
-        state.pop("request_ids", None)
-        state.pop("request_id", None)
-        data = destination_picker.keyboard(state)
-        data.update(one_time_keyboard=True, is_persistent=False)
-        data["keyboard"] = data["keyboard"][:1]
-        if k == "links_channel":
-            data["keyboard"][0] = data["keyboard"][0][:1]
-        result = ui.tg(
-            "sendMessage",
-            {"chat_id": uid, "text": ui.PICKER_TEXT, "parse_mode": "HTML", "reply_markup": data},
-        )
+        for key in ("destination_request_ids", "request_ids", "request_id", "prompt_id"):
+            state.pop(key, None)
+        data = destination_picker.keyboard(state, confirm=False)
+        result = destination_picker.open_keyboard(ui.tg, uid, data)
         if result.get("ok"):
             state["prompt_id"] = result["result"]["message_id"]
-            ui._set_session(uid, state)
+        else:
+            ui.send(uid, "Could not open the picker. Forward a post or send a chat link or ID.")
+        ui._set_session(uid, state)
         return
     if op == "save":
         config.check_resources(ui.tg, cfg, None if state["confirm"] else state["saved"], saved=state["saved"])
@@ -558,8 +559,13 @@ def _read_input(ui, uid, state, msg):
             destination_picker.selected_kind(state, shared.get("request_id")), "Use the current picker."
         )
         dest = int(shared["chat_id"])
+        if k != "links_channel":
+            valid, reason, _, _ = anime._validate_target(ui.tg, dest)
+            config.require(valid, reason or "The bot needs posting access to this destination.")
         if k == "links_channel":
             config.require(destination_picker.selected_kind(state, shared.get("request_id")) == "channel", "Select a channel.")
+            info = ui.tg("getChat", {"chat_id": dest})
+            config.require(info.get("ok") and info["result"].get("type") == "channel", "Select an accessible channel.")
             cfg[k] = dest
         elif state["index"] == "add":
             cfg[k].append(dest)

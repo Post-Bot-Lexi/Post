@@ -30,19 +30,22 @@ class RecoveryTests(unittest.TestCase):
         auto.recover_pending(self.tg, lambda u: True, {44})
         return self.calls[0][1]["reply_markup"]["inline_keyboard"]
 
-    def tap(self, data, mid=501):
+    def tap(self, data, mid=None):
+        if mid is None:
+            mid = self.calls[0][1]["message_id"]
         cq = {"from": {"id": 44}, "data": data,
               "message": {"chat": {"type": "private", "id": 44}, "message_id": mid}}
         auto.handle_callback(cq, self.tg, lambda u: True, {44})
 
-    def test_fresh_recovery_and_continue_in_order(self):
+    def test_same_panel_recovery_and_continue_in_order(self):
         self.seed("first", "queued")
         self.seed("second", "queued", 2)
         rows = self.recover()
-        self.assertEqual(self.calls[0][0], "sendMessage")
+        self.assertEqual(self.calls[0][0], "editMessageText")
+        self.assertEqual(self.calls[0][1]["message_id"], 2)
         self.assertIn("Saved tasks: 2", self.calls[0][1]["text"])
         with patch.object(auto, "_start_worker", return_value=True) as start:
-            self.tap(rows[0][0]["callback_data"], 2)
+            self.tap(rows[0][0]["callback_data"], 1)
             start.assert_not_called()
             self.tap(rows[0][0]["callback_data"])
             self.assertEqual(start.call_args.args[1]["job_id"], "first")

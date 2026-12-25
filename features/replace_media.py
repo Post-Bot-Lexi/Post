@@ -127,12 +127,15 @@ def _schedule(ui, uid, state):
             if state.media["type"] == "photo":
                 covers = sum("cover" in p["media"] for p in state.posts.values())
                 info = f"Video covers: {covers} · Photos: {count - covers}"
-            result = ui.command_panel_send(
-                uid, uid, f"REPLACE MEDIA\n\n{count} unique {posts} in {channels} {chats}.\n"
+            active = ui._active_panel_for_chat(uid)
+            if not active or active[0] != uid:
+                return
+            result = ui.edit(
+                uid, active[1], f"REPLACE MEDIA\n\n{count} unique {posts} in {channels} {chats}.\n"
                 f"{info}\n"
-                "Forward more posts or tap Replace to edit the originals.", rows, direct=False)
+                "Forward more posts or tap Replace to edit the originals.", rows, uid=uid)
             if result.get("ok"):
-                state.panel = int(result["result"]["message_id"])
+                state.panel = active[1]
             else:
                 ui.send(uid, "Confirmation failed. Forward the last post again to retry.")
 

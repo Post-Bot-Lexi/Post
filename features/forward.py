@@ -198,10 +198,7 @@ def _cleanup(tg, uid, state, incoming_mid=None):
 
 
 def _dismiss_reply_keyboard(tg, uid):
-    """Dismiss persistent ReplyKeyboardMarkup without leaving a helper message."""
-    result = tg("sendMessage", {"chat_id": int(uid), "text": "\u2063", "reply_markup": {"remove_keyboard": True}})
-    if result.get("ok"):
-        _delete(tg, uid, int((result.get("result") or {}).get("message_id") or 0))
+    return _destination_picker.dismiss(tg, uid)
 
 
 def _prompt(tg, uid, state, text, reply_markup=None):
@@ -219,12 +216,7 @@ def _prompt(tg, uid, state, text, reply_markup=None):
                 _dismiss_reply_keyboard(tg, uid)
             return result if result.get("ok") else {"ok": True, "result": {"message_id": progress_mid}}
         print(f"FORWARD PANEL EDIT FAILED uid={uid} message_id={progress_mid}: {result}", flush=True)
-        if state.get("queue_mode") and "message to edit not found" not in str(result.get("description", "")).lower():
-            return result
-        # Remove the stale panel before replacing it and update the tracked ID.
-        _delete(tg, uid, progress_mid)
-        state["progress_message_id"] = 0
-        state["bot_messages"] = [int(mid) for mid in state.get("bot_messages") or [] if int(mid or 0) != progress_mid]
+        return result
     if not state.get("queue_mode") and (reply_markup is None or reply_markup == {"remove_keyboard": True}):
         payload["reply_markup"] = {"remove_keyboard": True}
     result = tg("sendMessage", payload)
@@ -253,9 +245,8 @@ def _exit_destination_picker(tg, uid, state, incoming_mid=None):
     state.pop("destination_prompt_id", None)
     state.pop("destination_keyboard_message_id", None)
     state.pop("progress_message_id", None)
-    result = tg("sendMessage", {"chat_id": int(uid), "text": "Keyboard dismissed.", "reply_markup": {"remove_keyboard": True}})
-    if result.get("ok"):
-        _delete(tg, uid, int((result.get("result") or {}).get("message_id") or 0))
+    _dismiss_reply_keyboard(tg, uid)
+
 
 def _destination_keyboard(state):
     return _destination_picker.keyboard(state)
@@ -383,11 +374,12 @@ def _inspect_source_markup(tg, probe_chat_id, source_chat_id, source_message_id,
             return None, False, "Cancelled."
         probe_message_id = 0
         try:
-            probe = tg("forwardMessage", {
-                "chat_id": int(probe_chat_id),
-                "from_chat_id": int(source_chat_id),
-                "message_id": int(source_message_id),
-            })
+            with telegram_limits.cancellable(cancel_event):
+                probe = telegram_limits.call(tg, "forwardMessage", {
+                    "chat_id": int(probe_chat_id),
+                    "from_chat_id": int(source_chat_id),
+                    "message_id": int(source_message_id),
+                }, cancel_event=cancel_event)
             if probe.get("ok"):
                 forwarded = probe.get("result") or {}
                 probe_message_id = int(forwarded.get("message_id") or 0)
@@ -401,6 +393,9 @@ def _inspect_source_markup(tg, probe_chat_id, source_chat_id, source_message_id,
                     return recovered, True, ""
                 return None, True, ""
             last_error = str(probe.get("description") or "Telegram could not inspect the source message.")
+            if int(probe.get("error_code") or 0) >= 500 or any(
+                word in last_error.lower() for word in ("timeout", "timed out", "connection reset")):
+                return None, False, last_error[:240]
             # Telegram blocks forwarding some messages (including protected
             # content). The probe is only for reading the keyboard; it must
             # not prevent copyMessage from delivering a copyable sticker/post.
@@ -415,8 +410,10 @@ def _inspect_source_markup(tg, probe_chat_id, source_chat_id, source_message_id,
             # make it reappear and only delays the remaining range.
             if _is_missing_source_error(last_error):
                 return None, False, last_error[:240]
+        except telegram_limits.OperationCancelled:
+            return None, False, "Cancelled."
         except Exception as exc:
-            last_error = str(exc) or "Telegram source inspection failed."
+            return None, False, str(exc) or "Telegram source inspection failed."
         finally:
             if probe_message_id:
                 _delete_probe_async(tg, probe_chat_id, probe_message_id)
@@ -438,7 +435,8 @@ def _recover_source_markup(tg, probe_chat_id, source_chat_id, source_message_id,
     return markup if ok else None
 
 
-def _send_range(tg, source_chat_id, first_id, last_id, destination_id, cancel_event=None, probe_chat_id=None):
+def _send_range(tg, source_chat_id, first_id, last_id, destination_id, cancel_event=None, probe_chat_id=None,
+                *, cursor=None):
     """Inspect and copy every selected message sequentially; stop rather than skip on failure."""
     copied = 0
     records = []
@@ -449,7 +447,10 @@ def _send_range(tg, source_chat_id, first_id, last_id, destination_id, cancel_ev
         first_id, last_id = int(first_id), int(last_id)
         source_ids = range(first_id, last_id + 1)
 
-    for source_item in source_ids:
+    offset = int((cursor or {}).get("offset", 0))
+    for position, source_item in enumerate(source_ids[offset:], offset):
+        if cursor is not None:
+            cursor.update(offset=position, copied=cursor["base"] + copied)
         if cancel_event is not None and cancel_event.is_set():
             break
         if isinstance(source_item, dict):
@@ -466,7 +467,9 @@ def _send_range(tg, source_chat_id, first_id, last_id, destination_id, cancel_ev
         # Always inspect this exact source message in the admin DM first. The
         # temporary forward is only for reading reply_markup; destination
         # delivery below exclusively uses copyMessage.
-        if probe_chat_id:
+        if cursor and cursor.get("prepared"):
+            source_markup = cursor.pop("prepared").get("reply_markup")
+        elif probe_chat_id:
             source_markup, inspected, inspect_error = _inspect_source_markup(
                 tg, probe_chat_id, copy_chat_id, source_message_id,
                 cancel_event=cancel_event, retries=3, retry_delay=1,
@@ -509,72 +512,51 @@ def _send_range(tg, source_chat_id, first_id, last_id, destination_id, cancel_ev
         if source_markup and source_markup.get("inline_keyboard"):
             copy_payload["reply_markup"] = _preserve_inline_button_labels(source_markup)
 
-        last_error = "Telegram rejected the copy request."
-        delivered = False
-        while True:  # Retry explicit rejections only, without consuming a failure budget.
-            if cancel_event is not None and cancel_event.is_set():
-                return copied, records
-            try:
-                with telegram_limits.cancellable(cancel_event):
-                    result = tg("copyMessage", copy_payload)
-            except telegram_limits.OperationCancelled:
-                return copied, records
-            except Exception as exc:
-                result = {"ok": False, "description": str(exc) or "Telegram copy request failed."}
-            if result.get("ok"):
-                destination_message_id = int((result.get("result") or {}).get("message_id") or 0)
-                if not destination_message_id:
-                    last_error = "Telegram returned no destination message ID."
-                else:
-                    copied += 1
-                    records.append({
-                        "source_message_id": source_message_id,
-                        "ok": True,
-                        "destination_message_id": destination_message_id,
-                        "keyboard_status": "restored" if source_markup else "not_available",
-                        "error": "",
-                    })
-                    delivered = True
-                    break
-            else:
-                last_error = str(result.get("description") or last_error)
-                if _is_missing_source_error(last_error):
-                    records.append({
-                        "source_message_id": source_message_id,
-                        "ok": False,
-                        "skipped": True,
-                        "halted": False,
-                        "destination_message_id": None,
-                        "keyboard_status": "restored" if source_markup else "not_available",
-                        "error": "Source message was already deleted; skipped.",
-                    })
-                    delivered = True  # Continue to the next selected source ID.
-                    break
-            retry_wait = telegram_limits.rejected(result) if isinstance(result, dict) else None
-            if retry_wait is None:
-                break
-            if cancel_event is not None:
-                if cancel_event.wait(retry_wait):
-                    return copied, records
-            else:
-                time.sleep(retry_wait)
-
-        if not delivered:
+        try:
+            with telegram_limits.cancellable(cancel_event):
+                if cursor is not None:
+                    cursor["prepared"] = {"reply_markup": copy_payload.get("reply_markup")}
+                result = telegram_limits.call(tg, "copyMessage", copy_payload, cancel_event=cancel_event)
+                if cursor is not None:
+                    cursor.pop("prepared", None)
+        except telegram_limits.OperationCancelled:
+            return copied, records
+        except Exception as exc:
+            result = {"ok": False, "description": str(exc) or "Telegram copy request failed."}
+        keyboard_status = "restored" if source_markup else "not_available"
+        destination_message_id = int((result.get("result") or {}).get("message_id") or 0) if result.get("ok") else 0
+        if destination_message_id:
+            copied += 1
             records.append({
-                "source_message_id": source_message_id,
-                "ok": False,
-                "skipped": False,
-                "halted": True,
-                "destination_message_id": None,
-                "keyboard_status": "restored" if source_markup else "not_available",
-                "error": "Copy was not confirmed. Range stopped here: " + last_error[:240],
+                "source_message_id": source_message_id, "ok": True,
+                "destination_message_id": destination_message_id,
+                "keyboard_status": keyboard_status, "error": "",
             })
-            print(
-                f"FORWARD RANGE HALTED source={copy_chat_id} message={source_message_id} "
-                f"destination={destination_id}: {last_error}",
-                flush=True,
-            )
-            break
+            continue
+        last_error = ("Telegram returned no destination message ID." if result.get("ok") else
+                      str(result.get("description") or "Telegram rejected the copy request."))
+        if _is_missing_source_error(last_error):
+            records.append({
+                "source_message_id": source_message_id, "ok": False, "skipped": True, "halted": False,
+                "destination_message_id": None, "keyboard_status": keyboard_status,
+                "error": "Source message was already deleted; skipped.",
+            })
+            continue
+        records.append({
+            "source_message_id": source_message_id,
+            "ok": False,
+            "skipped": False,
+            "halted": True,
+            "destination_message_id": None,
+            "keyboard_status": keyboard_status,
+            "error": "Copy was not confirmed. Range stopped here: " + last_error[:240],
+        })
+        print(
+            f"FORWARD RANGE HALTED source={copy_chat_id} message={source_message_id} "
+            f"destination={destination_id}: {last_error}",
+            flush=True,
+        )
+        break
 
     return copied, records
 
@@ -747,16 +729,10 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     _delete(tg, cid, mid)
                     _prompt(tg, uid, state, "Please select at least one destination first.", _destination_keyboard(state))
                     return True
-                # Retain the destination selection panel and edit it into the source prompt.
-                # Remove only the keyboard anchor, then hide the persistent keyboard.
-                anchor_mid = int(state.get("destination_keyboard_message_id") or 0)
-                if anchor_mid:
-                    _delete(tg, uid, anchor_mid)
-                state["bot_messages"] = [int(value) for value in state.get("bot_messages") or [] if int(value or 0) != anchor_mid]
-                state.pop("destination_keyboard_message_id", None)
+                if not _destination_picker.dismiss(tg, uid, state):
+                    return True
                 if mid:
                     _delete(tg, uid, mid)
-                _dismiss_reply_keyboard(tg, uid)
                 state["step"] = "source"
                 _prompt(
                     tg, uid, state,
@@ -1118,6 +1094,11 @@ def recover_pending(tg, is_admin, admin_ids, tracked_ids):
             if not saved or tracked[-1] != (uid, saved[-1]["mid"]):
                 continue
             state = {"queue_mode": True, "progress_message_id": saved[-1]["mid"], "bot_messages": []}
+            if saved[0].get("status") == "waiting" and all(t["status"] == "queued" for t in saved[1:]):
+                state.update(step="queue_confirm", token=saved[-1]["_id"])
+                _STATES[uid] = state
+                copy_queue.start(tg, uid, state, _send_range, recovering=True)
+                continue
             result = copy_queue.controls(tg, uid, state, saved)
             if result.get("ok"):
                 _STATES[uid] = state

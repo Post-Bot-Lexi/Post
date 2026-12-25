@@ -4,6 +4,7 @@ Telegram's Bot API cannot reliably resolve arbitrary personal @usernames to user
 Numeric IDs are accepted directly; unresolved usernames can be completed with Telegram's
 native user picker before the chat picker is shown.
 """
+from features import destination_picker
 import re
 import threading
 import time
@@ -66,27 +67,24 @@ def _state_pop(uid):
         print(f"ADDADMIN STATE DELETE ERROR uid={uid}: {exc}", flush=True)
 def _prompt_send(tg, uid, text, markup=None):
     uid = int(uid)
-    old_id = int((_STATES.get(uid) or {}).get("prompt_id") or 0)
-    try:
-        old_id = old_id or int((_collection().find_one({"_id": uid}) or {}).get("prompt_id") or 0)
-    except Exception:
-        pass
-    if old_id:
-        tg("deleteMessage", {"chat_id": uid, "message_id": old_id})
-    response = _send(tg, uid, text, markup)
-    if (response or {}).get("ok"):
-        mid = int((response.get("result") or {}).get("message_id") or 0)
-        if uid in _STATES:
-            _STATES[uid]["prompt_id"] = mid
-        try:
-            _collection().update_one(
-                {"_id": uid},
-                {"$set": {"prompt_id": mid, "expires_at": time.time() + _STATE_TTL}},
-                upsert=True,
-            )
-        except Exception as exc:
-            print(f"ADDADMIN PROMPT TRACK ERROR uid={uid}: {exc}", flush=True)
+    state = _STATES.get(uid, {})
+    old_id = int(state.get("prompt_id") or 0)
+    if markup and markup.get("keyboard") and state.get("step") == "chat_picker":
+        return _show_targets(tg, uid, state, text)
+    if old_id and markup and markup.get("inline_keyboard"):
+        response = tg("editMessageText", {"chat_id": uid, "message_id": old_id, "text": text, "reply_markup": markup})
+    else:
+        response = _send(tg, uid, text, markup)
+    if response.get("ok"):
+        mid = (response.get("result") or {}).get("message_id")
+        if mid and uid in _STATES:
+            state["prompt_id"] = mid
+            _state_save(uid, state)
+            if old_id and old_id != mid:
+                _remove(tg, uid, old_id)
     return response
+
+
 def _send_reports(tg, uid, results):
     reports = list(results or ["No promotion results returned."])
     for index, report in enumerate(reports, 1):
@@ -121,28 +119,13 @@ def _normalize_action_text(value):
 
 
 def _send(tg, uid, text, markup=None):
+    state = _STATES.get(int(uid), {})
+    if markup and markup.get("keyboard") and state.get("step") == "chat_picker":
+        return _show_targets(tg, uid, state, text)
     payload = {"chat_id": int(uid), "text": str(text), "_bypass_active_panel_router": True}
-    # Keep addadmin prompts/reports as their own messages. In panel mode this
-    # prevents sendMessage from being rewritten into editMessageText.
-    payload["reply_markup"] = markup if markup is not None else {"remove_keyboard": True}
-    response = tg("sendMessage", payload)
-    description = str((response or {}).get("description") or "")
-    has_chat_picker = isinstance(markup, dict) and isinstance(markup.get("keyboard"), list) and any(
-        isinstance(button, dict) and isinstance(button.get("request_chat"), dict)
-        for row in markup.get("keyboard") or [] for button in row or []
-    )
-    if not (response or {}).get("ok") and "USER_RIGHTS_MISSING" in description and has_chat_picker:
-        fallback = {
-            "chat_id": int(uid),
-            "text": (
-                "Telegram could not show the chat picker. Please retry /add_admin or "
-                "select the target chat again from Telegram's chat picker."
-            ),
-            "reply_markup": {"remove_keyboard": True},
-            "_bypass_active_panel_router": True,
-        }
-        return tg("sendMessage", fallback)
-    return response
+    if markup:
+        payload["reply_markup"] = markup
+    return tg("sendMessage", payload)
 
 
 def _remove(tg, uid, mid):
@@ -203,28 +186,27 @@ def _users_picker(max_quantity=10):
 
 
 def _chat_picker():
-    # Chat selection is only a locator. Actual promotion and rights validation
-    # are performed by the configured MTProto user account.
-    return {
-        "keyboard": [
-            [{
-                "text": "channel",
-                "request_chat": {
-                    "request_id": _CHANNEL_REQUEST_ID, "user_administrator_rights": {"can_manage_chat": True},
-                    "chat_is_channel": True,
-                },
-            }, {
-                "text": "group",
-                "request_chat": {
-                    "request_id": _GROUP_REQUEST_ID, "user_administrator_rights": {"can_manage_chat": True},
-                    "chat_is_channel": False,
-                },
-            }],
-            [{"text": "Confirm"}],
-        ],
-        "resize_keyboard": True,
-        "one_time_keyboard": False,
-    }
+    return destination_picker.keyboard(
+        {"request_ids": {"channel": _CHANNEL_REQUEST_ID, "group": _GROUP_REQUEST_ID}}, bot_member=False)
+
+
+def _show_targets(tg, uid, state, notice):
+    names = [item["chat_title"] for item in state.get("chat_targets", [])]
+    text = notice + "".join(f"\n{i}. {name}" for i, name in enumerate(names, 1))
+    payload = {"chat_id": uid, "text": text, "reply_markup": {"inline_keyboard": [
+        [{"text": "Back", "callback_data": "addadmin_recipients"}]]}}
+    mid = state.get("prompt_id")
+    result = tg("editMessageText", dict(payload, message_id=mid)) if mid else tg("sendMessage", payload)
+    if result.get("ok"):
+        state["prompt_id"] = (result.get("result") or {}).get("message_id") or mid
+        if not state.get("destination_keyboard_message_id"):
+            opened = destination_picker.open_keyboard(tg, uid, _chat_picker())
+            if opened.get("ok"):
+                state["destination_keyboard_message_id"] = (opened.get("result") or {}).get("message_id")
+            else:
+                _send(tg, uid, "Forward a post or send a chat link or ID to select a destination.")
+        _state_save(uid, state)
+    return result
 
 
 def _promote_all(uid, tg, state, report_callback=None):
@@ -281,6 +263,8 @@ def _confirm_destinations(tg, uid, state):
         )
         return True
 
+    if state.get("destination_keyboard_message_id") and not destination_picker.dismiss(tg, uid, state):
+        return True
     state["chat_targets"] = destinations
     state["chat_id"] = int(destinations[0].get("chat_id") or destinations[0].get("id"))
     state["chat_type"] = str(destinations[0].get("chat_type") or "chat")
@@ -306,7 +290,7 @@ def _confirm_destinations(tg, uid, state):
     _prompt_send(tg, uid, review_text, {"inline_keyboard": [[
         {"text": "Confirm", "callback_data": "addadmin_confirm"},
         {"text": "Cancel", "callback_data": "addadmin_cancel"},
-    ]]})
+    ], [{"text": "Back", "callback_data": "addadmin_targets"}]]})
     return True
 
 
@@ -443,11 +427,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             destinations = state.setdefault("chat_targets", [])
             if not any(int(item.get("chat_id") or 0) == selected_id for item in destinations):
                 destinations.append(selected)
-            _state_save(uid, state)
-            # Keep the existing chat-picker reply keyboard in place. Sending
-            # another keyboard-bearing prompt (and deleting the previous one)
-            # causes Telegram clients to flicker/hide the picker repeatedly.
-            tg("sendMessage", {"chat_id": int(uid), "text": "{} destination(s) selected. Add another channel/group or tap Confirm.".format(len(destinations)), "_bypass_active_panel_router": True})
+            _show_targets(tg, uid, state, "Select another channel or group, or tap Confirm to review the selected destinations.")
             _remove(tg, cid, mid)
             return True
 
@@ -481,16 +461,31 @@ def handle_callback(cq, tg, is_admin, admin_ids, answer_callback):
     """Handle addadmin review inline-button actions."""
     uid = int((cq.get("from") or {}).get("id") or 0)
     data = str(cq.get("data") or "")
-    if data not in {"addadmin_confirm", "addadmin_cancel"}: return False
+    if data not in {"addadmin_confirm", "addadmin_cancel", "addadmin_targets", "addadmin_recipients"}: return False
     if uid not in admin_ids or not is_admin(uid):
         answer_callback(cq.get("id"), "Not authorized.", True); return True
     with _LOCK:
         state = _state_get(uid)
-        if not state or state.get("step") != "confirm":
+        message = cq.get("message") or {}
+        if state and state.get("prompt_id") and state["prompt_id"] != message.get("message_id"):
+            return True
+        if data == "addadmin_recipients" and state and state["step"] == "chat_picker":
+            destination_picker.dismiss(tg, uid, state)
+            mid = state.get("prompt_id")
+            _state_save(uid, {"step": "recipients", "prompt_id": mid})
+            tg("editMessageText", {"chat_id": uid, "message_id": mid,
+                "text": "Send up to 25 Telegram usernames, separated by commas or line breaks.",
+                "reply_markup": {"inline_keyboard": []}})
+            return True
+        if not state or state.get("step") != "confirm" or data == "addadmin_recipients":
             answer_callback(cq.get("id"), "This confirmation has expired.", True); return True
         message = cq.get("message") or {}
         message_chat_id = int((message.get("chat") or {}).get("id") or uid)
         message_id = int(message.get("message_id") or 0)
+        if data == "addadmin_targets":
+            state["step"] = "chat_picker"
+            _show_targets(tg, uid, state, "Choose the channels or groups where these accounts should become administrators.")
+            return True
         if data == "addadmin_cancel":
             _state_pop(uid); answer_callback(cq.get("id"), "Cancelled.")
             _send(tg, uid, "Admin promotion cancelled.", {"remove_keyboard": True})

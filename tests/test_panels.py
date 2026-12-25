@@ -75,15 +75,15 @@ class PostDestinationPromptTests(unittest.TestCase):
 
         self.assertEqual([method for method, _ in calls].count("sendMessage"), 1)
         prompt_edits = [payload for method, payload in calls if method == "editMessageText"]
-        self.assertEqual(len(prompt_edits), 1)
-        self.assertEqual(prompt_edits[0]["message_id"], 500)
+        self.assertEqual(prompt_edits, [])
+        self.assertEqual([call.args[1] for call in edit.call_args_list], [77, 77])
         self.assertNotIn("Choose Group, Channel, or User", edit.call_args.args[2])
         keyboard = next(
             payload["reply_markup"]["keyboard"]
             for method, payload in calls
             if method == "sendMessage"
         )
-        self.assertEqual(keyboard[1][0]["text"], "User")
+        self.assertEqual([[b["text"] for b in row] for row in keyboard], [["Cʜᴀɴɴᴇʟ", "Gʀᴏᴜᴘ"]])
         for button in keyboard[0]:
             self.assertEqual(
                 button["request_chat"]["user_administrator_rights"],

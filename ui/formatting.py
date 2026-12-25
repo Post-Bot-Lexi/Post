@@ -5,10 +5,9 @@ import re
 SMALL = str.maketrans("ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡˣʏᴢ", "abcdefghijklmnopqrstuvwxyz")
 TAG = re.compile(r"(</?(?:a|b|strong|i|em|u|ins|s|strike|del|span|code|pre|tg-emoji|tg-spoiler|blockquote)\b[^>]*>)", re.I)
 ENTITY = re.compile(r"(&(?:lt|gt|amp|quot|#\d+|#x[\da-f]+);)", re.I)
-STYLED = re.compile(r"[ᴀ-ᶿɪʀʟʏʙꜱǫˣ\U0001d400-\U0001d7ff]")
 SUCCESS = re.compile(
     r"^(?:success(?:ful(?:ly)?)?|done|completed|saved|published|updated|added|removed|deleted|replaced)\b"
-    r"|^.{0,55}\b(?:successfully|saved|published|updated|completed|added|removed|deleted|copied|sent|promoted|replaced|finished)(?:[.!✔✨\s]|$)", re.I)
+    r"|^.{0,55}\b(?:successfully|saved|published|updated|completed|added|removed|deleted|copied|sent|promoted|replaced|finished|verified|configured|applied|restored|granted|enabled|disabled|cleared|cancelled)(?:[.!✔✨\s]|$)", re.I)
 NEGATIVE = re.compile(r"\b(?:failed|failure|cannot|error|unable|not|couldn['’]t|nothing|never|no|please|will|should|can|must|if|missing|unsuccessful)\b|❌|⚠", re.I)
 
 
@@ -36,32 +35,46 @@ def _escaped(value):
 def _italic(value):
     """Keep existing markup and stylized words intact, including multiline code."""
     chunks = []
-    depth = 0
+    literal = 0
     for i, token in enumerate(TAG.split(value)):
         if i % 2:
-            depth += -1 if token.startswith("</") else 1
+            if re.match(r"</?(?:i|em|code|pre|tg-emoji)\b", token, re.I):
+                literal += -1 if token.startswith("</") else 1
             chunks.append(token)
-        elif depth or not token.strip():
-            chunks.append(_escaped(token))
         else:
-            # Merge adjacent plain words to avoid Telegram's entity limit.
-            parts = []
-            for word in re.findall(r"\S+\s*|\s+", token):
-                styled = bool(STYLED.search(word))
-                if parts and parts[-1][0] == styled:
-                    parts[-1][1] += word
-                else:
-                    parts.append([styled, word])
-            for styled, span in parts:
-                span = _escaped(span)
-                if styled or not span.strip() or span.strip() == "✨":
-                    chunks.append(span)
-                else:
-                    chunks.append(re.sub(r"^(\s*)(.*?)(\s*)$", r"\1<i>\2</i>\3", span, flags=re.S))
+            span = _escaped(token)
+            if not literal and span.strip() and span.strip() != "✨":
+                span = re.sub(r"^(\s*)(.*?)(\s*)$", r"\1<i>\2</i>\3", span, flags=re.S)
+            chunks.append(span)
     return "".join(chunks)
 
 
-def panel(value, title=None):
+def _guidance(heading, rows):
+    """Use the available actions to explain short, data-dependent pages."""
+    buttons = [b for row in rows for b in row if isinstance(b, dict)]
+    labels = [str(b.get("text", "")).translate(SMALL).strip(" ✚❮").lower() for b in buttons
+              if not is_back(b) and not is_cancel(b)]
+    if any(b.get("copy_text") for b in buttons):
+        return "Tap a copy button to save its value to your clipboard."
+    if "start" in labels:
+        return "Review the saved tasks before tapping Start to process the queue."
+    if any("remove" in name for name in labels):
+        return "Select the item you want to remove from this list."
+    if "confirm" in labels:
+        return "Review the details above before confirming this action."
+    if "preview" in labels:
+        return "Open the preview to check the formatting before saving."
+    if any("retry" in name for name in labels):
+        return "Check the details above and retry the failed operation."
+    if any(name.startswith("add") for name in labels):
+        return "Use the Add button to include another item in this list."
+    if any(is_back(b) for b in buttons):
+        return "Tap Back to return to the previous page without making further changes."
+    name = html.unescape(TAG.sub("", heading)).strip().lower()
+    return f"Select one of the options below to continue with {name or 'this task'}."
+
+
+def panel(value, title=None, *, rows=None):
     value = str(value or "").strip()
     first, _, rest = value.partition("\n")
     if title and not re.search(r"<(?:b|strong|u|ins)>", first, re.I) and (
@@ -74,6 +87,9 @@ def panel(value, title=None):
     heading = "".join(part if i % 2 else _escaped(part)
                       for i, part in enumerate(TAG.split(heading)))
     rest = re.sub(r"(?m)^\s*━{4,}\s*$", "", rest).strip()
+    if rows and len(html.unescape(TAG.sub("", rest)).strip()) < 48:
+        hint = _escaped(_guidance(heading, rows))
+        rest = (rest + "\n\n" + hint).strip()
     return f"<u><b>{heading}</b></u>" + ("\n\n" + _italic(rest) if rest else "")
 
 
