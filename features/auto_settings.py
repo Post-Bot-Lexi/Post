@@ -127,14 +127,15 @@ def _panel(ui, uid, state, screen, title, body, rows):
     ui._set_session(uid, state)
 
 
-def _open(ui, uid, mid=None):
-    doc = config.load(auto._SETTINGS)
+def _open(ui, uid, mid=None, doc=None):
+    doc = doc or config.load(auto._SETTINGS, editor=True)
     state = dict(
         draft=copy.deepcopy(doc["settings"]),
         saved=doc["settings"],
         revision=doc["revision"],
         mid=mid,
         parent=bool(mid),
+        validation_error=doc.get("validation_error"),
         history=[x["revision"] for x in doc["history"]],
     )
     _show(ui, uid, state, "root")
@@ -154,6 +155,8 @@ def _show(ui, uid, state, page):
 
     title, body = "Auto settings", f"Revision {state['revision']} · Changes apply to newly queued tasks."
     if page == "root":
+        if state.get("validation_error"):
+            body += "\n\nCheck saved settings before running Auto. " + state["validation_error"]
         pairs([(name, "group:" + name) for name in GROUPS])
         rows.append([("View Settings", "view"), ("Import / Export", "backup")])
         add("Reset Defaults", "reset_all")
@@ -280,7 +283,7 @@ def _show(ui, uid, state, page):
 
 def _review(ui, uid, state, name="Review changes", confirm=False):
     cfg = state["draft"]
-    config.validate(cfg)
+    config.validate(cfg, saved=state["saved"])
     sample = _sample(cfg)
     for q in cfg["qualities"]:
         artifacts = auto._caption_artifacts(sample, q)
@@ -402,7 +405,7 @@ def _export(ui, uid):
     config.require(response.get("ok"), "Backup upload failed.")
 
 
-def _import(ui, msg):
+def _import(ui, msg, saved=None):
     file = msg.get("document") or {}
     limit = config.MAX_BYTES + 512
     config.require(
@@ -420,7 +423,7 @@ def _import(ui, msg):
     ) as response:
         config.require(response.status_code == 200, "Backup download failed.")
         data = response.raw.read(limit + 1)
-    return config.import_data(data)
+    return config.import_data(data, saved=saved)
 
 
 def _act(ui, uid, state, action):
@@ -434,7 +437,7 @@ def _act(ui, uid, state, action):
     if op == "preview":
         return _preview(ui, uid, state)
     if op == "check":
-        config.check_resources(ui.tg, cfg)
+        config.check_resources(ui.tg, cfg, saved=state["saved"])
         return ui.send(uid, "✨ Access verified.")
     if op == "export":
         return _export(ui, uid)
@@ -461,7 +464,7 @@ def _act(ui, uid, state, action):
             from features import owner_settings
             config.require(op == "testsave" and owner_settings.connected(), "Verify MTProto first, then Test & Save.")
             asyncio.run(owner_settings.probe_helpers(cfg["helpers"], cfg["links_channel"]))
-        config.check_resources(ui.tg, cfg, None if state["confirm"] else state["saved"])
+        config.check_resources(ui.tg, cfg, None if state["confirm"] else state["saved"], saved=state["saved"])
         config.save(auto._SETTINGS, uid, state["revision"], cfg)
         _open_with_parent(ui, uid, state)
         return ui.send(uid, "✨ Settings saved.")
@@ -470,7 +473,7 @@ def _act(ui, uid, state, action):
         return _show(ui, uid, state, "field" if k else state["back"])
     if op in {"reset_all", "restore"}:
         if op == "restore":
-            history = config.load(auto._SETTINGS)["history"]
+            history = config.load(auto._SETTINGS, editor=True)["history"]
             state["draft"] = copy.deepcopy(
                 next(x["settings"] for x in history if x["revision"] == int(arg))
             )
@@ -512,6 +515,7 @@ def _open_with_parent(ui, uid, state):
         history=[x["revision"] for x in doc["history"]],
     )
     state.pop("key", None)
+    state.pop("validation_error", None)
     _show(ui, uid, state, "root")
 
 
@@ -544,7 +548,7 @@ def _read_input(ui, uid, state, msg):
     text = raw.strip()
     items = [x.strip().lstrip("@") for x in text.split(",") if x.strip()]
     if mode == "import":
-        state["draft"] = _import(ui, msg)
+        state["draft"] = _import(ui, msg, state["saved"])
         return _review(ui, uid, state, "Import settings", True)
     if mode == "detect":
         sample = text or (msg.get("document") or {}).get("file_name", "")

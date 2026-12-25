@@ -178,12 +178,12 @@ def verified():
                 and links.DEFAULT_LINKS_CHANNEL and _VERIFIED.get("files") == route_key())
 
 
-def missing(ui, key):
+def missing(ui, key, doc=None):
     if key == "anime":
         return [] if verified() else ["verification"]
     if key == "auto":
         from features import auto
-        cfg = auto_config.load(auto._SETTINGS)["settings"]
+        cfg = (doc or auto_config.load(auto._SETTINGS))["settings"]
         return [k for k, field in zip(FEATURES[key][2], ("processing", "delivery", "links_channel",
                                                        "helpers", "audio", "branding")) if not cfg[field]]
     if key in {"post", "ongoing"}:
@@ -308,9 +308,16 @@ def show(ui, uid, key, mid=None, notice=""):
         return ui.settings_menu(uid, uid, mid)
     if key == "ongoing":
         return ui._feature_panel_call(ui._ongoing_feature, "open_settings", ui.tg, uid, mid)
-    if key == "auto" and not missing(ui, key):
-        from features import auto_settings
-        return auto_settings._open(ui, uid, mid)
+    if key == "auto":
+        from features import auto, auto_settings
+        try:
+            doc = auto_config.load(auto._SETTINGS, editor=True)
+            needed = missing(ui, key, doc)
+            if not needed or doc.get("validation_error"):
+                return auto_settings._open(ui, uid, mid, doc=doc)
+        except auto_config.SettingsError as exc:
+            print("AUTO SETTINGS VALIDATION", str(exc)[:180], flush=True)
+            return ui.send(uid, html.escape(str(exc)))
     buttons = []
     lines = [notice] if notice else []
     if key == "mtproto":
@@ -335,7 +342,7 @@ def show(ui, uid, key, mid=None, notice=""):
         _, title, fields = FEATURES[key]
         title += " settings"
         if key == "auto":
-            fields = missing(ui, key)
+            fields = needed
             lines.append("Complete shared defaults first. Auto uses reverse processing order initially. Saved Auto revisions remain independent.")
         if key in {"auto", "anime"}:
             buttons.append([ui.btn("MTProto setup", "cfg:open:mtproto")])

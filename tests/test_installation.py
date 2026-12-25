@@ -314,3 +314,34 @@ class Installation(ChatHarness):
             client.sign_in.assert_not_called()
             self.assertNotIn("demo-session", str(output.call_args_list))
             self.assertEqual(client.disconnect.await_count, 2)
+
+    def test_auto_menu_preserves_previously_shared_backup(self):
+        setup.apply(bot, dict(change_chats=[-10011, -10012], anime_chats=[-10012],
+                              links_chat=-10013, helpers=["TestFileBot"], audio="Dual", branding="@Example"))
+        initial = auto_config.load(auto._SETTINGS)
+        auto_config.save(auto._SETTINGS, self.uid, 0, initial["settings"])
+        setup.apply(bot, dict(change_chats=[], anime_chats=[], links_chat=0, helpers=[]))
+        self.message(1, text="/settings")
+        self.tap(401, "as:open", text="BOT SETTINGS")
+        state = bot._session(self.uid)
+        self.assertEqual(state["flow"], "auto_settings")
+        self.assertEqual(state["saved"], initial["settings"])
+        with self.assertRaisesRegex(ValueError, "separate"):
+            auto_config.save(auto._SETTINGS, self.uid, 1, dict(state["saved"], delivery=[-10011]))
+        auto_config.save(auto._SETTINGS, self.uid, 1, dict(state["saved"], scan_workers=2))
+        self.assertEqual(auto_config.load(auto._SETTINGS)["settings"]["delivery"], [-10012])
+
+    def test_invalid_auto_setting_can_be_repaired_without_reset(self):
+        setup.apply(bot, dict(change_chats=[-10011], anime_chats=[-10012], links_chat=-10013,
+                              helpers=["TestFileBot"], audio="Dual", branding="@Example"))
+        initial = auto_config.load(auto._SETTINGS)
+        auto._SETTINGS.update_one({"_id":"auto"}, {"$set":{"settings.scan_workers":99}})
+        with self.assertRaises(ValueError):
+            auto_config.load(auto._SETTINGS)
+        self.message(1, text="/settings")
+        self.tap(401, "as:open", text="BOT SETTINGS")
+        state = bot._session(self.uid)
+        self.assertIn("scan_workers", state["validation_error"])
+        self.assertEqual(state["saved"]["scan_workers"], 99)
+        auto_config.save(auto._SETTINGS, self.uid, 0, dict(state["saved"], scan_workers=2))
+        self.assertEqual(auto_config.load(auto._SETTINGS)["settings"], dict(initial["settings"], scan_workers=2))
