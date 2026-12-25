@@ -708,7 +708,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return False
 
         # This workflow is deliberately private-chat only. Let unrelated commands
-        # through, but make /cancel and /stop reliably terminate the active flow.
+        # through, but make /cancel reliably terminate the active flow.
         if chat.get("type") != "private" or uid not in admin_ids or not is_admin(uid):
             return False
         if command == "/cancel" or text.lower() in {"cancel", "stop"}:

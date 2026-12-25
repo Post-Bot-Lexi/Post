@@ -127,3 +127,49 @@ class Installation(ChatHarness):
             self.tap(401, "cfg:toggle:edit")
             self.message(2, text="/export")
         self.assertEqual(self.calls, [])
+
+    def test_admin_requires_password_and_menu_is_clean(self):
+        self.message(1, text="/add_admin")
+        self.assertEqual(bot._session(self.uid)["flow"], "password")
+        rows = str(setup.rows(bot))
+        self.assertNotIn("settings", rows)
+        self.assertNotIn("add_admin", rows)
+        self.assertFalse({"reset","stop","extract","commands","add_admin"} & dict(bot.BOT_COMMANDS).keys())
+
+    def test_forwarded_chat_and_three_optional_defaults(self):
+        setup.apply(bot, dict(post_chat=[]))
+        with patch.object(anime, "_validate_target", return_value=(True,"",{"type":"channel"},7)):
+            self.message(1, text="/post_settings")
+            self.tap(401, "cfg:edit:post:post_chat")
+            self.forward(2, 11)
+            self.assertFalse(bot._POST_DEFAULT)
+            with patch("features.destination_picker.can_manage", return_value=True):
+                self.forward(3, 11)
+            self.assertEqual(bot._POST_DEFAULT, [-10019])
+            for chat in [-10021,-10022]:
+                self.tap(401, "cfg:edit:post:post_chat")
+                self.message(6, chat_shared=dict(request_id=bot._session(self.uid)["request_ids"]["channel"], chat_id=chat))
+            self.assertEqual(len(bot.new_draft(self.uid)["targets"]), 3)
+            self.tap(401, "cfg:edit:post:post_chat")
+            self.message(7, chat_shared=dict(request_id=bot._session(self.uid)["request_ids"]["channel"], chat_id=-10023))
+            self.assertEqual(bot._POST_DEFAULT, [-10019,-10021,-10022])
+
+    def test_legacy_settings_copy_only_once(self):
+        db = {k: _MemoryCollection() for k in ("settings","feature_settings","auto_settings","ongoing_settings")}
+        for collection, key in (("feature_settings","installation"), ("auto_settings","auto"), ("ongoing_settings","ongoing:shared")):
+            db[collection].update_one({"_id":key}, {"$set":{"marker": "old"}}, upsert=True)
+        setup.configure(bot, db)
+        db["settings"].update_one({"_id":"auto"}, {"$set":{"marker":"new"}})
+        setup.configure(bot, db)
+        self.assertEqual(db["settings"].find_one({"_id":"auto"})["marker"], "new")
+        self.assertEqual(db["auto_settings"].find_one({"_id":"auto"})["marker"], "old")
+        self.assertEqual(db["settings"].find_one({"_id":"ongoing:shared"})["marker"], "old")
+
+    def test_button_layout_survives_caption_url_changes(self):
+        message = {"reply_markup":{"inline_keyboard":[[{"text":"One","url":"https://example.org"}],
+            [{"text":"Copy","copy_text":{"text":"Exact"}}]]}}
+        setup.save(bot, "fake_rows", setup.keyboard_from_post(bot, message))
+        setup.save(bot, "button_url", "https://example.com")
+        rows = setup.current(bot)["fake_rows"]
+        self.assertEqual(rows[0][0]["url"], "https://example.org")
+        self.assertEqual(rows[1][0]["copy_text"]["text"], "Exact")

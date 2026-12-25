@@ -8002,7 +8002,7 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False, skip_auto=Fa
                 continue
             feature.clear_saved(tg, uid)
             continue
-        if feature and feature is _anime_feature and not explicit and (feature._get_state(uid) or {}).get("mt_reconnect"):
+        if feature and feature is _anime_feature and not explicit and (feature._STATES.get(uid) or {}).get("mt_reconnect"):
             continue
         handler = getattr(feature, "handle_message", None) if feature else None
         if not callable(handler):
@@ -8084,6 +8084,9 @@ def process_message(msg):
             _clear_session(uid)
             return
         if is_admin(uid):
+            if command in owner_settings.PROTECTED or command in owner_settings.SETTINGS:
+                if uid in PICKER_ANCHORS:
+                    _dismiss_native_reply_keyboard(uid)
             if command in owner_settings.PROTECTED:
                 _cancel_user_feature_workflows(uid, uid)
                 return owner_settings.challenge(ui, uid, command)

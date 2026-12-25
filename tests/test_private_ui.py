@@ -296,6 +296,12 @@ class CommandMenus(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(calls[1].kwargs["scope"].chat_id, 42)
 
 class TaskMessages(ChatHarness):
+    def telegram(self, method, payload):
+        if method == "getChatMember" and payload.get("user_id") == self.uid:
+            self.calls.append((method, payload))
+            return {"ok": True, "result": {"status": "administrator", "can_manage_chat": True}}
+        return super().telegram(method, payload)
+
     def setUp(self):
         super().setUp()
         from features import anime, auto, change, copy_queue, forward, addadmin
