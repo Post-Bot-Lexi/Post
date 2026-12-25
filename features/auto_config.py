@@ -329,7 +329,7 @@ def validate(cfg, *, allow_empty_destination=False):
     return cfg
 
 
-def load(collection):
+def load(collection, *, snapshot=False):
     if collection is None:
         raise RuntimeError("Settings storage is unavailable.")
     initial = {
@@ -343,7 +343,16 @@ def load(collection):
         "updated_at": datetime.now(timezone.utc),
     }
     key = {"_id": "auto"}
-    doc = collection.find_one(key)
+    # History can hold ten large template snapshots. Intake needs only the live revision.
+    if snapshot and hasattr(collection, "full_name"):
+        doc = collection.find_one(key, {"history": 0})
+        if doc and doc.get("processing_order_swapped") and not any(
+                isinstance(doc["settings"].get(k), dict) for k in STICKERS):
+            doc["history"] = []
+        else:
+            doc = collection.find_one(key)
+    else:
+        doc = collection.find_one(key)
     if doc is None:
         collection.update_one(key, {"$setOnInsert": initial}, upsert=True)
         doc = collection.find_one(key)

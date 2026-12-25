@@ -63,7 +63,7 @@ def test_post_button_url_formats_are_normalized_and_published():
         ("http://files.example.com/path", "http://files.example.com/path"),
         ("www.files.example.com/path", "https://www.files.example.com/path"),
         ("files.example.com/path?q=1", "https://files.example.com/path?q=1"),
-        ("t.me/LexiAnimeFinderBot/hindiofficialanimes", "https://t.me/LexiAnimeFinderBot/hindiofficialanimes"),
+        ("t.me/ExampleFinderBot/list", "https://t.me/ExampleFinderBot/list"),
         ("telegram.me/ExampleBot?start=abc", "https://telegram.me/ExampleBot?start=abc"),
         ("telegram.dog/ExampleBot?start=abc", "https://telegram.dog/ExampleBot?start=abc"),
         ("//files.example.com/file", "https://files.example.com/file"),
@@ -89,7 +89,7 @@ def test_post_button_url_rejects_non_web_schemes_and_non_urls():
 
 def test_post_button_link_input_accepts_bare_domains_and_normalizes():
     assert bot._extract_post_url("please use www.example.com/a?b=1 thanks") == "https://www.example.com/a?b=1"
-    assert bot._extract_post_url("t.me/LexiAnimeFinderBot/hindiofficialanimes") == "https://t.me/LexiAnimeFinderBot/hindiofficialanimes"
+    assert bot._extract_post_url("t.me/ExampleFinderBot/list") == "https://t.me/ExampleFinderBot/list"
 
 
 class ButtonModeTests(unittest.TestCase):

@@ -444,6 +444,18 @@ class TaskMessages(ChatHarness):
         self.assertTrue(any("keyboard" in (p.get("reply_markup") or {}) for _, p in self.calls))
 
 
+    def test_switching_feature_discards_previous_copy_destinations(self):
+        self._destination()
+        self.forward(4, 100)
+        self.forward(5, 101)
+        self.assertEqual(len(self.copy.tasks(self.uid)), 1)
+        self.message(6, text="/settings")
+        self.assertEqual(self.copy.tasks(self.uid), [])
+        self.message(7, text="/copy_message")
+        state = self.forwarder._STATES[self.uid]
+        self.assertEqual(state["step"], "destination")
+        self.assertEqual(state["destination_ids"], [])
+
     def test_pick_new_copy_destination(self):
         state = self._destination()
         self.forward(4, 100)

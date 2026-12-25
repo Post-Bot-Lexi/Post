@@ -250,7 +250,9 @@ def _render_home(tg, uid, state, settings):
     state.update({"flow": "config", "step": "home"})
     return _edit_or_send_panel(
         tg, uid, state,
-        _panel_text("ONGOING SETTINGS", [destination_status, button_status, "Caption Format: " + ("Configured" if settings.get("template") else "Off")]),
+        _panel_text("ONGOING SETTINGS", [destination_status, button_status,
+                    "Caption Format: " + ("Configured" if settings.get("template") else "Off"),
+                    *[str(item["id"]) for item in destinations]]),
         rows,
     )
 
@@ -298,6 +300,8 @@ def _render_destinations(tg, uid, state, settings, notice=None):
 
 def _dismiss_reply_keyboard(tg, uid, state):
     anchor_id = int(state.get("destination_keyboard_message_id") or 0)
+    if not anchor_id:
+        return
     try:
         result = tg("sendMessage", {
             "chat_id": int(uid),

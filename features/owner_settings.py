@@ -33,7 +33,8 @@ FEATURES = {
 COMMANDS = {"/" + value[0]: key for key, value in FEATURES.items()}
 SETTINGS = {"/" + name + "_settings": key for key, value in FEATURES.items()
             for name in (key, value[0]) if key != "ongoing"}
-SETTINGS.update({"/ong_settings": "ongoing", "/mtproto_settings": "mtproto",
+SETTINGS.update({"/access_settings": "access", "/nonuser_message_settings": "nonuser",
+                 "/ong_settings": "ongoing", "/mtproto_settings": "mtproto",
                  "/file_bots_settings": "files", "/copy_message_settings": "copy"})
 PROTECTED = {"/export", "/replace_links"}
 FIELDS = {
@@ -163,6 +164,10 @@ async def verify_account():
 
 def show(ui, uid, key, mid=None, notice=""):
     ui._clear_session(uid)
+    if key == "access":
+        return ui.users_menu(uid, mid)
+    if key == "nonuser":
+        return ui.nonuser_settings(uid, mid)
     if key == "ongoing":
         return ui._feature_panel_call(ui._ongoing_feature, "open_settings", ui.tg, uid, mid)
     if key == "auto" and not missing(ui, key):
@@ -224,7 +229,7 @@ def parse(ui, field, msg):
         return text
     if field == "button_url":
         url = urlsplit(text)
-        if url.scheme not in ("http", "https") or not url.hostname or url.username or len(text) > 512 or re.search(r"\s", text):
+        if url.scheme not in ("http", "https") or not url.hostname or url.username is not None or len(text) > 512 or re.search(r"[\s\\]", text):
             raise ValueError(FIELDS[field][1])
         return text
     parts = [v for v in re.split(r"[,\s]+", text) if v]

@@ -438,6 +438,11 @@ def tg(method, payload=None):
         if pending and pending["uid"] == cid:
             pending["deferred"].update(ids)
             return {"ok": True, "result": True}
+        if (method == "deleteMessage" and getattr(TG_LOCAL, "feature_title", None) == "AUTO"
+                and mid and mid != panel_id and not getattr(TG_LOCAL, "admin_input_delete_worker", False)
+                and getattr(TG_LOCAL, "auto_input", None) == (cid, mid)):
+            _delete_admin_input_async(cid, mid)
+            return {"ok": True, "result": True}
         if panel_id and panel_id in ids:
             ids = [n for n in ids if n != panel_id]
             if not ids:
@@ -2814,12 +2819,22 @@ def remove_user_access(actor_uid, uid):
         return False, "Permanent deletion failed."
 
 
+def nonuser_settings(uid, mid=None):
+    current, entities = _nonuser_message_payload()
+    text = _page_text("nonuser_message", **{"Current Message": _render_custom_entities_for_ui(current, entities)})
+    _prompt(uid, "admin", "nonuser", mid=mid)
+    rows = [[btn("Back", "root")]]
+    if mid:
+        return edit(uid, mid, text, rows)
+    return command_panel_send(uid, uid, text, rows)
+
+
 def users_menu(chat_id,mid=None):
     public=_public_mode()
     state="ON" if public else "OFF"
     rows=[[btn("➕ Add User","users_add")],[btn("🟢 Active Users","users_active")],[btn("🔴 Blocked Users","users_blocked")],[btn(f"Public • {state}","public_toggle")],[btn("Back","root")]]
     text=_page_text("users_menu")
-    return edit(chat_id,mid,text,rows) if mid else panel_send(_panel_uid_for_chat(chat_id) or 0,chat_id,text,rows)
+    return edit(chat_id,mid,text,rows) if mid else command_panel_send(chat_id,chat_id,text,rows)
 
 def users_add_menu(chat_id,mid=None):
     rows=[[btn("🆔 Add by Telegram ID","users_add_id")],[btn("Back","users")]]
@@ -7097,14 +7112,7 @@ def _callback_impl(cq):
     if data == "nonuser_message":
         if not is_admin(uid):
             return
-        current,_current_entities=_nonuser_message_payload()
-        _prompt(uid, "admin", "nonuser", mid=mid)
-        edit(
-            cid, mid,
-            _page_text("nonuser_message", **{"Current Message":_render_custom_entities_for_ui(current,_current_entities)}),
-            [[btn("Back", "root")]],
-        )
-        return
+        return nonuser_settings(uid, mid)
     if data == "emoji_packs" or data == "emoji_pack_add" or data.startswith(("emoji_pack:", "emoji_pack_view:", "emoji_pack_remove:", "emoji_pack_remove_confirm:", "emoji_pack_noop:")):
         emoji_packs_menu(cid, mid); return
 
@@ -8088,6 +8096,18 @@ def process_message(msg):
             return _send_widget(uid, msg)
         if not command and is_admin(uid) and replace_media.receive(sys.modules[__name__], uid, msg):
             return
+        if not command and _auto_feature and uid in _auto_feature._STATES and is_admin(uid):
+            TG_LOCAL.auto_input = (uid, mid)
+            try:
+                if _feature_panel_call(_auto_feature, "handle_message", msg, tg, is_admin, ADMIN_IDS):
+                    return
+            except _ProcessCancelled:
+                raise
+            except Exception as exc:
+                print("AUTO INPUT ERROR", type(exc).__name__, flush=True)
+                return send(uid, "Could not confirm this input. Reopen /auto to check the saved step.")
+            finally:
+                TG_LOCAL.auto_input = None
         return _process_message_impl(msg)
     finally:
         TG_LOCAL.opening_feature = False

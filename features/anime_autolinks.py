@@ -1,4 +1,4 @@
-"""MTProto automation for collecting links from the five community file bots."""
+"""MTProto automation for collecting links from the configured File Bots."""
 import asyncio
 import logging
 import os
@@ -25,7 +25,6 @@ def _read_settings():
     session = os.environ.get("MT_SESSION", "").strip()
     if not api_hash or not session:
         raise RuntimeError("Set API_ID, API_HASH, and MT_SESSION in Render environment.")
-    # Fixed dedicated output channel requested for AnimeT link generation.
     channel = DEFAULT_LINKS_CHANNEL
     return api_id, api_hash, session, channel
 
@@ -503,7 +502,7 @@ def _make_client(session, api_id, api_hash):
 
 
 async def _run_exclusive(source_chat, first_id, last_id, status_callback, payload_callback=None, exact_ids=None, cfg=None):
-    """Serialize helper-bot sessions because all five bots share one output channel."""
+    """Serialize helper-bot sessions because helper bots share an output channel."""
     acquired = False
     while not acquired:
         check_pending()

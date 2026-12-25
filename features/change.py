@@ -1344,7 +1344,7 @@ def _begin_source_auto(tg, uid, state, incoming_mid=None):
         if not allowed:
             _cleanup(tg, uid, state, incoming_mid)
             _STATES.pop(uid, None)
-            tg("sendMessage", {"chat_id": uid, "text": "Fixed destination {} permission check failed: {}. Add the bot as an admin with Post Messages permission, then run /change again.".format(destination_id, reason)})
+            tg("sendMessage", {"chat_id": uid, "text": "Configured destination {} permission check failed: {}. Add the bot as an admin with Post Messages permission, then run /change again.".format(destination_id, reason)})
             return True
     state["step"] = "source_auto"
     state["source_message_ids"] = []
@@ -2013,7 +2013,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     _STATES.pop(uid, None)
                     tg("sendMessage", {
                         "chat_id": uid,
-                        "text": "Fixed destination {} permission check failed: {}. Add the bot as an admin with Post Messages permission, then run /change again.".format(destination_id, reason),
+                        "text": "Configured destination {} permission check failed: {}. Add the bot as an admin with Post Messages permission, then run /change again.".format(destination_id, reason),
                     })
                     return True
             state["step"] = "source_auto"

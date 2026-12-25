@@ -92,8 +92,9 @@ class Installation(ChatHarness):
         self.tap(self.last, "ongoing:template")
         self.message(2, text="{ong_name}", entities=[dict(type="bold", offset=0, length=10)])
         self.assertEqual(ongoing._load_settings(self.uid)["template"]["text"], "{ong_name}")
-        self.tap(self.last, "ongoing:template")
-        self.tap(self.last, "ongoing:template:remove")
+        panel = ongoing._STATES[self.uid]["destination_prompt_id"]
+        self.tap(panel, "ongoing:template")
+        self.tap(panel, "ongoing:template:remove")
         self.assertNotIn("template", ongoing._load_settings(self.uid))
 
     def test_first_change_does_not_create_empty_task(self):
@@ -101,6 +102,25 @@ class Installation(ChatHarness):
             self.message(1, text="/change")
             self.assertIn("cfg:edit:change:change_chats", str(self.calls))
             self.assertNotIn(self.uid, change._STATES)
+
+    def test_switching_features_invalidates_old_settings_and_password(self):
+        self.message(1, text="/change_settings")
+        self.tap(self.last, "cfg:edit:change:change_chats")
+        self.message(2, text="/start")
+        self.message(3, text="-1001234512345")
+        self.assertIsNone(setup._STORE.find_one({}))
+        self.message(4, text="/export")
+        self.message(5, text="/settings")
+        self.assertNotEqual(bot._session(self.uid).get("flow"), "password")
+
+    def test_configured_installation_requires_mtproto_for_auto_and_anime(self):
+        setup.apply(bot, dict(change_chats=[-10011], anime_chats=[-10012],
+                              links_chat=-10013, helpers=["TestFileBot"], audio="Dual", branding="@Example"))
+        with patch.object(setup, "mt_ready", return_value=False):
+            for feature in ("/auto", "/anime", "/add_admin"):
+                self.calls.clear()
+                self.message(1, text=feature)
+                self.assertIn("cfg:verify:mtproto", str(self.calls))
 
     def test_setup_hidden_from_non_owner(self):
         with patch.object(bot, "ADMIN_IDS", set()):

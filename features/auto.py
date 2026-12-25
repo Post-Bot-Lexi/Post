@@ -804,7 +804,7 @@ def _validate_configuration(tg, cfg=None):
     cfg = cfg or policy.defaults()
     token = os.environ.get("BOT_TOKEN", "").strip()
     if not token:
-        raise RuntimeError("BOT_TOKEN is missing; /change cannot upload the supplied cover.")
+        raise RuntimeError("BOT_TOKEN is missing. Cannot send video covers.")
     change_destinations = list(cfg["processing"])
     anime_destinations = list(cfg["delivery"])
     if not change_destinations:
@@ -1547,7 +1547,7 @@ def _run_delivery(tg, job):
     poster = "Custom poster" if cfg["poster_caption"] else "/caption Format 3"
     sequence.append(f"{poster} + {len(cfg['qualities'])} buttons")
     sequence.extend("Extra " + str(i + 1) for i in range(len(episode_items)))
-    target = ("existing /anime fixed destination" if destinations == list(anime._FIXED_DESTINATIONS)
+    target = ("configured /anime destination" if destinations == list(anime._FIXED_DESTINATIONS)
               else "selected /auto destinations")
     _panel(tg, job, f"AUTO · FINAL ANIME DELIVERY\nPosting in ascending Episode order to the {target}…")
     start = int(job["first_episode"])
@@ -2049,9 +2049,10 @@ def handle_message(msg, tg, is_admin, admin_ids):
         job["anime_name"] = str(parsed.get("title") or "").strip()
         job["parsed_details"] = parsed
         try:
-            doc = policy.load(_SETTINGS)
+            doc = policy.load(_SETTINGS, snapshot=True)
             cfg = copy.deepcopy(doc["settings"])
-            policy.validate(cfg)
+            if not doc["revision"]:
+                policy.validate(cfg)
             # Queue only an immutable policy snapshot on the input path.
             job["configuration"] = {"change_destinations": list(cfg["processing"]),
                                     "anime_destinations": list(cfg["delivery"])}

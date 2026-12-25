@@ -1,11 +1,11 @@
 """One-shot /fake_buttons workflow that edits the original forwarded channel posts."""
+import os
 import threading
 import time
 import uuid
 
 _LOCK = threading.RLock()
 _STATES = {}
-import os
 
 LINK = os.getenv("QUALITY_BUTTON_URL", "")
 BUTTONS = [
