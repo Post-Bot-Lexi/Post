@@ -34,3 +34,29 @@ class CaptionSequenceRegression(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AdaptiveCaptionDelivery(unittest.TestCase):
+    def test_styled_details_send_in_order_using_original_photo(self):
+        from unittest.mock import patch
+        import bot
+        parsed, error = bot._caption_parse_input("‣ A & B\nᴇᴘɪꜱᴏᴅᴇꜱ — １２\n𝐒ᴇᴀsᴏɴ ┃ ０２\n━━━\nPlot <3")
+        self.assertIsNone(error)
+        with patch.object(bot, "_caption_tg_retry", return_value={"ok":True,"result":{"message_id":19}}) as tg:
+            ok, notice = bot._caption_deliver(1, parsed, {"type":"photo","file_id":"original"})
+            self.assertTrue(ok, notice)
+            calls = [call.args for call in tg.call_args_list]
+            self.assertEqual([method for method, _ in calls],
+                             ["sendMessage","sendPhoto","pinChatMessage","sendPhoto","sendMessage","sendPhoto"])
+            self.assertTrue(all(p["photo"] == "original" for m,p in calls if m == "sendPhoto"))
+            self.assertIn("A &amp; B", calls[1][1]["caption"])
+            self.assertIn("Plot &lt;3", calls[1][1]["caption"])
+            self.assertIn("02", calls[0][1]["text"])
+
+    def test_oversize_details_do_not_leave_orphan_heading(self):
+        from unittest.mock import patch
+        import bot
+        parsed, _ = bot._caption_parse_input("Example\nSeason 3\nEpisodes: 12\nGenre: " + "x"*1050)
+        with patch.object(bot, "_caption_tg_retry") as tg:
+            self.assertFalse(bot._caption_deliver(1, parsed, {"type":"photo","file_id":"original"})[0])
+            tg.assert_not_called()

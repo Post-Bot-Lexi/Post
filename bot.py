@@ -1860,7 +1860,7 @@ def _caption_feature_handle(msg, uid, chat_id):
     command = incoming.split(maxsplit=1)[0].split("@", 1)[0].lower() if incoming.startswith("/") else ""
     if command == "/caption":
         _set_session(uid, {"flow": "caption", "step": "input"})
-        tg("sendMessage", {"chat_id": chat_id, "text": "Send Season Details as text or a photo caption. Include the title, season and episode count, or a Movie field. Fonts, field order and dividers can vary. Valid posts are delivered immediately. Use /cancel to stop."})
+        tg("sendMessage", {"chat_id": chat_id, "text": "Send Format 1 Season Details as text or a photo caption. Include the title, season and episode count, or a Movie field. Fonts, field order and dividers can vary. Valid posts are delivered immediately. Use /cancel to stop."})
         return True
     state = _session(uid)
     if state.get("flow") != "caption" or state.get("step") != "input":
