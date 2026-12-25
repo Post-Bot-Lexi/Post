@@ -173,3 +173,66 @@ class Installation(ChatHarness):
         rows = setup.current(bot)["fake_rows"]
         self.assertEqual(rows[0][0]["url"], "https://example.org")
         self.assertEqual(rows[1][0]["copy_text"]["text"], "Exact")
+
+    def test_reconnect_only_from_current_task_panel(self):
+        state = dict(animeT_process=True, animeT_process_message_id=414, queue_control_panel_id=410,
+                     mt_reconnect=True, step="auto_error", mt_progress={"counts":{"DemoBot":3}})
+        with patch.dict(anime._STATES, {self.uid:state}), patch.object(anime, "_persist_state", return_value=True), \
+                patch.object(setup,"mt_ready",return_value=True), patch.object(anime,"_anime_queue_recover_active",return_value=True) as recover:
+            anime._reconnect_prompt(self.telegram, self.uid, state)
+            def tap(mid):
+                anime.handle_callback({"from":{"id":self.uid}, "data":"anime:auto:reconnect",
+                    "message":{"chat":self.chat, "message_id":mid}}, self.telegram, lambda uid: True, {self.uid})
+            tap(410)
+            recover.assert_not_called()
+            tap(414)
+            tap(414)
+            recover.assert_called_once()
+            self.assertEqual(state["mt_progress"]["counts"]["DemoBot"], 3)
+            self.assertEqual(state["step"], "auto_generating")
+
+    def test_auto_reconnect_uses_saved_step(self):
+        job = dict(uid=self.uid, job_id="sample", step="mt_reconnect", mt_resume="filebots_ready",
+                   panel_message_id=420, mt_progress={"counts":{"DemoBot":2}})
+        def save(target, **changes):
+            target.update(changes)
+            return True
+        with patch.object(auto,"_load_job",return_value=job), patch.object(auto,"_save_job",side_effect=save), \
+                patch.object(setup,"mt_ready",return_value=True), patch.object(setup,"verify_account",return_value="1"), \
+                patch.object(auto, "_start_worker") as start:
+            auto.handle_callback({"from":{"id":self.uid}, "data":"auto:reconnect:sample",
+                "message":{"chat":self.chat, "message_id":420}}, self.telegram, lambda uid:True, {self.uid})
+            start.assert_called_once()
+            self.assertEqual(job["step"], "filebots_ready")
+            self.assertEqual(job["mt_progress"]["counts"]["DemoBot"], 2)
+
+    def test_service_pass_only_bypasses_prompt_for_owners(self):
+        for panel in (setup.rows(bot), setup.rows(bot, settings=True)):
+            self.assertFalse({"settings","users","nonuser_message","admin_feature:drafts"} &
+                             {b["callback_data"] for row in panel for b in row})
+        self.assertNotIn("admin_feature:details", str(setup.rows(bot)))
+        with patch.object(bot, "users_menu") as menu, patch.dict(os.environ, PASS="wrong"), \
+                patch.object(setup, "default_password_matches", side_effect=lambda value: value == b"matching"):
+            self.message(10, text="/access_settings")
+            self.assertEqual(bot._session(self.uid)["flow"], "password")
+            self.tap(self.last, "users")
+            self.tap(self.last, "cfg:open:access")
+            menu.assert_not_called()
+            os.environ["PASS"] = "matching"
+            with patch.object(bot, "ADMIN_IDS", set()):
+                self.message(11, text="/access_settings")
+            menu.assert_not_called()
+            self.message(12, text="/access_settings")
+            menu.assert_called_once_with(self.uid)
+            self.message(13, text="/start")
+            self.tap(self.last, "public_toggle")
+            self.assertNotIn(self.uid, setup._GRANTS)
+
+    def test_default_access_message(self):
+        with patch.object(bot, "_setting", return_value=None):
+            text, entities = bot._nonuser_message_payload()
+        self.assertEqual(len(text.splitlines()), 3)
+        self.assertIn("Dᴇᴠᴇʟᴏᴘᴇʀ.", text)
+        self.assertEqual({item["type"] for item in entities}, {"bold", "text_link"})
+        self.assertEqual(entities[1]["url"], "https://t.me/lexxiowner")
+        self.assertEqual(text[entities[0]["offset"]:], "Lexi")

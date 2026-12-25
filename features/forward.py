@@ -272,29 +272,6 @@ def _destination_prompt(tg, uid, state, notice, incoming_mid=None):
     )
 
 
-def _forwarded_chat_target(msg):
-    """Return a visible forwarded channel/group as a destination candidate."""
-    origin = msg.get("forward_origin") or {}
-    source = {}
-    forced_type = ""
-    if isinstance(origin, dict) and origin.get("type") == "channel":
-        source = origin.get("chat") or {}
-        forced_type = "channel"
-    elif isinstance(origin, dict) and origin.get("type") == "chat":
-        source = origin.get("sender_chat") or {}
-        forced_type = "group"
-    if not source:
-        source = msg.get("forward_from_chat") or {}
-    source_id = source.get("id")
-    source_type = str(source.get("type") or forced_type).lower()
-    if source_type != "channel" and source_type not in {"group", "supergroup"} and not (forced_type == "group" and source_id is not None):
-        return None
-    try:
-        source_id = int(source_id)
-    except (TypeError, ValueError):
-        return None
-    return source_id or None
-
 
 def _source_channel_message(msg, tg=None):
     """Resolve a forwarded post or a public/private Telegram message link."""
@@ -806,7 +783,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     )
                 selected_id = shared_chat.get("chat_id")
             else:
-                selected_id = _forwarded_chat_target(msg)
+                selected_id = None
             if selected_id is None:
                 print(
                     f"FORWARD DESTINATION NOT RESOLVED uid={uid} "

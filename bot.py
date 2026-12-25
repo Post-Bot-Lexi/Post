@@ -86,7 +86,7 @@ WEBHOOK_SECRET_TOKEN = os.environ.get("WEBHOOK_SECRET_TOKEN", "").strip()
 REQUIRE_WEBHOOK_SECRET = os.environ.get("REQUIRE_WEBHOOK_SECRET", "true").lower() in {"1", "true", "yes", "on"}
 WEBHOOK_URL = (os.environ.get("WEBHOOK_URL") or os.environ.get("RENDER_EXTERNAL_URL") or (("https://" + os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip()) if os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip() else "")).strip().rstrip("/")
 
-DEFAULT_NON_USER_MESSAGE = '<tg-emoji emoji-id="5929331428780151040">⛔</tg-emoji> Aᴄᴄᴇss Nᴏᴛ Aᴠᴀɪʟᴀʙʟᴇ.\n\nPʟᴇᴀsᴇ Cᴏɴᴛᴀᴄᴛ Tʜᴇ Aᴅᴍɪɴɪsᴛʀᴀᴛᴏʀ.'
+DEFAULT_NON_USER_MESSAGE = '⛔ Aᴄᴄᴇss Nᴏᴛ Aᴠᴀɪʟᴀʙʟᴇ.\nPʟᴇᴀsᴇ Cᴏɴᴛᴀᴄᴛ Tʜᴇ Dᴇᴠᴇʟᴏᴘᴇʀ.\n~ Lexi'
 
 
 def _owner_ids():
@@ -2013,11 +2013,11 @@ def _save_setting(key, value, actor_uid=None):
             supabase.raw_db["settings"].update_one({"_id": "general"}, {"$set": {key: value}}, upsert=True)
         else:
             supabase.table("bot_settings").upsert({
-            "key": key,
-            "value": value,
-            "updated_by": int(actor_uid) if actor_uid else None,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        }, on_conflict="key").execute()
+                "key": key,
+                "value": value,
+                "updated_by": int(actor_uid) if actor_uid else None,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }, on_conflict="key").execute()
         with CACHE_LOCK:
             SETTINGS_CACHE[key] = (time.time(), copy.deepcopy(value))
         return True
@@ -3069,7 +3069,13 @@ BUTTON_EMOJI_DEFAULTS = {
 }
 
 def _nonuser_message_payload():
-    raw=_setting("non_user_message", DEFAULT_NON_USER_MESSAGE)
+    raw=_setting("non_user_message")
+    if not raw:
+        offset = len(DEFAULT_NON_USER_MESSAGE[:-4].encode("utf-16-le")) // 2
+        return DEFAULT_NON_USER_MESSAGE, [
+            dict(type="bold", offset=offset, length=4),
+            dict(type="text_link", offset=offset, length=4, url="https://t.me/lexxiowner"),
+        ]
     if isinstance(raw,dict): return str(raw.get("text") or ""), _entity_payload(raw.get("entities") or [])
     return str(raw or DEFAULT_NON_USER_MESSAGE),[]
 
@@ -3743,8 +3749,6 @@ def font_prompt(uid,chat_id,mid,style_id):
 def post_menu_rows(owner=False):
     rows = [[btn("New Post", "post_new"), btn("Import Post", "post_import")],
             [btn("Drafts", "post_drafts")]]
-    if owner:
-        rows[-1].append(btn("HTML Widget", "post_widget"))
     return rows + [[btn("Back", "root")]]
 
 
@@ -3755,22 +3759,6 @@ def post_menu(chat_id, mid=None, uid=None):
     if mid:
         return edit(chat_id, mid, text, rows, uid=uid)
     return command_panel_send(uid, chat_id, text, rows)
-
-
-def _send_widget(uid, msg):
-    try:
-        source = widget.read_input(msg, tg, _tg_session(), BOT_TOKEN)
-        result = tg("sendWidget", widget.build_payload(uid, source, allow_queries=True))
-    except UnicodeDecodeError:
-        return send(uid, "Save your HTML as UTF-8 and try again.")
-    except ValueError as exc:
-        return send(uid, str(exc))
-    except requests.RequestException:
-        return send(uid, "Telegram could not download the HTML file. Try again.")
-    if not result.get("ok"):
-        return send(uid, "Widget failed. " + str(result.get("description", ""))[:240])
-    _clear_session(uid)
-    return send(uid, "✨ Widget sent.")
 
 
 def _builder_preview_record(uid,pid):
@@ -5945,6 +5933,11 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         ])
         return True
 
+    if (s.get("flow") == "users" and owner_settings._GRANTS.get(uid) != "/access_settings" or
+            s.get("flow") == "admin" and step == "nonuser" and owner_settings._GRANTS.get(uid) != "/nonuser_message_settings"):
+        _clear_session(uid)
+        return True
+
     if s.get("flow") == "users" and step == "add":
         if not is_admin(uid):
             _clear_session(uid); return True
@@ -6013,7 +6006,8 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             input_entities=msg.get("entities") if msg.get("text") is not None else msg.get("caption_entities")
             ok, err = _save_nonuser_message(uid, text, input_entities or [])
             _clear_session(uid)
-            panel_send(uid, chat_id, _page_text("admin_root"), [[btn("🔤 FONT","font")],[btn("📝 POST","post")],[btn("👥 USERS","users")],[btn("🚫 NON-USER MESSAGE","nonuser_message")]])
+            owner_settings._GRANTS.pop(uid, None)
+            panel_send(uid, chat_id, _page_text("admin_root"), root_menu_rows(True))
             if not ok:
                 send(chat_id, f"❌ {err}")
             return True
@@ -6838,7 +6832,7 @@ def callback(cq):
                 print("SETTINGS ERROR", type(exc).__name__, flush=True)
                 return send(uid, "Could not open settings. Check storage and retry.")
         if is_admin(uid) and (data.startswith("settings_feature:")
-                or data in {"post", "font", "users", "nonuser_message", "admin_feature:drafts"}):
+                or data in {"post", "font"}):
             _cancel_user_feature_workflows(uid, cid)
         if data.startswith("as:"):
             from features import auto_settings
@@ -6893,6 +6887,10 @@ def _callback_impl(cq):
             print(f"ALLPROMO CALLBACK ERROR uid={uid}: {allpromo_callback_exc}", flush=True)
             traceback.print_exc()
             answer(cq.get("id"), "Could not process this action.", True)
+            return
+    if data == "nonuser_message" or data == "public_toggle" or data == "users" or data.startswith(("users_", "user_")):
+        expected = "/nonuser_message_settings" if data == "nonuser_message" else "/access_settings"
+        if not is_admin(uid) or cid != uid or owner_settings._GRANTS.get(uid) != expected:
             return
     if data.startswith(("scan:", "scam:", "addadmin_")):
         expected = "/add_admin" if data.startswith("addadmin_") else "/replace_links"
@@ -7060,9 +7058,6 @@ def _callback_impl(cq):
         if feature_name != "details" and _session(uid).get("flow") == "details":
             _clear_session(uid)
             _dismiss_native_reply_keyboard(cid)
-        if feature_name == "drafts":
-            drafts_menu(cid, mid, uid)
-            return
         if feature_name not in owner_settings.FEATURES or cid != uid:
             return
         TG_LOCAL.menu_task_mid = mid
@@ -7230,12 +7225,6 @@ def _callback_impl(cq):
                 return
             _prompt(uid, "post_import", "source", mid=mid, pid=pid)
             edit(cid, mid, "IMPORT INTO THIS POST\n━━━━━━━━━━━━━━━━━━\n\nForward the source post to replace text, media, and supported buttons. Name and destination stay unchanged.", [[btn("Cancel", f"p_open:{pid}", style="danger")]])
-        return
-    if data == "post_widget":
-        if is_admin(uid) and uid == cid and (message.get("chat") or {}).get("type") == "private":
-            _prompt(uid, "widget", "html", mid=mid)
-            edit(cid, mid, "HTML WIDGET\n\nSend HTML text or a UTF-8 .html file to create a protected widget here in your private chat.",
-                 [[btn("Back", "post")]])
         return
     if data == "post_import":
         _prompt(uid, "post_import", "source", mid=mid)
@@ -8002,7 +7991,7 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False, skip_auto=Fa
                 continue
             feature.clear_saved(tg, uid)
             continue
-        if feature and feature is _anime_feature and not explicit and (feature._STATES.get(uid) or {}).get("mt_reconnect"):
+        if feature and feature is _anime_feature and not explicit and (getattr(feature, "_STATES", {}).get(uid) or {}).get("mt_reconnect"):
             continue
         handler = getattr(feature, "handle_message", None) if feature else None
         if not callable(handler):
@@ -8104,8 +8093,6 @@ def process_message(msg):
             if editor.get("flow") == "auto_settings" and editor.get("waiting"):
                 from features import auto_settings
                 return auto_settings.message(ui, msg, command)
-        if not command and is_admin(uid) and _session(uid).get("flow") == "widget":
-            return _send_widget(uid, msg)
         if not command and is_admin(uid) and replace_media.receive(sys.modules[__name__], uid, msg):
             return
         if not command and _auto_feature and uid in _auto_feature._STATES and is_admin(uid):

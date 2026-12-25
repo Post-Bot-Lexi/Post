@@ -30,7 +30,7 @@ The bot token identifies a bot. An authorized Telegram account is also required 
 | `/fake_buttons_settings` | Forward one post with the desired inline URL or copy buttons. |
 | `/auto_settings` | Complete any missing defaults, then review destinations, File Bots, qualities, templates, extras and delivery order. Initial processing order reverses the Change destinations. Saved Auto revisions remain independent. |
 | `/ong_settings` | Destinations, one inline button and an optional caption format. |
-| `/access_settings`, `/nonuser_message_settings` | Access and the message for people without access. |
+
 
 Use `/settings` for the complete catalog. Direct shortcuts for task-specific settings include `/edit_settings`, `/copy_messages_settings`, `/replace_media_settings`, `/allpromo_settings`, `/font_changer_settings` and `/details_settings`. Select channels and groups you manage using the picker or a forwarded post with a visible source.
 

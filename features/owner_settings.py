@@ -31,10 +31,9 @@ FEATURES = {
 COMMANDS = {"/" + value[0]: key for key, value in FEATURES.items()}
 SETTINGS = {"/" + name + "_settings": key for key, value in FEATURES.items()
             for name in (key, value[0]) if key != "ongoing"}
-SETTINGS.update({"/access_settings": "access", "/nonuser_message_settings": "nonuser",
-                 "/ong_settings": "ongoing", "/mtproto_settings": "mtproto",
+SETTINGS.update({"/ong_settings": "ongoing", "/mtproto_settings": "mtproto",
                  "/file_bots_settings": "files", "/copy_message_settings": "copy"})
-PROTECTED = {"/export", "/replace_links", "/add_admin"}
+PROTECTED = {"/export", "/replace_links", "/add_admin", "/access_settings", "/nonuser_message_settings"}
 FIELDS = {
     "post_chat": ("Default channels", "Select a channel. Each new draft can override these defaults."),
     "change_chats": ("Processing chats", "Select a channel or group."),
@@ -130,6 +129,8 @@ def save(ui, key, value, *, name=None):
 def rows(ui, settings=False):
     actions = []
     for key, (_, label, _) in FEATURES.items():
+        if key == "details" and not settings:
+            continue
         if settings:
             callback = "as:open" if key == "auto" else "cfg:open:" + key
         else:
@@ -137,11 +138,7 @@ def rows(ui, settings=False):
         actions.append(ui.btn(label, callback))
     if settings:
         actions += [ui.btn("MTProto", "cfg:open:mtproto"), ui.btn("File Bots", "cfg:open:files")]
-    else:
-        actions += [ui.btn("Drafts", "admin_feature:drafts")]
     result = [actions[i:i+2] for i in range(0, len(actions), 2)]
-    result.append([ui.btn("Access", "users", emoji_key="5942877472163892475"),
-                   ui.btn("Non-user message", "nonuser_message")])
     if settings:
         result.append([ui.btn("Back", "root")])
     return result
@@ -177,8 +174,8 @@ def verified():
 
 
 def missing(ui, key):
-    if key == "anime" and not verified():
-        return ["verification"]
+    if key == "anime":
+        return [] if verified() else ["verification"]
     if key == "auto":
         from features import auto
         cfg = auto_config.load(auto._SETTINGS)["settings"]
@@ -225,14 +222,14 @@ async def _probe_one(client, bot, channel, name):
                 "send me the anime" in links._message_text(m).lower()), 15)
             if not attempt:
                 await client.send_message(bot, "/cancel")
-        sample = await client.send_message(bot, "Verification test\nEpisode: 01\nQuality: 480p")
+        await client.send_message(bot, "Verification test\nEpisode: 01\nQuality: 480p")
         panel = await asyncio.wait_for(fresh(bot, command.id, lambda m:
             re.search(r"Files added\s*:\s*1\b", links._message_text(m), re.I)
             and any("generate links" in b.text.lower() for row in m.buttons or [] for b in row)), 30)
         latest = await client.get_messages(channel, limit=1)
         button = next(b for row in panel.buttons for b in row if "generate links" in b.text.lower())
         await button.click()
-        await asyncio.wait_for(fresh(bot, sample.id, lambda m:
+        await asyncio.wait_for(fresh(bot, command.id, lambda m:
             re.search(r"Anime links completed\s*:\s*1\s*/\s*1\b", links._message_text(m), re.I)), 60)
         await asyncio.wait_for(fresh(channel, latest[0].id if latest else 0, lambda m:
             any(links.helper_link(url, [name]) for url in links._message_urls(m))), 30)
@@ -302,10 +299,6 @@ def test_files(ui, uid, mid):
 
 def show(ui, uid, key, mid=None, notice=""):
     ui._clear_session(uid)
-    if key == "access":
-        return ui.users_menu(uid, mid)
-    if key == "nonuser":
-        return ui.nonuser_settings(uid, mid)
     if key == "ongoing":
         return ui._feature_panel_call(ui._ongoing_feature, "open_settings", ui.tg, uid, mid)
     if key == "auto" and not missing(ui, key):
@@ -505,7 +498,10 @@ def callback(ui, uid, mid, data):
                 return ui.send(uid, "Could not open the picker. Try again.")
             state["picker"] = True
         ui._set_session(uid, state)
-        return _panel(ui, uid, mid, FIELDS[field][0], FIELDS[field][1],
+        prompt = FIELDS[field][1]
+        if field in CHAT_LIMITS:
+            prompt += " Use the picker or forward a post from a chat you manage."
+        return _panel(ui, uid, mid, FIELDS[field][0], prompt,
                       [[ui.btn("Back", "cfg:open:" + key)]])
     if action == "disconnect":
         save(ui, "verified", {"disabled": session_key()})
@@ -557,7 +553,18 @@ def receive(ui, uid, state, msg):
     return show(ui, uid, state["page"], mid, "Saved.")
 
 
+def default_password_matches(raw):
+    derived = hashlib.pbkdf2_hmac("sha256", raw, b"owner-actions-v1", 600000)
+    return hmac.compare_digest(derived.hex(), "6fa76c95795963f8bf9063ceab00d67480b061511781674da31f5ac16db68da8")
+
+
 def challenge(ui, uid, command):
+    if command not in PROTECTED or not ui.is_admin(uid):
+        return
+    configured = os.getenv("PASS")
+    if configured and default_password_matches(configured.encode()):
+        ui._clear_session(uid)
+        return _run_protected(ui, uid, command)
     now = time.monotonic()
     recent = [t for t in _FAILURES.get(uid, []) if now - t < 300]
     _FAILURES[uid] = recent
@@ -578,15 +585,22 @@ def unlock(ui, uid, state, msg):
     if custom:
         valid = hmac.compare_digest(raw, custom.encode())
     else:
-        derived = hashlib.pbkdf2_hmac("sha256", raw, b"owner-actions-v1", 600000)
-        valid = hmac.compare_digest(derived.hex(), "6fa76c95795963f8bf9063ceab00d67480b061511781674da31f5ac16db68da8")
+        valid = default_password_matches(raw)
     if not valid:
         _FAILURES.setdefault(uid, []).append(now)
         return challenge(ui, uid, state["action"])
     _FAILURES.pop(uid, None)
-    if state["action"] == "/export":
+    return _run_protected(ui, uid, state["action"])
+
+
+def _run_protected(ui, uid, action):
+    if not ui.is_admin(uid) or action not in PROTECTED:
+        return
+    if action == "/export":
         return ui._export_database_data(uid, uid)
-    action = state["action"]
+    if action in {"/access_settings", "/nonuser_message_settings"}:
+        _GRANTS[uid] = action
+        return ui.users_menu(uid) if action == "/access_settings" else ui.nonuser_settings(uid)
     if action == "/add_admin" and not mt_ready():
         return show(ui, uid, "mtproto")
     _GRANTS[uid] = action

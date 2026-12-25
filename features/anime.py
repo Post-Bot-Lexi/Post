@@ -1038,7 +1038,7 @@ def _anime_queue_recover_active(tg, uid, state):
     if step in {"range_incomplete", "range_ready", "range_skip_confirm", "auto_error"}:
         if step == "auto_error" and state.get("mt_reconnect"):
             _ANIME_QUEUE_RUNNING.discard(int(uid))
-            return _reconnect_prompt(tg, uid)
+            return _reconnect_prompt(tg, uid, state)
         if step == "auto_error":
             issue = (
                 "Automatic link generation stopped before mapping completed: "
@@ -2119,12 +2119,20 @@ def _anime_auto_prompt_range(tg, uid, state, notice=None):
     return result
 
 
-def _reconnect_prompt(tg, uid):
-    tg("sendMessage", {"chat_id": uid, "text": "Restore MTProto access and reconnect to continue the saved task.",
-        "reply_markup": {"inline_keyboard": [
-            [{"text": "Reconnect & Continue", "callback_data": "anime:auto:reconnect"}],
-            [{"text": "Manual Link Entry", "callback_data": "anime:auto:manual"}],
-            [{"text": "Cancel", "callback_data": "anime:cancel"}]]}})
+def _reconnect_prompt(tg, uid, state):
+    text = "Restore MTProto access and reconnect to continue the saved task."
+    markup = {"inline_keyboard": [
+        [{"text": "Reconnect & Continue", "callback_data": "anime:auto:reconnect"}],
+        [{"text": "Manual Link Entry", "callback_data": "anime:auto:manual"}],
+        [{"text": "Cancel", "callback_data": "anime:cancel"}]]}
+    if not _anime_process_panel_edit(tg, uid, state, text, markup):
+        result = tg("sendMessage", {"chat_id": uid, "text": text, "reply_markup": markup})
+        if result.get("ok"):
+            state["reconnect_panel_id"] = result["result"]["message_id"]
+            _persist_state(uid, state)
+    else:
+        state["reconnect_panel_id"] = _anime_process_message_id(state)
+        _persist_state(uid, state)
     return True
 
 
@@ -2212,7 +2220,7 @@ def _anime_auto_range_worker(tg, uid, state, source_chat, first_id, last_id):
             _persist_state(uid, state)
         if state.get("mt_reconnect"):
             _ANIME_QUEUE_RUNNING.discard(int(uid))
-            return _reconnect_prompt(tg, uid)
+            return _reconnect_prompt(tg, uid, state)
         error_text = (
             "Automatic link generation stopped safely.\n\n"
             + str(exc)[:2500]
@@ -3752,6 +3760,8 @@ def handle_callback(cq, tg, is_admin, admin_ids):
         if uid not in admin_ids or not is_admin(uid) or str(chat.get("type") or "") != "private" or not state:
             return True
         expected = int(state.get("queue_control_panel_id") or _anime_process_message_id(state) or 0)
+        if state.get("mt_reconnect") and not state.get("queue_recovery_pending"):
+            expected = int(state.get("reconnect_panel_id") or expected)
         if state.get("animeT_process") and expected and mid and mid != expected:
             return True
         if data == "animeT:queue:continue" and state.get("queue_recovery_pending"):
@@ -3854,8 +3864,13 @@ def handle_callback(cq, tg, is_admin, admin_ids):
             _animeT_starters_finish(tg, uid, state, none=(data == "animeT:starter:none"))
             return True
         if data == "anime:auto:reconnect" and state.get("mt_reconnect") and state.get("step") == "auto_error":
+            from features import owner_settings
+            if not owner_settings.mt_ready():
+                return _reconnect_prompt(tg, uid, state)
             state.update(step="auto_generating", mt_reconnect=False)
-            _persist_state(uid, state)
+            if not _persist_state(uid, state):
+                state.update(step="auto_error", mt_reconnect=True)
+                return _reconnect_prompt(tg, uid, state)
             if not _anime_queue_recover_active(tg, uid, state):
                 threading.Thread(target=_anime_auto_range_worker, args=(tg, uid, state,
                     state["auto_source_chat_id"], state["auto_source_first_id"], state["auto_source_last_id"]),

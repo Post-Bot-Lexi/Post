@@ -37,7 +37,7 @@ class FontMenuTests(unittest.TestCase):
         self.assertNotIn("admin_feature:scan", callbacks)
         self.assertNotIn("admin_feature:export", callbacks)
         self.assertIn("admin_feature:auto", callbacks)
-        self.assertIn("admin_feature:drafts", callbacks)
+        self.assertNotIn("admin_feature:drafts", callbacks)
         self.assertEqual(bot.root_menu_rows(False), [
             [bot.btn("FONT", "font"), bot.btn("POST", "post")]
         ])
