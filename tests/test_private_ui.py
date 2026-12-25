@@ -7,6 +7,8 @@ from features import replace_media, widget
 from ui import formatting, preview
 
 
+from configured_installation import setUpModule
+
 class Timer:
     pending = []
 
@@ -429,15 +431,14 @@ class TaskMessages(ChatHarness):
         self.assertEqual(state["destination_ids"], [-10019])
         self.assertFalse(any("keyboard" in (p.get("reply_markup") or {}) for _, p in self.calls))
 
-    def test_reopen_copy_after_completion_without_picker(self):
-        self.copy.remember(self.uid, [{"id": -10019, "title": "Saved"}])
-        self.message(1, text="/copy_messages")
+    def test_reopen_copy_forgets_destination(self):
+        self._destination()
+        self.message(20, text="/copy_messages")
         state = self.forwarder._STATES[self.uid]
-        self.assertEqual(state["step"], "choose_destination")
-        self.tap(state["progress_message_id"], "copyq:same:" + state["token"])
-        self.assertEqual(state["destination_ids"], [-10019])
-        self.assertEqual(state["step"], "source")
-        self.assertFalse(any("keyboard" in (p.get("reply_markup") or {}) for _, p in self.calls))
+        self.assertEqual(state["step"], "destination")
+        self.assertEqual(state["destination_ids"], [])
+        self.assertTrue(any("keyboard" in (p.get("reply_markup") or {}) for _, p in self.calls))
+
 
     def test_pick_new_copy_destination(self):
         state = self._destination()
@@ -523,7 +524,7 @@ class TaskMessages(ChatHarness):
         details = ("‣ Example Series\n\n──────────────────────\n"
                    "➥ 𝐒ᴇᴀsᴏɴ: 01 Complete Series\n➥ 𝐄ᴘɪsᴏᴅᴇ: 500\n"
                    "➥ 𝐀ᴜᴅɪᴏ: Hindi #Official\n➥ 𝐐ᴜᴀʟɪᴛʏ: Multi Quality\n"
-                   "──────────────────────\n\n◉ Presented By: @LexiAnime")
+                   "──────────────────────\n\n◉ Presented By: @Example")
         with patch.object(self.auto, "_CAPTION_PARSE", bot._caption_parse_input), \
              patch.object(self.auto, "_CAPTION_BUILD", bot._caption_build_formats):
             self.message(1, text="/auto")

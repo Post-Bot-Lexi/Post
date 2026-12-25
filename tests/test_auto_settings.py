@@ -20,6 +20,8 @@ from features import (
 from test_private_ui import ChatHarness
 
 
+from configured_installation import setUpModule
+
 class SettingsStore(TestCase):
     def setUp(self):
         self.db = _MemoryCollection()

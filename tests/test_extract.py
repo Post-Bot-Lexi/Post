@@ -5,6 +5,8 @@ from unittest.mock import patch
 from features import extract
 
 
+from configured_installation import setUpModule
+
 class ExtractTests(unittest.TestCase):
     def tearDown(self):
         extract._STATES.clear()
@@ -34,8 +36,8 @@ class ExtractTests(unittest.TestCase):
         self.assertTrue(handled)
         state = extract._STATES[uid]
         self.assertEqual(state["step"], "skip")
-        self.assertEqual(state["destination_ids"], [-1003903950735])
-        self.assertEqual(state["destinations"][0]["id"], -1003903950735)
+        self.assertEqual(state["destination_ids"], [-1001111111117])
+        self.assertEqual(state["destinations"][0]["id"], -1001111111117)
         self.assertFalse(any(payload.get("reply_markup", {}).get("keyboard")
                              for method, payload in calls if method == "sendMessage"))
 

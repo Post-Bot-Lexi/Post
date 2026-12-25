@@ -11,14 +11,8 @@ from core.telegram_limits import check_pending
 
 log = logging.getLogger("anime_autolinks")
 
-HELPER_BOTS = (
-    "LexiAnimeBot",
-    "LuffyFile_Robot",
-    "Titania_RoBot",
-    "IzumiFileRobot",
-    "LexiAnimeFileBot",
-)
-DEFAULT_LINKS_CHANNEL = -1005822555597
+HELPER_BOTS = tuple(x.strip().lstrip("@") for x in os.getenv("FILE_BOTS", "").split(",") if x.strip())
+DEFAULT_LINKS_CHANNEL = int(os.getenv("LINKS_CHANNEL_ID") or 0)
 PROMPT_TIMEOUT = 10
 COUNT_TIMEOUT = 30
 MAX_COUNT_RETRIES = 2
@@ -58,7 +52,8 @@ def _message_urls(message):
     return urls
 
 
-def helper_link(url, names=HELPER_BOTS):
+def helper_link(url, names=None):
+    names = HELPER_BOTS if names is None else names
     match = re.fullmatch(r"(?:https?://)?(?:www\.)?t\.me/([a-zA-Z0-9_]+)\?start=([a-zA-Z0-9_-]{1,64})", url, re.I)
     if match:
         for name in names:

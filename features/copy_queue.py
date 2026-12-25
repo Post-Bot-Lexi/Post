@@ -8,28 +8,6 @@ _ITEMS = None
 _PREFERENCES = None
 
 
-def _preferences():
-    global _PREFERENCES
-    if _PREFERENCES is None:
-        _PREFERENCES = _items().database["copy_last_destinations"]
-    return _PREFERENCES
-
-
-def last_destinations(uid):
-    try:
-        return (_preferences().find_one({"_id": uid}) or {}).get("destinations", [])
-    except Exception:
-        return []
-
-
-def remember(uid, destinations):
-    try:
-        _preferences().update_one({"_id": uid}, {"$set": {"destinations": destinations}}, upsert=True)
-    except Exception as exc:
-        print(f"Copy destination history unavailable: {type(exc).__name__}", flush=True)
-
-
-
 def _items():
     global _ITEMS
     if _ITEMS is None:
@@ -200,7 +178,6 @@ def _run(tg, uid, state, saved, event, send_range):
                 _items().update_one(key, {"$set": {"status": "review"}})
                 return
             _items().delete_one(key)
-            remember(uid, task["destinations"])
             if direct and not unavailable:
                 for entry in task["first"]:
                     tg("deleteMessage", {"chat_id": uid, "message_id": entry["message_id"]})

@@ -10,7 +10,9 @@ import time
 _LOCK = threading.RLock()
 _STATES = {}
 _WORKERS = {}
-FIXED_DESTINATION_ID = -1003903950735
+import os
+
+FIXED_DESTINATION_ID = int(os.getenv("EXTRACT_DESTINATION_ID") or 0)
 _MISSING_TERMS = (
     "message to forward not found",
     "message_id_invalid",

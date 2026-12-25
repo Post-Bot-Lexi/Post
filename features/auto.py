@@ -158,9 +158,16 @@ def _current_job(uid):
     return interrupted or ready or (saved[-1] if saved else None)
 
 
+def _queue_count(uid):
+    jobs, _ = _collections()
+    if hasattr(jobs, "count_documents"):
+        return jobs.count_documents({"uid": int(uid), "status": "active"})
+    return len(_active_jobs(uid))
+
+
 def _queue_controls(tg, job):
     label = str(job.get("anime_name") or "Season")[:100]
-    count = len(_active_jobs(job["uid"]))
+    count = _queue_count(job["uid"])
     return _panel(tg, job, f"AUTO · TASK {job.get('queue_index', count)}\n"
                   f"✨ {label} saved. {count} queued.\n"
                   "Forward the next FIRST video or tap Start. All tasks finish /change before link generation and delivery.",
@@ -636,7 +643,7 @@ def _html_to_entities(value):
 
 def _shared_html(parsed, cfg):
     # Capture the canonical builders once per accepted job, including the keyboard.
-    formats = _CAPTION_BUILD(parsed)
+    formats = _CAPTION_BUILD(dict(parsed, _caption_audio=cfg["audio"], _caption_branding=cfg["branding"]))
     if len(formats) < 3:
         raise RuntimeError("/caption did not produce all three Anime formats.")
     return {"video_caption": formats[1], "poster_caption": formats[2],
@@ -660,9 +667,6 @@ def _caption_artifacts(job, quality=None):
         if template is not None:
             return policy.render(template, cfg, job, quality)
         value = str(shared[key]).replace("{0count}", token)
-        if key.endswith("caption"):
-            value = value.replace("Hindi #Official", _CAPTION_ESCAPE(cfg["audio"]))
-            value = value.replace("@LexiAnime", _CAPTION_ESCAPE(cfg["branding"]))
         if key == "poster_caption":
             value = value.replace("480p | 720p | 1080p", _CAPTION_ESCAPE(" | ".join(
                 row["name"] for row in cfg["qualities"])))
@@ -1675,6 +1679,10 @@ def _run_job(tg, job):
             print(f"AUTO STAGE job={job['job_id']} task={job.get('queue_index')} step={step}", flush=True)
             if step == "scanning":
                 try:
+                    if job.get("needs_preflight"):
+                        checked = _validate_configuration(tg, _settings(job))
+                        if not _save_job(job, configuration=checked, needs_preflight=False):
+                            return
                     scanned = _scan_range(tg, job)
                 except _AutoCancelled:
                     raise
@@ -1938,18 +1946,20 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _verify_copy(tg, job, msg, pending)
             return True
 
+    resolved_first = None
     if job.get("step") == "queued":
         if text.casefold() == "start":
             _begin_queue(tg, uid)
             _delete_input(tg, cid, mid)
             return True
-        if len(_active_jobs(uid)) >= 100:
+        if _queue_count(uid) >= 100:
             _queue_controls(tg, job)
             return True
         source_chat, source_id = change._forwarded_source_message(msg, tg)
         if not source_chat or not source_id:
             _panel(tg, job, "Forward the next FIRST video or tap Start on the saved task.")
             return True
+        resolved_first = (source_chat, source_id)
         previous = job
         job = {"job_id": secrets.token_hex(12), "uid": uid, "status": "active",
                "step": "first", "queue_index": int(previous.get("queue_index", 1)) + 1,
@@ -1962,15 +1972,16 @@ def handle_message(msg, tg, is_admin, admin_ids):
                                       "reply_markup": {"inline_keyboard": []}})
 
     if job.get("step") == "first":
-        source_chat, source_id = change._forwarded_source_message(msg, tg)
+        source_chat, source_id = resolved_first or change._forwarded_source_message(msg, tg)
         if not source_chat or not source_id:
             _panel(tg, job, "Could not resolve the FIRST source message. Forward it from its original channel or paste its Telegram link.")
             _delete_input(tg, cid, mid)
             return True
         job["source_chat_id"] = int(source_chat)
         job["first_id"] = int(source_id)
-        job["step"] = "last"
-        _save_job(job)
+        if not _save_job(job, step="last"):
+            _panel(tg, job, "Could not save the range. Please resend this message.")
+            return True
         _panel(
             tg, job,
             f"AUTO · STEP 2/3\nFIRST saved: message {source_id}.\nForward the LAST video from the same channel (any labelled quality), or send its Telegram link.",
@@ -1997,8 +2008,9 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _delete_input(tg, cid, mid)
             return True
         job["last_id"] = int(source_id)
-        job["step"] = "details"
-        _save_job(job)
+        if not _save_job(job, step="details"):
+            _panel(tg, job, "Could not save the range. Please resend this message.")
+            return True
         _panel(
             tg, job,
             "AUTO · STEP 3/3\nFIRST and LAST saved.\nNow send the ORIGINAL Season Details post (the exact post with the Anime cover image and all details). It will be copied unchanged to the existing /anime destination only when Episode 1 is included.",
@@ -2041,12 +2053,13 @@ def handle_message(msg, tg, is_admin, admin_ids):
             doc = policy.load(_SETTINGS)
             cfg = copy.deepcopy(doc["settings"])
             policy.validate(cfg)
-            job["configuration"] = _validate_configuration(tg, cfg)
+            # Queue only an immutable policy snapshot on the input path.
+            job["configuration"] = {"change_destinations": list(cfg["processing"]),
+                                    "anime_destinations": list(cfg["delivery"])}
+            job["needs_preflight"] = True
             job["auto_settings"] = cfg
             job["settings_revision"] = doc["revision"]
             job["shared_html"] = _shared_html(parsed, cfg)
-            if policy.load(_SETTINGS)["revision"] != doc["revision"]:
-                raise RuntimeError("Settings changed while validating this task. Please retry.")
         except Exception as exc:
             job["step"] = "configuration_failed"
             job["last_error"] = str(exc)
@@ -2057,8 +2070,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if not _save_job(job, step="queued"):
             _panel(tg, job, "Could not save this task. Send the details again.")
             return True
-        _delete_input(tg, uid, mid)
         _queue_controls(tg, job)
+        _delete_input(tg, uid, mid)
         return True
 
     if job.get("step") == "missing_input":

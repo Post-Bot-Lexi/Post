@@ -5,6 +5,8 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BOT = ROOT / "bot.py"
 
+from configured_installation import setUpModule
+
 class CaptionSequenceRegression(unittest.TestCase):
     def test_bot_source_compiles(self):
         ast.parse(BOT.read_text(encoding="utf-8"))

@@ -245,7 +245,7 @@ def _queue_clear(uid):
     except Exception as exc:
         print(f"CHANGE QUEUE CLEAR ERROR uid={uid}: {exc}", flush=True)
         return False
-_FIXED_DESTINATIONS = (-1003953020663, -1004430375220)
+_FIXED_DESTINATIONS = tuple(int(x) for x in os.getenv("CHANGE_DESTINATION_IDS", "").split(",") if x.strip())
 API = "https://api.telegram.org/bot{}"
 _HTTP = requests.Session()
 _CHAT_ACTION_SETTER = None

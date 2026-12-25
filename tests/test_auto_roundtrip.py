@@ -81,7 +81,7 @@ def simulate(cfg=None, start=1):
         ids = auto._processed_ids_for_filebots(job, -1001)
         metadata = {100 + int(x["video"]): x["caption"] for x in uploads if x["chat_id"] == -1001}
         assert ids == sorted(metadata)
-        bot_name = "LexiAnimeBot"
+        bot_name = "OneFileBot"
         outputs = [
             SimpleNamespace(
                 id=n + 30,
@@ -106,6 +106,8 @@ def simulate(cfg=None, start=1):
 def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
+
+from configured_installation import setUpModule
 
 class AutoRoundTrip(unittest.TestCase):
     def test_original_payloads(self):
