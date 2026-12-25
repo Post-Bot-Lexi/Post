@@ -520,6 +520,8 @@ def _send_range(tg, source_chat_id, first_id, last_id, destination_id, cancel_ev
                 if cursor is not None:
                     cursor.pop("prepared", None)
         except telegram_limits.OperationCancelled:
+            if cursor is not None:
+                raise
             return copied, records
         except Exception as exc:
             result = {"ok": False, "description": str(exc) or "Telegram copy request failed."}
@@ -664,6 +666,9 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return True
 
         if not state:
+            if (command == "/cancel" and not msg.get("superseding_workflow")
+                    and chat.get("type") == "private" and uid in admin_ids and is_admin(uid)):
+                copy_queue.clear(uid)
             return False
 
         # This workflow is deliberately private-chat only. Let unrelated commands
@@ -1094,7 +1099,7 @@ def recover_pending(tg, is_admin, admin_ids, tracked_ids):
             if not saved or tracked[-1] != (uid, saved[-1]["mid"]):
                 continue
             state = {"queue_mode": True, "progress_message_id": saved[-1]["mid"], "bot_messages": []}
-            if saved[0].get("status") == "waiting" and all(t["status"] == "queued" for t in saved[1:]):
+            if saved[0].get("status") in copy_queue.RESUMABLE and all(t["status"] == "queued" for t in saved[1:]):
                 state.update(step="queue_confirm", token=saved[-1]["_id"])
                 _STATES[uid] = state
                 copy_queue.start(tg, uid, state, _send_range, recovering=True)

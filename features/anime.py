@@ -474,9 +474,9 @@ def _anime_queue_prompt(tg, uid, state, message, allow_actions=True, recovery=Fa
 
 
 def _anime_queue_offer_recovery(tg, uid, state, message):
-    completed = state.get("queue_task_active") and state.get("step") == "range_complete"
+    completed = state.get("queue_task_active") and state.get("step") in {"range_complete", "report_pending"}
     report_mid = _anime_process_message_id(state)
-    if completed and report_mid:
+    if state.get("queue_task_active") and report_mid:
         state["queue_control_panel_id"] = report_mid
     state["queue_recovery_pending"] = True
     state["prompt_ids"] = list(state.get("prompt_ids") or [])
@@ -488,8 +488,14 @@ def _anime_queue_offer_recovery(tg, uid, state, message):
         })
         return False
     rows = []
+    pending = state.get("pending_send")
+    if pending and pending.get("retry_at") is None:
+        message = (f"Delivery check\n\nCheck destination {pending['key'].split(':')[0]}. "
+                   "Retry only after verifying that the last post is missing. Otherwise keep the task paused for review.")
     if not state.get("queue_recovery_blocked"):
-        rows.append([{"text": "Continue", "callback_data": "animeT:queue:continue"}])
+        review = pending and pending.get("retry_at") is None
+        rows.append([{"text": "Confirmed Missing · Retry" if review else "Continue",
+                      "callback_data": "animeT:queue:missing" if review else "animeT:queue:continue"}])
     rows.append([{"text": "Clear Queue", "callback_data": "animeT:queue:clear"}])
     markup = {"inline_keyboard": rows}
     if completed and report_mid:
@@ -754,15 +760,16 @@ def _animeT_deliver_saved_starters(tg, uid, task):
                     task.setdefault("first_delivery_ids", {}).setdefault(str(destination_id), ledger[key]["message_id"])
                 continue
             try:
-                content = starter.get("content")
-                if isinstance(content, dict):
-                    sent = _send_animeT_starter(tg, destination_id, content)
-                else:
-                    sent = tg("copyMessage", {
+                def deliver():
+                    content = starter.get("content")
+                    if isinstance(content, dict):
+                        return _send_animeT_starter(tg, destination_id, content)
+                    return tg("copyMessage", {
                         "chat_id": destination_id,
                         "from_chat_id": int(starter.get("chat_id") or uid),
                         "message_id": int(starter.get("message_id") or 0),
                     })
+                sent = _queued_send(tg, uid, task, "starter:" + key, deliver)
                 if not isinstance(sent, dict) or not sent.get("ok"):
                     error = str((sent or {}).get("description") or "send failed")
                     errors.append(f"{destination_id}: {error}")
@@ -777,9 +784,13 @@ def _animeT_deliver_saved_starters(tg, uid, task):
                     elif pinned is False:
                         errors.append(f"{destination_id}: first starter delivered but could not be pinned")
                 _persist_state(uid, task)
+                if task.get("pending_send"):
+                    return errors
             except Exception as exc:
                 print(f"ANIMET STARTER SEND ERROR uid={uid} destination={destination_id}: {exc}", flush=True)
                 errors.append(f"{destination_id}: {exc}")
+                if task.get("pending_send"):
+                    return errors
     return errors
 
 
@@ -839,6 +850,10 @@ def _anime_queue_run_next(tg, uid):
     _STATES[int(uid)] = task
     _persist_state(uid, task)
     starter_errors = _animeT_deliver_saved_starters(tg, uid, task)
+    if task.get("pending_send"):
+        _ANIME_QUEUE_RUNNING.discard(uid)
+        _anime_queue_offer_recovery(tg, uid, task, "Check the last starter delivery before continuing.")
+        return
     if starter_errors:
         _anime_process_panel_edit(
             tg, uid, task,
@@ -929,9 +944,26 @@ def _send_animeT_starter(tg, destination, content):
     return {"ok": False, "description": "Unsupported saved starter message type."}
 
 
+def _finish_report(tg, uid, state, text):
+    """Resume an interrupted report edit without re-entering the send loop."""
+    state.update(step="report_pending", pending_report=text)
+    if not _persist_state(uid, state) or not _anime_process_panel_edit(tg, uid, state, text):
+        _ANIME_QUEUE_RUNNING.discard(int(uid))
+        return True
+    state.pop("pending_report", None)
+    state["step"] = "range_complete"
+    if not _persist_state(uid, state):
+        _ANIME_QUEUE_RUNNING.discard(int(uid))
+        return True
+    return _anime_queue_task_finished(tg, uid, state)
+
+
 def _anime_queue_task_finished(tg, uid, state):
     if not state.get("queue_task_active"):
         return False
+    if state.get("step") != "range_complete" and _anime_process_message_id(state):
+        text = _anime_process_details_text(state, state.get("animeT_process_number", 1), "✨ Delivery complete")
+        return _finish_report(tg, uid, state, text)
     task = _anime_queue_peek(uid)
     if task is None and _anime_queue_count(uid) is None:
         tg("sendMessage", {
@@ -1058,6 +1090,9 @@ def _anime_queue_recover_active(tg, uid, state):
             "Recovered this /anime process from its saved MongoDB checkpoint. Its link mappings and delivery position were preserved; continue adding links or confirm a skip.",
         )
         return True
+    if step == "report_pending":
+        _finish_report(tg, uid, state, state["pending_report"])
+        return True
     if step == "range_complete":
         _anime_queue_task_finished(tg, int(uid), state)
         return True
@@ -1091,10 +1126,11 @@ def _anime_queue_recover_active(tg, uid, state):
             exact_ids=state.get("auto_link_exact_ids") or state.get("range_exact_source_ids"),
             direct_messages=True if state.get("range_exact_source_ids") else state.get("auto_link_payloads"),
         )
-    elif step == "range_processing":
+    elif step == "range_processing" or (step == "paused_delivery" and state.get("range_complete_episodes")):
         args = (tg, int(uid), state, state.get("range_complete_episodes") or [], True)
         worker = _anime_range_delivery_worker
-    elif step == "bulk_processing":
+    elif step in {"bulk_processing", "bulk_paused"}:
+        state["step"] = "bulk_processing"
         args = (tg, int(uid), state)
         worker = (
             _bulk_process_without_links
@@ -1102,10 +1138,7 @@ def _anime_queue_recover_active(tg, uid, state):
             else _bulk_process
         )
     elif step in {"links", "paused_delivery"}:
-        if step == "paused_delivery":
-            _ANIME_QUEUE_RUNNING.discard(int(uid))
-            tg("sendMessage", {"chat_id": int(uid), "text": "The saved task is paused. Use its Retry button to resume from the persisted delivery ledger."})
-            return True
+        state["step"] = "links"
         _send_round(tg, int(uid), state)
         return True
     else:
@@ -1243,49 +1276,95 @@ def _cleanup_prompt(tg, uid, state, incoming_mid=None):
     state.pop("destination_prompt_id", None)
 
 
-def _send_quality_prompt(tg, uid, state):
-    payload = {"chat_id": int(uid), "text": "Select Starting Quality (480p, 720p, 1080p, or 4K). 4K is the final quality, so no shift count is needed.", "reply_markup": {"inline_keyboard": [[{"text": "480p", "callback_data": "anime:quality:0"}], [{"text": "720p", "callback_data": "anime:quality:1"}], [{"text": "1080p", "callback_data": "anime:quality:2"}], [{"text": "4K", "callback_data": "anime:quality:3"}], [{"text": "Cancel", "callback_data": "anime:cancel"}]]}}
+_SETUP_PARENTS = {
+    "posts": "animeT_starters", "quality_start": "posts",
+    "quality_mode": "quality_start", "quality_final": "quality_mode",
+    "auto_source_last": "auto_source_first",
+}
+
+
+def _setup_parent(state):
+    step = state.get("step")
+    if step == "auto_source_first":
+        if state.get("quality_mode") == "multiple":
+            return "quality_final"
+        if state.get("quality_mode") == "batch":
+            return "quality_shift" if state.get("quality_start") != 3 else "quality_mode"
+        return "posts"
+    if step == "posts" and not state.get("animeT_process"):
+        return None
+    return _SETUP_PARENTS.get(step)
+
+
+def _back_row(step):
+    return [{"text": "Back", "callback_data": "anime:back:" + step}]
+
+
+def _quality_page(tg, uid, state, text, rows):
+    rows.append(_back_row(state["step"]))
+    payload = {"chat_id": int(uid), "text": text, "reply_markup": {"inline_keyboard": rows}}
+    mid = _anime_process_message_id(state)
+    if mid:
+        return tg("editMessageText", dict(payload, message_id=mid))
     result = tg("sendMessage", payload)
     if result.get("ok"):
-        mid = int((result.get("result") or {}).get("message_id") or 0)
+        mid = (result.get("result") or {}).get("message_id")
         if mid:
             state.setdefault("prompt_ids", []).append(mid)
     return result
 
+
+def _send_quality_prompt(tg, uid, state):
+    return _quality_page(tg, uid, state,
+        "Starting Quality\n\nChoose the first resolution for the saved posts. The highest available quality is 4K.",
+        [[{"text": name, "callback_data": f"anime:quality:{i}"}]
+         for i, name in enumerate(("480p", "720p", "1080p", "4K"))])
+
+
 def _send_quality_mode_prompt(tg, uid, state):
-    """Choose the order in which quality stages are delivered."""
-    result = tg("sendMessage", {
-        "chat_id": int(uid),
-        "text": "Choose quality processing mode:\n\nBatch — send all episodes for the selected quality, then move to the next quality.\nMultiple Qualities — complete every selected quality for one episode before moving to the next episode.",
-        "reply_markup": {"inline_keyboard": [
-            [{"text": "Batch", "callback_data": "anime:quality_mode:batch"}],
-            [{"text": "Multiple Qualities", "callback_data": "anime:quality_mode:multiple"}],
-            [{"text": "Cancel", "callback_data": "anime:cancel"}],
-        ]},
-    })
-    if result.get("ok"):
-        mid = int((result.get("result") or {}).get("message_id") or 0)
-        if mid:
-            state.setdefault("prompt_ids", []).append(mid)
-    return result
+    return _quality_page(tg, uid, state,
+        "Quality Mode\n\nBatch sends all episodes at one quality before moving to the next. "
+        "Multiple Qualities sends every selected quality for each episode.",
+        [[{"text": "Batch", "callback_data": "anime:quality_mode:batch"}],
+         [{"text": "Multiple Qualities", "callback_data": "anime:quality_mode:multiple"}]])
 
 
 def _send_quality_final_prompt(tg, uid, state):
     start = max(0, min(3, int(state.get("quality_start") or 0)))
     labels = ("480p", "720p", "1080p", "4K UHD")
-    rows = [[{"text": labels[index], "callback_data": f"anime:quality_final:{index}"}]
-            for index in range(start, 4)]
-    rows.append([{"text": "Cancel", "callback_data": "anime:cancel"}])
-    result = tg("sendMessage", {
-        "chat_id": int(uid),
-        "text": "Multiple Qualities: select the final quality. Every episode will include all qualities from the starting quality through the selected final quality.",
-        "reply_markup": {"inline_keyboard": rows},
-    })
-    if result.get("ok"):
-        mid = int((result.get("result") or {}).get("message_id") or 0)
-        if mid:
-            state.setdefault("prompt_ids", []).append(mid)
-    return result
+    return _quality_page(tg, uid, state,
+        "Final Quality\n\nChoose the highest resolution to include for each episode, starting at " + labels[start] + ".",
+        [[{"text": labels[i], "callback_data": f"anime:quality_final:{i}"}] for i in range(start, 4)])
+
+
+def _setup_back(tg, uid, state):
+    parent = _setup_parent(state)
+    if not parent or state.get("queue_task_active") or state.get("queue_recovery_pending"):
+        return
+    draft = dict(state, step=parent)
+    if parent in {"posts", "animeT_starters", "quality_start"}:
+        for key in ("quality_mode", "quality_start", "quality_final", "quality_count", "quality_shift"):
+            draft.pop(key, None)
+    if parent == "animeT_starters":
+        draft["animeT_starters_configured"] = False
+        result = _animeT_starters_prompt(tg, uid, draft)
+    elif parent == "posts":
+        count = len(draft.get("posts", []))
+        result = _send_prompt(tg, uid, draft, f"{count} posts saved. Add another post or tap Save Process to continue.",
+                              done=True, done_label="Save Process")
+    elif parent == "auto_source_first":
+        state.pop("auto_source_first_id", None)
+        state.pop("auto_source_chat_id", None)
+        return _anime_auto_prompt_range(tg, uid, state)
+    elif parent == "quality_shift":
+        result = _send_prompt(tg, uid, draft, "Enter the number of posts to send at each quality before switching.")
+    else:
+        result = {"quality_start": _send_quality_prompt, "quality_mode": _send_quality_mode_prompt,
+                  "quality_final": _send_quality_final_prompt}[parent](tg, uid, draft)
+    if result and result.get("ok"):
+        state.clear()
+        state.update(draft)
+        _persist_state(uid, state)
 
 
 def _send_prompt(tg, uid, state, text, done=False, done_cancel=True, done_label="Done"):
@@ -1296,7 +1375,9 @@ def _send_prompt(tg, uid, state, text, done=False, done_cancel=True, done_label=
             rows.append([{"text": str(done_label), "callback_data": "anime:done"}])
             if done_cancel:
                 rows.append([{"text": "Cancel", "callback_data": "anime:cancel"}])
-        payload["reply_markup"] = {"inline_keyboard": rows} if rows else {"inline_keyboard": []}
+        if state.get("step") == "posts" and _setup_parent(state):
+            rows.append(_back_row("posts"))
+        payload["reply_markup"] = {"inline_keyboard": rows}
     else:
         payload["reply_markup"] = {"inline_keyboard": []}
     panel_id = int((state.get("anime_posts_panel_id") or state.get("animeT_panel_id") or 0)) if state.get("step") == "posts" else 0
@@ -1642,29 +1723,47 @@ def _send_post(tg, destination, post, count_value, quality_stage=0):
         return tg(method, payload)
     return {"ok": False, "description": "Unsupported post type or media file_id unavailable."}
 
-_SEND_RATE_LOCK = threading.RLock()
-_SEND_LAST_AT = {}
-_SEND_MIN_INTERVAL = 3.05  # Respect Telegram's 20 messages/minute group guidance.
-
-
 def _wait_destination_send_slot(destination):
-    """Reserve a per-chat send slot without blocking other destinations."""
-    key = str(int(destination or 0))
-    with _SEND_RATE_LOCK:
-        now = time.monotonic()
-        previous = float(_SEND_LAST_AT.get(key) or 0)
-        scheduled = max(now, previous + _SEND_MIN_INTERVAL)
-        _SEND_LAST_AT[key] = scheduled
-    delay = scheduled - now
-    if delay > 0:
-        time.sleep(delay)
+    """An active Telegram deadline is the only reason to delay a ready post."""
+    telegram_limits.gate.wait("bot")
 
 
-def _send_destinations_in_order(tg, destinations, post, count_value, quality_stage=0):
+def _queued_send(tg, uid, state, key, action):
+    """Persist the exact operation, distinguish a 429 from an unknown outcome."""
+    if not state or not state.get("queue_task_active") or not state.get("animeT_task_id"):
+        return action()
+    pending = state.get("pending_send")
+    if pending and (pending["key"] != key or pending.get("retry_at") is None):
+        return {"ok": False, "description": "Delivery unverified. Check the destination before retrying."}
+
+    def checkpoint(deadline):
+        state["pending_send"] = {"key": key, "retry_at": deadline}
+        if not _persist_state(uid, state):
+            raise RuntimeError("Could not save the pending delivery. Check storage before continuing.")
+
+    with telegram_limits.operation(check=getattr(tg, "check_worker", None), checkpoint=checkpoint):
+        telegram_limits.gate.wait("bot", until=(pending or {}).get("retry_at"))
+        checkpoint(None)
+        result = telegram_limits.retry(action)
+        telegram_limits.check_pending()
+    if not isinstance(result, dict):
+        return {"ok": False, "description": "Unverified delivery. Check the destination."}
+    if (result.get("ok") and (result.get("result") or {}).get("message_id")) or (
+            not result.get("ok") and 400 <= int(result.get("error_code") or 0) < 500):
+        # The caller saves the successful message ID and clears this marker in one write.
+        state.pop("pending_send", None)
+    elif result.get("ok"):
+        return {"ok": False, "description": "No message ID returned. Check the destination."}
+    return result
+
+
+def _send_destinations_in_order(tg, destinations, post, count_value, quality_stage=0, *,
+                                uid=None, state=None, part=""):
     """Yield one receipt at a time. The caller must commit it before the next send."""
     for destination in destinations:
         destination_id = int(destination.get("id") or destination.get("chat_id") or 0)
-        result = _send_post_with_retry(tg, destination_id, post, count_value, quality_stage)
+        result = _queued_send(tg, uid, state, f"{destination_id}:{part}:{count_value}:{quality_stage}",
+                              lambda: _send_post_with_retry(tg, destination_id, post, count_value, quality_stage))
         if not isinstance(result, dict) or (result.get("ok") and not (result.get("result") or {}).get("message_id")):
             result = {"ok": False, "description": "Delivery is unverified. Check the destination before retrying."}
         yield destination, destination_id, result
@@ -1675,20 +1774,13 @@ def _send_destinations_in_order(tg, destinations, post, count_value, quality_sta
 def _send_post_with_retry(tg, destination, post, count_value, quality_stage=0):
     """Retry explicit flood-control rejections only, never ambiguous sends."""
     _wait_destination_send_slot(destination)
-    while True:
-        try:
-            telegram_limits.check_pending()
-            result = _send_post(tg, destination, post, count_value, quality_stage)
-        except Exception as exc:
-            result = {"ok": False, "description": f"{type(exc).__name__}: {exc}"}
-        if not isinstance(result, dict):
-            result = {"ok": False, "description": "Telegram returned an invalid response."}
-        if result.get("ok"):
-            return result
-        delay = telegram_limits.rejected(result)
-        if delay is None:
-            return result
-        time.sleep(delay)
+    try:
+        result = telegram_limits.retry(lambda: _send_post(tg, destination, post, count_value, quality_stage))
+    except telegram_limits.OperationCancelled:
+        raise
+    except Exception as exc:
+        return {"ok": False, "description": f"{type(exc).__name__}: {exc}"}
+    return result if isinstance(result, dict) else {"ok": False, "description": "Telegram returned an invalid response."}
 
 
 def _send_multiple_qualities_round(tg, uid, state):
@@ -1723,7 +1815,7 @@ def _send_multiple_qualities_round(tg, uid, state):
                     f"{int(destination.get('id') or destination.get('chat_id') or 0)}:{post_index}:{stage}"
                 )
             ]
-            results = _send_destinations_in_order(tg, pending, post, count_value, stage)
+            results = _send_destinations_in_order(tg, pending, post, count_value, stage, uid=uid, state=state, part=post_index)
             stage_failed = False
             for destination, destination_id, result in results:
                 delivery_key = f"{destination_id}:{post_index}:{stage}"
@@ -1935,7 +2027,7 @@ def _send_round(tg, uid, state):
                 f"{int(destination.get('id') or destination.get('chat_id') or 0)}:{post_index}"
             )
         ]
-        results = _send_destinations_in_order(tg, pending, post, local_count, stage)
+        results = _send_destinations_in_order(tg, pending, post, local_count, stage, uid=uid, state=state, part=post_index)
         post_failed = False
         for destination, destination_id, result in results:
             delivery_key = f"{destination_id}:{post_index}"
@@ -2017,7 +2109,7 @@ def _send_round(tg, uid, state):
     state["round_deliveries"] = {}
     state.pop("delivery_error", None)
     state.pop("delivery_progress", None)
-    if not state.get("range_processing"):
+    if not state.get("range_processing") and not state.get("queue_task_active"):
         tg("sendMessage", {
             "chat_id": uid,
             "text": f"Anime round {round_number:,} complete.\n" + ("\n".join(report) if report else "All posts were already delivered."),
@@ -2050,7 +2142,12 @@ def _send_round(tg, uid, state):
         # This closes the crash window between a round commit and cursor advancement.
         state["range_delivery_cursor"] = max(0, int(state.get("range_delivery_cursor") or 0)) + 1
         state["step"] = "range_processing"
-        _persist_state(uid, state)
+        if not _persist_state(uid, state):
+            state.update(step="paused_delivery", range_processing=False)
+            state["range_delivery_cursor"] -= 1
+            state["round_deliveries"] = delivered
+            _anime_process_panel_edit(tg, uid, state, "Progress could not be saved. Retry to confirm the completed round.",
+                                      {"inline_keyboard": [[{"text": "Retry", "callback_data": "anime:range_retry"}]]})
         return
     if state.get("queue_task_active") and not shift and _anime_queue_task_finished(tg, uid, state):
         return
@@ -2064,7 +2161,7 @@ def _send_round(tg, uid, state):
     _ask_link(tg, uid, state)
 
 def _anime_auto_prompt_range(tg, uid, state, notice=None):
-    state["step"] = "auto_source_first"
+    state["step"] = "auto_source_last" if notice and state.get("auto_source_first_id") else "auto_source_first"
     state["auto_generated_links"] = True
     _persist_state(uid, state)
     text = notice or (
@@ -2078,6 +2175,8 @@ def _anime_auto_prompt_range(tg, uid, state, notice=None):
         [{"text": "Manual Link Entry", "callback_data": "anime:auto:manual"}],
         [{"text": "Cancel", "callback_data": "anime:cancel"}],
     ]}
+    if not state.get("queue_task_active"):
+        markup["inline_keyboard"].append(_back_row(state["step"]))
     if state.get("animeT_process") or state.get("queue_task_active"):
         result = _anime_process_panel_edit(tg, uid, state, text, markup)
         if result:
@@ -2670,11 +2769,13 @@ def _anime_range_delivery_worker(tg, uid, state, complete_episodes, resume=False
         # Cursor was advanced atomically with the completed round counters in _send_round.
         resume=False
     state["range_processing"]=False
-    state["step"]="range_complete"
     state["range_delivery_cursor"]=len(episodes)
-    _persist_state(uid,state)
     report,_,_,_= _anime_range_report_text(state)
-    report += "\n\nDelivery complete. Delivered all " + str(len(episodes)) + " rounds."
+    report += "\n\n✨ Delivery complete. Delivered all " + str(len(episodes)) + " rounds."
+    if state.get("queue_task_active") and _anime_process_message_id(state):
+        return _finish_report(tg, uid, state, report)
+    state["step"] = "range_complete"
+    _persist_state(uid, state)
     panel_id=int(state.get("range_panel_id") or 0)
     if panel_id:
         tg("editMessageText",{"chat_id":uid,"message_id":panel_id,"text":report,
@@ -3235,7 +3336,7 @@ def _bulk_process(tg, uid, state):
                 if not deliveries.get(delivery_key):
                     pending.append(destination)
                     delivery_keys[destination_id] = delivery_key
-            results = _send_destinations_in_order(tg, pending, post, count_value, quality_stage)
+            results = _send_destinations_in_order(tg, pending, post, count_value, quality_stage, uid=uid, state=state, part=f"{episode}:{post_index}")
             post_failed = False
             for destination, destination_id, result in results:
                 delivery_key = delivery_keys[destination_id]
@@ -3338,7 +3439,7 @@ def _bulk_process_without_links(tg, uid, state):
             if not deliveries.get(key):
                 pending.append(destination)
                 keys[destination_id] = key
-        results = _send_destinations_in_order(tg, pending, post, post_index + 1, 0)
+        results = _send_destinations_in_order(tg, pending, post, post_index + 1, 0, uid=uid, state=state, part=post_index)
         failed = False
         for destination, destination_id, result in results:
             key = keys[destination_id]
@@ -3667,11 +3768,23 @@ def handle_callback(cq, tg, is_admin, admin_ids):
             expected = int(state.get("reconnect_panel_id") or expected)
         if state.get("animeT_process") and expected and mid and mid != expected:
             return True
-        if data == "animeT:queue:continue" and state.get("queue_recovery_pending"):
+        if data.startswith("anime:back:"):
+            if data == "anime:back:" + str(state.get("step")):
+                _setup_back(tg, uid, state)
+            return True
+        if data in {"animeT:queue:continue", "animeT:queue:missing"} and state.get("queue_recovery_pending"):
+            pending = state.get("pending_send")
+            review = bool(pending and pending.get("retry_at") is None)
+            if review != (data == "animeT:queue:missing"):
+                return True
+            if review:
+                state.pop("pending_send")
             state.pop("queue_recovery_pending", None)
             if not _persist_state(uid, state):
                 tg("sendMessage", {"chat_id": uid, "text": "Could not save the recovery choice. The /anime queue remains unchanged; retry after checking MongoDB."})
                 state["queue_recovery_pending"] = True
+                if review:
+                    state["pending_send"] = pending
                 return True
             if state.get("queue_recovery_blocked"):
                 _anime_queue_offer_recovery(
@@ -3847,6 +3960,10 @@ def handle_callback(cq, tg, is_admin, admin_ids):
                              args=(tg, uid, state, first, last, chat_id, exact, None),
                              daemon=True, name=f"anime-rescan-{uid}").start()
             return True
+        if (data in {"anime:bulk_retry", "anime:retry", "anime:range_retry"} and state.get("pending_send")
+                and state["step"] in {"bulk_paused", "paused_delivery"}):
+            _ANIME_QUEUE_RUNNING.discard(uid)
+            return _anime_queue_offer_recovery(tg, uid, state, "Resume the saved delivery from its last checkpoint.")
         if data == "anime:bulk_retry" and state.get("step") == "bulk_paused":
             state["step"] = "bulk_processing"
             _persist_state(uid, state)
@@ -4120,6 +4237,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             prior_state = state
             if queue_mode:
                 if prior_state and prior_state.get("queue_recovery_pending"):
+                    tg("sendMessage", {"chat_id": uid, "text": "Use the recovery controls on the saved Anime task to continue."})
                     _delete(tg, cid, mid)
                     return True
                 recovered_count = _anime_queue_count(uid)
@@ -4235,9 +4353,12 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 state["destination_id"] = int(checked_destinations[0]["id"])
             _persist_state(uid, state)
             return True
-        if not state:
-            return False
         if str(chat.get("type") or "") != "private" or uid not in admin_ids or not is_admin(uid):
+            return False
+        if not state:
+            if command == "/cancel" and not msg.get("superseding_workflow") and _anime_queue_count(uid):
+                _anime_queue_delete_starters(tg, uid)
+                return _anime_queue_clear(uid)
             return False
         if command == "/cancel":
             if msg.get("superseding_workflow"):

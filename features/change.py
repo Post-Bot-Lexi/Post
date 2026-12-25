@@ -1,5 +1,7 @@
 """Combined caption + cover workflow started with /change."""
-from core import delivery_pin
+from core import delivery_pin, media_reuse
+from functools import lru_cache
+from io import BytesIO
 import html
 from features import destination_picker as _destination_picker
 import os
@@ -403,7 +405,41 @@ def _complete_change_task_report(tg, uid, state, text):
     return result
 
 
+_PARENTS = {
+    "quality_mode": "caption",
+    "batch_start": "quality_mode", "quality_start": "quality_mode",
+    "batch_final": "batch_start", "quality_final": "quality_start",
+    "mode": "destination",
+}
+_CAPTION_PROMPT = ("Send a new caption or type None to keep the original. Use {count} for numbering, "
+                   "{quality} for resolution or {qualityd} for a label such as 480p [SD].")
+
+
+def _back(tg, uid, state):
+    parent = _PARENTS[state["step"]]
+    draft = dict(state, step=parent)
+    if parent == "caption":
+        for field in ("caption", "entities", "cover_id", "cover_is_photo", "quality_shift", "quality_count",
+                      "multiple_quality", "quality_start", "quality_final"):
+            draft.pop(field, None)
+        result = _prompt(tg, uid, draft, _CAPTION_PROMPT)
+    elif parent == "destination":
+        result = _destination_prompt(tg, uid, draft, "Select the destination chats, then tap Confirm to continue.")
+    else:
+        render = {"quality_mode": _quality_mode_prompt, "batch_start": _batch_start_prompt,
+                  "quality_start": _quality_start_prompt}
+        result = render[parent](tg, uid, draft)
+    if result and result.get("ok"):
+        state.clear()
+        state.update(draft)
+
+
 def _prompt(tg, uid, state, text, reply_markup=None):
+    step = state.get("step")
+    if step in _PARENTS and (reply_markup or {}).get("inline_keyboard"):
+        rows = list(reply_markup["inline_keyboard"])
+        rows.append([{"text": "Back", "callback_data": "change:back:" + step}])
+        reply_markup = {"inline_keyboard": rows}
     raw = str(text or "")
     if state.get("task_number") and state.get("step") == "cover":
         raw = f"Task {state['task_number']} of 100\n" + raw
@@ -619,6 +655,51 @@ def _download_cover(token, file_id, path):
         for chunk in response.iter_content(262144):
             if chunk:
                 out.write(chunk)
+
+
+@lru_cache(maxsize=12)
+def _thumbnail(token, cover_id):
+    # A custom thumbnail must be attached as bytes. Keep only the small JPEG.
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, "cover")
+        _download_cover(token, cover_id, path)
+        with Image.open(path) as im, BytesIO() as out:
+            im.thumbnail((320, 320), Image.Resampling.LANCZOS)
+            im.convert("RGB").save(out, "JPEG", quality=90, optimize=True)
+            return out.getvalue()
+
+
+def _send_video(token, data, document=None, send=None):
+    """Reuse native videos directly. Convert a document once, without transcoding."""
+    url = API.format(token) + "/sendVideo"
+    def deliver(**options):
+        def request():
+            return _telegram_http_post(url, **options).json()
+        return send(request) if send is not None else request()
+
+    if not document:
+        return deliver(data=data, timeout=180)
+    fid = document["file_id"]
+    with media_reuse.conversion(token, "video", document.get("file_unique_id") or fid) as (cached, confirm):
+        telegram_limits.check_pending()
+        if cached:
+            return deliver(data=dict(data, video=cached), timeout=180)
+        with tempfile.TemporaryDirectory(prefix="change-video-") as td:
+            path = os.path.join(td, "video")
+            _download_cover(token, fid, path)
+            name = os.path.basename(str(document.get("file_name") or "video.mp4"))
+            mime = document.get("mime_type") or "video/mp4"
+            with open(path, "rb") as stream:
+                response = deliver(data={k: v for k, v in data.items() if k != "video"},
+                                   files={"video": (name, stream, mime)}, timeout=300)
+        if response.get("ok"):
+            confirm(((response.get("result") or {}).get("video") or {}).get("file_id"))
+        return response
+
+
+def _photo_id(tg, uid, cover):
+    from features.auto import _photo_cover
+    return _photo_cover(tg, uid, {}, cover)
 
 
 def _bot_admin_check(tg, chat_id, require_post=False):
@@ -904,15 +985,14 @@ def _telegram_with_retry(call, *args, **kwargs):
     """Honor Telegram flood waits exactly; keep other transient retries bounded."""
     attempt = 0
     while True:
-        result = call(*args, **kwargs)
+        result = telegram_limits.retry(lambda: call(*args, **kwargs), check=_check_process_cancelled)
         if result.get("ok") or not _telegram_retryable(result):
             return result
-        parameters = result.get("parameters") or {}
-        is_flood_wait = int(result.get("error_code") or 0) == 429 or parameters.get("retry_after") is not None
-        if not is_flood_wait and (attempt >= 3 or (args and str(args[0]).startswith(("send", "forward", "copy")))):
+        if attempt >= 3 or (args and str(args[0]).startswith(("send", "forward", "copy"))):
             return result
         time.sleep(_telegram_retry_delay(result, attempt))
-        attempt += int(not is_flood_wait)
+        attempt += 1
+
 
 class _ChangeReceipt:
     """Checkpoint non-idempotent sends separately from subsequent caption edits."""
@@ -1055,7 +1135,7 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
                 "cover": cover_id,
                 "caption": str(poster_caption or "")[:1024],
             }
-            if source_message.get("_auto_caption_above"):
+            if source_message.get("_auto_caption_above") or source_message.get("show_caption_above_media"):
                 upload["show_caption_above_media"] = "true"
             if poster_entities:
                 upload["caption_entities"] = json.dumps(poster_entities, ensure_ascii=False)
@@ -1063,42 +1143,8 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
             if isinstance(markup, dict) and markup.get("inline_keyboard"):
                 upload["reply_markup"] = json.dumps(markup, ensure_ascii=False)
 
-            if document_is_video:
-                # Telegram won't let a document file_id be resent as a video.
-                # Re-upload small documents as videos so the cover is applied.
-                # The hosted Bot API cannot download files over its getFile limit;
-                # report that limitation cleanly instead of crashing /change.
-                safe_name = os.path.basename(str(document.get("file_name") or "video.mp4"))
-                if safe_name in {"", ".", ".."}:
-                    safe_name = "video.mp4"
-                mime_type = str(document.get("mime_type") or "video/mp4")
-                with tempfile.TemporaryDirectory(prefix="change-document-video-") as td:
-                    source_path = os.path.join(td, safe_name)
-                    try:
-                        _download_cover(token, document.get("file_id"), source_path)
-                    except Exception as exc:
-                        description = str(exc)
-                        if "file is too big" in description.lower():
-                            errors.append(
-                                "Source message {} cover: Telegram Bot API cannot download this document "
-                                "(over the hosted 20 MB download limit). Send it as a Video, or use a "
-                                "local Bot API server for large document uploads.".format(source_mid)
-                            )
-                        else:
-                            errors.append("Source message {} cover download: {}".format(source_mid, description[:120]))
-                        skipped += 1
-                        break
-                    with open(source_path, "rb") as source_file:
-                        sent = receipt.send(source_mid, lambda: _telegram_http_post(
-                            API.format(token) + "/sendVideo",
-                            data={key: value for key, value in upload.items() if key != "video"},
-                            files={"video": (safe_name, source_file, mime_type)},
-                            timeout=300,
-                        ).json())
-            else:
-                # Existing Telegram video file_ids can be reused directly.
-                sent = receipt.send(source_mid, lambda: _telegram_http_post(
-                    API.format(token) + "/sendVideo", data=upload, timeout=180).json())
+            sent = _send_video(token, upload, document if document_is_video else None,
+                               send=lambda action: receipt.send(source_mid, action))
 
             if sent and sent.get("ok"):
                 replacement_mid = int((sent.get("result") or {}).get("message_id") or 0)
@@ -1663,6 +1709,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _delete(tg, cid, mid)
                 return True
             if command == "/change" and (_STATES.get(uid) or {}).get("queue_recovery_pending"):
+                tg("sendMessage", {"chat_id": uid, "text": "Use the recovery controls on the saved Change task to continue."})
                 _delete(tg, cid, mid)
                 return True
             if command == "/change" and _queue_collection() is None:
@@ -1719,9 +1766,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 "queue_mode": command == "/change",
             }
             _STATES[uid] = state
-            prompt = "<i>Send the new caption. Variables: {count} for numbering, {quality} for quality, {qualityd} for quality with labels like 480p [SD]. Then choose a video cover and One by One or Range. Use /cancel to stop.</i>"
-            # Send plain text here: the old hand-counted entity offsets overlapped,
-            # which can make Telegram reject the entire /change prompt.
+            prompt = "<i>" + _CAPTION_PROMPT + "</i>"
             result = tg("sendMessage", {"chat_id": uid, "text": prompt, "parse_mode": "HTML", "_bypass_active_panel_router": True})
             if result.get("ok"):
                 p_mid = int((result.get("result") or {}).get("message_id") or 0)
@@ -1745,6 +1790,9 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _STATES.pop(uid, None)
             return True
         if not state:
+            # A restart may leave a durable queue without a conversation.
+            if command == "/cancel" and _queue_count(uid):
+                return _queue_clear(uid)
             return False
         if command == "/cancel" or text.lower() == "cancel":
             queue_cleared = not (state.get("queue_mode") or state.get("change_task_id")
@@ -1848,6 +1896,10 @@ def handle_message(msg, tg, is_admin, admin_ids):
             fresh["task_number"] = queue_count + 1
             return handle_message(msg, tg, is_admin, admin_ids)
 
+        if text.lower() == "back" and state["step"] in _PARENTS and state["step"] != "mode":
+            _back(tg, uid, state)
+            _delete(tg, cid, mid)
+            return True
         if state["step"] == "quality_mode":
             choice = text.strip().lower()
             if choice in {"cancel", "back"}:
@@ -2357,6 +2409,14 @@ def handle_message(msg, tg, is_admin, admin_ids):
             if not token:
                 _prompt(tg, uid, state, "⚠️ BOT_TOKEN is missing; the message range cannot be copied. Your source message is kept; resend the LAST message after fixing the bot token.")
                 return True
+            if state.get("cover_id") and state.get("cover_is_photo") is False:
+                try:
+                    state["cover_id"] = _photo_id(tg, uid, state["cover_id"])
+                    state["cover_is_photo"] = True
+                except Exception:
+                    state["change_task_failed"] = True
+                    _progress_prompt(tg, uid, state, "Could not prepare the selected cover. Check the image before retrying.")
+                    return True
             _cleanup(tg, uid, state, mid)
             if state.get("multiple_quality"):
                 try:
@@ -2596,49 +2656,10 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 payload["caption_entities"] = json.dumps(entities, ensure_ascii=False)
             if kind == "video" or (job.get("delivery_mode") == "video" and is_video_file):
                 payload["video"] = fid
-                # Reusing a document file_id as a video is not accepted by every
-                # Telegram file path. If Telegram rejects it, download that source
-                # temporarily and upload it as a video. No permanent file storage.
-                if job.get("cover_id") and job.get("cover_is_photo"):
-                    payload["cover"] = job["cover_id"]
-                if job.get("cover_id") and not job.get("cover_is_photo"):
-                    with tempfile.TemporaryDirectory(prefix="change-video-") as td:
-                        cover_raw = os.path.join(td, "cover-input")
-                        cover_jpg = os.path.join(td, "cover.jpg")
-                        _download_cover(token, job["cover_id"], cover_raw)
-                        with Image.open(cover_raw) as im:
-                            im.seek(0)
-                            im.convert("RGB").save(cover_jpg, "JPEG", quality=95, subsampling=0, optimize=True)
-                        with open(cover_jpg, "rb") as cover_file:
-                            response = _telegram_http_post(
-                                API.format(token) + "/sendVideo",
-                                data=payload,
-                                files={"cover": ("cover.jpg", cover_file, "image/jpeg")},
-                                timeout=180,
-                            )
-                        result = response.json()
-                        if not result.get("ok") and kind == "document":
-                            _download_cover(token, fid, os.path.join(td, "source-video"))
-                            source_path = os.path.join(td, "source-video")
-                            with open(source_path, "rb") as source_file, open(cover_jpg, "rb") as cover_file:
-                                result = _telegram_http_post(API.format(token) + "/sendVideo",
-                                    data={k:v for k,v in payload.items() if k != "video"},
-                                    files={"video": (name or "video.mp4", source_file, mime or "video/mp4"),
-                                           "cover": ("cover.jpg", cover_file, "image/jpeg")}, timeout=300).json()
-                else:
-                    result = _telegram_http_post(API.format(token) + "/sendVideo", data=payload, timeout=180).json()
-                    if not result.get("ok") and kind == "document":
-                        with tempfile.TemporaryDirectory(prefix="change-video-") as td:
-                            safe_name = os.path.basename(str(name or "source-video")).replace("/", "_").replace("\\", "_")
-                            if safe_name in {"", ".", ".."}:
-                                safe_name = "source-video"
-                            source_path = os.path.join(td, safe_name)
-                            _download_cover(token, fid, source_path)
-                            with open(source_path, "rb") as source_file:
-                                result = _telegram_http_post(API.format(token) + "/sendVideo",
-                                    data={k:v for k,v in payload.items() if k != "video"},
-                                    files={"video": (name or "video.mp4", source_file, mime or "video/mp4")},
-                                    timeout=300).json()
+                if job.get("cover_id"):
+                    payload["cover"] = (job["cover_id"] if job.get("cover_is_photo") else
+                                        _photo_id(tg, uid, job["cover_id"]))
+                result = _send_video(token, payload, msg.get("document") if kind == "document" else None)
             elif kind == "photo":
                 payload["photo"] = fid
                 result = _telegram_http_post(API.format(token) + "/sendPhoto", data=payload, timeout=180).json()
@@ -2652,16 +2673,10 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 payload["voice"] = fid
                 result = _telegram_http_post(API.format(token) + "/sendVoice", data=payload, timeout=180).json()
             elif job.get("cover_id"):
-                with tempfile.TemporaryDirectory(prefix="change-") as td:
-                    raw = os.path.join(td, "cover-input")
-                    jpg = os.path.join(td, "cover.jpg")
-                    _download_cover(token, job["cover_id"], raw)
-                    with Image.open(raw) as im:
-                        im.thumbnail((320, 320), Image.Resampling.LANCZOS)
-                        im.convert("RGB").save(jpg, "JPEG", quality=90, optimize=True)
-                    with open(jpg, "rb") as thumb:
-                        result = _telegram_http_post(API.format(token) + "/sendDocument", data={**payload, "document": fid},
-                            files={"thumbnail": ("cover.jpg", thumb, "image/jpeg")}, timeout=180).json()
+                with BytesIO(_thumbnail(token, job["cover_id"])) as thumb:
+                    result = _telegram_http_post(API.format(token) + "/sendDocument",
+                        data={**payload, "document": fid},
+                        files={"thumbnail": ("cover.jpg", thumb, "image/jpeg")}, timeout=180).json()
             else:
                 payload["document"] = fid
                 result = _telegram_http_post(API.format(token) + "/sendDocument", data=payload, timeout=180).json()
@@ -2705,6 +2720,11 @@ def handle_callback(cq, tg, is_admin, admin_ids):
         state = _STATES.get(uid)
         callback_mid = int(message.get("message_id") or 0)
         if not state or callback_mid != int(state.get("progress_message_id") or 0):
+            return True
+        if data.startswith("change:back:"):
+            step = state.get("step")
+            if step in _PARENTS and data == "change:back:" + step and not state.get("queue_recovery_pending"):
+                _back(tg, uid, state)
             return True
         if data == "change:queue:continue" and state.get("queue_recovery_pending"):
             if state.get("queue_recovery_blocked"):

@@ -142,8 +142,10 @@ def _copy_one(tg, uid, source_mid, destination_id, source_markup, cancel_event):
             result = telegram_limits.call(tg, "copyMessage", payload, cancel_event=cancel_event)
     except telegram_limits.OperationCancelled:
         return "cancelled", "Cancelled during Telegram flood wait."
-    if result.get("ok"):
+    if result.get("ok") and (result.get("result") or {}).get("message_id"):
         return "ok", ""
+    if not 400 <= int(result.get("error_code") or 0) < 500:
+        return "review", "Telegram did not confirm delivery."
     return "failed", str(result.get("description") or "Telegram copy failed")[:240]
 
 
@@ -156,24 +158,35 @@ def _cancel(state):
 
 
 def _checkpoint(uid, state, progress):
-    """Store the interrupted recipient only on a confirmed rejection."""
+    """Claim each recipient before sending. Only confirmed offsets and 429s are replayable."""
     def transition(deadline):
         if _PENDING is None:
             return
         with _LOCK:
             if state["cancel_event"].is_set() or _STATES.get(uid) is not state:
                 raise telegram_limits.OperationCancelled()
+            key = state.get("checkpoint")
             if deadline is None:
-                claimed = _PENDING.update_one(dict(state["checkpoint"], waiting=True),
-                                              {"$set": {"waiting": False}})
-                if not claimed.matched_count:
+                result = _PENDING.update_one(dict(key, waiting=True), {"$set": {"waiting": False}})
+                if not result.matched_count:
                     raise telegram_limits.OperationCancelled()
                 return
-            key = {"_id": uid, "source_mid": progress["source_mid"], "retry_at": deadline}
-            row = dict(progress, **key, waiting=True, panel_message_id=state.get("panel_message_id"),
-                       bot_messages=state.get("bot_messages", []))
-            _PENDING.replace_one({"_id": uid}, row, upsert=True)
-            state["checkpoint"] = key
+
+            offset = progress.get("offset", 0)
+            next_key = {"_id": uid, "source_mid": progress["source_mid"], "retry_at": deadline, "offset": offset}
+            if key is None:
+                row = dict(progress, **next_key, waiting=True, panel_message_id=state.get("panel_message_id"),
+                           bot_messages=state.get("bot_messages", []))
+                _PENDING.replace_one({"_id": uid}, row, upsert=True)
+            else:
+                fields = dict(offset=offset, delivered=progress["delivered"], waiting=True, retry_at=deadline)
+                if len(progress["failed"]) != state.get("saved_failures", 0):
+                    fields["failed"] = progress["failed"]
+                result = _PENDING.update_one(dict(key, waiting=False), {"$set": fields})
+                if not result.matched_count:
+                    raise telegram_limits.OperationCancelled()
+            state["saved_failures"] = len(progress.get("failed", []))
+            state["checkpoint"] = next_key
     return transition
 
 
@@ -183,7 +196,7 @@ def recover_pending(tg, is_admin, admin_ids, collection):
     for uid in admin_ids:
         if not is_admin(uid):
             continue
-        row = collection.find_one({"_id": uid, "waiting": True})
+        row = collection.find_one({"_id": uid})
         if not row:
             continue
         with _LOCK:
@@ -191,8 +204,14 @@ def recover_pending(tg, is_admin, admin_ids, collection):
                 continue
             state = {"step": "sending", "cancel_event": threading.Event(),
                      "bot_messages": row["bot_messages"], "panel_message_id": row["panel_message_id"],
-                     "checkpoint": {k: row[k] for k in ("_id", "source_mid", "retry_at")}}
+                     "checkpoint": {k: row[k] for k in ("_id", "source_mid", "retry_at", "offset")}}
             _STATES[uid] = state
+            if not row["waiting"]:
+                state["step"] = "review"
+                destination = row["destinations"][row["offset"]]
+                _panel(tg, uid, state, f"Delivery to {destination} is unconfirmed. Check that chat before retrying. "
+                       f"Use /cancel to discard this queue. Confirmed deliveries: {row['delivered']}.")
+                continue
             _start(tg, uid, state, row["source_mid"], row["destinations"], row["markup"], row)
 
 
@@ -215,39 +234,60 @@ def _run_delivery(tg, uid, state, source_mid, destinations, source_markup, saved
         try:
             with telegram_limits.cancellable(cancel_event):
                 telegram_limits.gate.wait("bot", until=saved["retry_at"])
-                checkpoint(None)
         except telegram_limits.OperationCancelled:
             return
     else:
         _panel(tg, uid, state, f"Sending one exact copy to each of {total} selected chats.\nDelivered: 0/{total}.", [
             [{"text": _small_caps("Cancel"), "callback_data": "allpromo:cancel"}]
         ])
+        try:
+            checkpoint(0)
+        except telegram_limits.OperationCancelled:
+            return
     for offset in range(progress["offset"], total):
         index = offset + 1
         destination_id = destinations[offset]
         if cancel_event.is_set():
             break
-        progress.update(offset=offset, delivered=delivered)
         try:
-            with telegram_limits.operation(checkpoint=checkpoint):
-                status, error = _copy_one(tg, uid, source_mid, destination_id, source_markup, cancel_event)
+            with telegram_limits.cancellable(cancel_event):
+                telegram_limits.gate.wait("bot")
+                checkpoint(None)
+                with telegram_limits.operation(checkpoint=checkpoint):
+                    status, error = _copy_one(tg, uid, source_mid, destination_id, source_markup, cancel_event)
+        except telegram_limits.OperationCancelled:
+            if not cancel_event.is_set():
+                return
+            break
         except Exception as exc:
-            status, error = "failed", "{}: {}".format(type(exc).__name__, exc)[:240]
+            status, error = "review", type(exc).__name__
+        if status == "review":
+            state["step"] = "review"
+            _panel(tg, uid, state, f"Delivery to {destination_id} paused. {error} "
+                   "Check this chat before retrying. Use /cancel to discard the queue.")
+            return
         if status == "cancelled":
+            if not cancel_event.is_set():
+                return
             break
         if status == "ok":
             delivered += 1
         elif status == "failed":
             failed.append((destination_id, error))
-        if index % 20 == 0 or index == total:
+        progress.update(offset=index, delivered=delivered)
+        try:
+            checkpoint(0)
+        except telegram_limits.OperationCancelled:
+            if not cancel_event.is_set():
+                return
+            break
+        if index % 20 == 0 and index < total:
             _panel(tg, uid, state, "Sending one exact copy to each selected chat.\nProcessed: {}/{}\nDelivered: {}\nFailed: {}.".format(
                 index, total, delivered, len(failed)
             ), [[{"text": _small_caps("Cancel"), "callback_data": "allpromo:cancel"}]])
     with _LOCK:
         if _STATES.get(int(uid)) is not state:
             return
-        if state.get("checkpoint") and _PENDING is not None:
-            _PENDING.delete_one(state.pop("checkpoint"))
     cancelled = cancel_event.is_set()
     report = "Delivery cancelled.\n" if cancelled else "Delivery complete.\n"
     report += "Selected chats: {}\nDelivered: {}\nFailed: {}".format(total, delivered, len(failed))
@@ -263,6 +303,15 @@ def _run_delivery(tg, uid, state, source_mid, destinations, source_markup, saved
         if _STATES.get(int(uid)) is state:
             state["step"] = "finished"
     _panel(tg, uid, state, "Review the delivery totals and any failed chats in the report below.", [[{"text": _small_caps("Close"), "callback_data": "allpromo:close"}]])
+    # Retain the offset through the final panel edit. Never replay a text send
+    # whose acknowledgement may have been lost.
+    with _LOCK:
+        if _STATES.get(uid) is not state:
+            return
+        if state.get("checkpoint") and _PENDING is not None:
+            removed = _PENDING.delete_one(state.pop("checkpoint"))
+            if not removed.deleted_count and not cancelled:
+                return
     _prompt(tg, uid, state, ("✨ " if not failed and not cancelled else "") + report)
     # Keep the original message if any destination failed or the job was cancelled,
     # so the admin can safely inspect it and manually retry only the failed targets.
@@ -363,6 +412,9 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return True
 
         if not state:
+            if (command == "/cancel" and not msg.get("superseding_workflow") and _PENDING is not None
+                    and _is_private(msg) and _is_admin(uid, is_admin, admin_ids)):
+                _PENDING.delete_one({"_id": uid})
             return False
         if command == "/cancel":
             _cancel(state)
@@ -415,7 +467,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     tg("deleteMessage", {"chat_id": cid, "message_id": mid})
                 except Exception:
                     pass
-            _prompt(tg, uid, state, "Chat IDs saved: {} unique destination(s). Now send the single message to copy to every selected chat.".format(len(destinations)))
+            _prompt(tg, uid, state, "✨ Saved {} unique destination(s). Send the message to copy to each chat.".format(len(destinations)))
             return True
         if state.get("step") == "message":
             if mid <= 0:

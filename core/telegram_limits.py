@@ -62,11 +62,16 @@ def rejected(data, status=0, headers=None):
 
 def call(tg, method, payload, *, check=None, cancel_event=None):
     """Handle explicit rejections from adapters that return Bot API dictionaries."""
+    return retry(lambda: tg(method, payload), check=check, cancel_event=cancel_event)
+
+
+def retry(action, *, check=None, cancel_event=None):
+    """Retry an identical operation only when Telegram explicitly rejected it."""
     while True:
         check_pending()
         if check:
             check()
-        result = tg(method, payload)
+        result = action()
         if not isinstance(result, dict) or result.get("ok"):
             return result
         delay = rejected(result)
@@ -82,6 +87,8 @@ def call(tg, method, payload, *, check=None, cancel_event=None):
         elif cancel_event.wait(remaining):
             raise OperationCancelled()
         check_pending()
+        if check:
+            check()
         if checkpoint:
             checkpoint(None)
 

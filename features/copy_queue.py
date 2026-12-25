@@ -7,6 +7,7 @@ from features import change
 
 _ITEMS = None
 _PREFERENCES = None
+RESUMABLE = {"waiting", "ready", "reporting"}
 
 
 def _items():
@@ -29,8 +30,13 @@ def clear(uid):
 
 
 def _edit(tg, uid, mid, text, rows=None):
-    return tg("editMessageText", {"chat_id": uid, "message_id": mid, "text": text[:3900],
-                                  "reply_markup": {"inline_keyboard": rows or []}})
+    response = telegram_limits.call(tg, "editMessageText", {
+        "chat_id": uid, "message_id": mid, "text": text[:3900],
+        "reply_markup": {"inline_keyboard": rows or []},
+    })
+    if not response.get("ok") and "message is not modified" in str(response.get("description", "")).lower():
+        return {"ok": True, "result": {"message_id": mid}}
+    return response
 
 
 def choices(token):
@@ -103,7 +109,7 @@ def start(tg, uid, state, send_range, *, recovering=False):
     except Exception:
         return _edit(tg, uid, state["progress_message_id"], "Storage unavailable. Reopen /copy_messages.")
     if (not saved or saved[-1]["_id"] != state.get("token")
-            or saved[0]["status"] != ("waiting" if recovering else "queued")
+            or saved[0]["status"] not in (RESUMABLE if recovering else {"queued"})
             or any(t["status"] != "queued" for t in saved[1:])):
         return
     event = threading.Event()
@@ -125,29 +131,67 @@ def _checkpoint(key, cursor):
     return transition
 
 
+def _transition(key, before, after, **fields):
+    if not _items().update_one(dict(key, status=before), {"$set": dict(fields, status=after)}).matched_count:
+        raise telegram_limits.OperationCancelled()
+
+
+def _transport(tg, key, cursor, event):
+    """Only an in-flight copy is unsafe to replay. Persist each confirmed offset."""
+    def request(method, payload):
+        if method != "copyMessage":
+            return tg(method, payload)
+        with telegram_limits.cancellable(event):
+            telegram_limits.gate.wait("bot")
+            _transition(key, "ready", "running", cursor=cursor)
+            with telegram_limits.operation(checkpoint=_checkpoint(key, cursor)):
+                response = telegram_limits.call(tg, method, payload, cancel_event=event)
+            if response.get("ok") and (response.get("result") or {}).get("message_id"):
+                confirmed = dict(cursor, offset=cursor["offset"] + 1, copied=cursor["copied"] + 1)
+                confirmed.pop("prepared", None)
+                _transition(key, "running", "ready", cursor=confirmed)
+            else:
+                from features.forward import _is_missing_source_error
+                if _is_missing_source_error(response.get("description")):
+                    skipped = dict(cursor, offset=cursor["offset"] + 1)
+                    skipped.pop("prepared", None)
+                    _transition(key, "running", "ready", cursor=skipped)
+            return response
+    return request
+
+
 def _run(tg, uid, state, saved, event, send_range):
     try:
         for task in saved:
             if event.is_set():
                 return
             key = {"uid": uid, "_id": task["_id"]}
-            recovering = task["status"] == "waiting"
+            recovering = task["status"] in RESUMABLE
             if recovering:
                 with telegram_limits.cancellable(event):
                     telegram_limits.gate.wait("bot", until=task.get("retry_at"))
-            if not _items().update_one(dict(key, status=task["status"]), {"$set": {"status": "running"}}).matched_count:
-                return
+            # A stale startup snapshot cannot reclaim a task after another worker advances it.
+            owner = secrets.token_hex(12)
+            status = "reporting" if task["status"] == "reporting" else "ready"
+            _transition(dict(key, worker=task.get("worker")), task["status"], status,
+                        worker=owner, retry_at=None)
+            key["worker"] = owner
             mid = task["mid"]
             title = f"COPY MESSAGES · TASK {task['sequence']}"
-            if not recovering and not _edit(tg, uid, mid, f"{title}\nCopying {task['count']} message(s)…").get("ok"):
-                _items().update_one(key, {"$set": {"status": "queued"}})
-                return
+            if not recovering:
+                with telegram_limits.cancellable(event):
+                    result = _edit(tg, uid, mid, f"{title}\nCopying {task['count']} message(s)…")
+                if not result.get("ok"):
+                    _transition(key, "ready", "queued")
+                    return
             cursor = task.get("cursor") or {}
             report = list(cursor.get("report", []))
             failed = False
             unavailable = cursor.get("unavailable", 0)
             direct = isinstance(task["first"], list)
             for index, target in enumerate(task["destinations"]):
+                if status == "reporting":
+                    break
                 if index < cursor.get("destination", 0):
                     continue
                 if event.is_set():
@@ -155,10 +199,11 @@ def _run(tg, uid, state, saved, event, send_range):
                 offset = cursor.get("offset", 0)
                 base = cursor.get("copied", 0)
                 cursor.update(destination=index, base=base, report=report, unavailable=unavailable)
-                with telegram_limits.cancellable(event), telegram_limits.operation(checkpoint=_checkpoint(key, cursor)):
-                    count, records = send_range(tg, task["source"], task["first"], task["last"],
-                                                target["id"], event, probe_chat_id=None if direct else uid,
-                                                cursor=cursor)
+                with telegram_limits.cancellable(event):
+                    count, records = send_range(
+                        _transport(tg, key, cursor, event), task["source"], task["first"], task["last"],
+                        target["id"], event, probe_chat_id=None if direct else uid, cursor=cursor,
+                    )
                 if event.is_set():
                     return
                 count += base
@@ -172,13 +217,20 @@ def _run(tg, uid, state, saved, event, send_range):
                     failed = True
                     report.append(str(errors[0].get("error", ""))[:160] if errors else "Incomplete delivery")
                     break
+            if status == "reporting":
+                report, unavailable = list(task["report"]), task["unavailable"]
+            elif not failed:
+                _transition(key, "ready", "reporting", report=report, unavailable=unavailable)
             status = "Paused. Check delivery before /cancel." if failed else "✨ Complete"
             final = task is saved[-1] and not failed
             rows = choices(task["_id"]) if final else None
             if final:
                 report.extend(["", "Next task? Last: " + destination_label(task["destinations"])])
-            if not _edit(tg, uid, mid, "\n".join([title, status, *report]), rows).get("ok") or failed:
+            if failed:
                 _items().update_one(key, {"$set": {"status": "review"}})
+            with telegram_limits.cancellable(event):
+                edited = _edit(tg, uid, mid, "\n".join([title, status, *report]), rows)
+            if failed or not edited.get("ok"):
                 return
             _items().delete_one(key)
             if direct and not unavailable:

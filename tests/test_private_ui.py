@@ -684,6 +684,50 @@ class TaskMessages(ChatHarness):
         self.check_controls()
 
 
+    def test_change_both_quality_branches_have_fixed_parents_on_each_task(self):
+        self.message(1, text="/change")
+        self.message(2, text="Episode {0count} {qualityD}")
+        def expect(step, parent):
+            self.assertEqual(self.change._STATES[self.uid]["step"], step)
+            edit = next(p for m,p in reversed(self.calls) if m == "editMessageText")
+            self.assertEqual(edit["message_id"], 401)
+            self.assertEqual(self.back(edit), [parent] if parent else [])
+        for mode, prefix in (("batch", "batch"), ("multiple", "quality")):
+            expect("quality_mode", "change:back:quality_mode")
+            self.tap(401, "change:quality-mode:" + mode)
+            expect(prefix + "_start", "change:back:" + prefix + "_start")
+            self.tap(401, "change:" + prefix + "-start:720p")
+            expect(prefix + "_final", "change:back:" + prefix + "_final")
+            self.tap(401, "change:back:" + prefix + "_start")
+            self.tap(499, "change:back:" + prefix + "_final")
+            expect(prefix + "_final", "change:back:" + prefix + "_final")
+            self.tap(401, "change:back:" + prefix + "_final")
+            expect(prefix + "_start", "change:back:" + prefix + "_start")
+            self.tap(401, "change:back:" + prefix + "_start")
+        self.tap(401, "change:back:quality_mode")
+        expect("caption", None)
+        self.assertEqual(self.last, 401)
+
+    def test_anime_back_restores_posts_and_original_starters_panel(self):
+        self.message(1, text="/anime")
+        self.tap(401, "animeT:starter:none")
+        self.message(2, text="Episode {count} {quality}")
+        self.tap(401, "anime:done")
+        self.tap(401, "anime:quality:1")
+        self.tap(401, "anime:quality_mode:multiple")
+        for step in ("quality_final", "quality_mode", "quality_start", "posts"):
+            state = self.anime._STATES[self.uid]
+            self.assertEqual(state["step"], step)
+            self.assertEqual(state["posts"][0]["text"], "Episode {count} {quality}")
+            edit = next(p for m,p in reversed(self.calls) if m == "editMessageText")
+            self.assertEqual(edit["message_id"], 401)
+            self.assertEqual(self.back(edit), ["anime:back:" + step])
+            self.tap(401, "anime:back:" + step)
+        self.assertEqual(state["step"], "animeT_starters")
+        self.assertFalse(self.back(self.calls[-1][1]))
+        self.assertEqual(self.last, 401)
+
+
 class UniversalPrivateUI(ChatHarness):
     def test_details_separates_chat_and_account_pickers(self):
         self.message(1, text="/details")

@@ -763,9 +763,19 @@ def _delete_input(tg, uid, message_id):
 def _photo_cover(tg, uid, msg, cover_id):
     if msg.get("photo"):
         return cover_id
+    from core import media_reuse
+    token = os.environ.get("BOT_TOKEN", "").strip()
+    with media_reuse.conversion(token, "photo", cover_id) as (cached, confirm):
+        if cached:
+            return cached
+        converted = _convert_cover(tg, uid, cover_id, token)
+        confirm(converted)
+        return converted
+
+
+def _convert_cover(tg, uid, cover_id, token):
     # Telegram cannot reuse a Document file_id as a Photo.
     from PIL import Image, ImageOps
-    token = os.environ.get("BOT_TOKEN", "").strip()
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "cover")
         change._download_cover(token, cover_id, path)

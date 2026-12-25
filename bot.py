@@ -55,7 +55,7 @@ from urllib.parse import parse_qsl, urlsplit
 import requests
 from requests.adapters import HTTPAdapter
 from flask import Flask, request, jsonify, send_file, Response, stream_with_context
-from core import delivery_pin
+from core import delivery_pin, media_reuse
 from core import scheduled_task_queue as _scheduled_task_queue, telegram_limits
 from features import alarm_clock as _alarm_clock
 
@@ -122,6 +122,7 @@ if MongoStorage and MONGODB_URI and MONGODB_DATABASE:
     try:
         supabase = MongoStorage(MONGODB_URI, MONGODB_DATABASE)
         supabase.client.admin.command("ping")
+        media_reuse.configure(supabase.raw_db["converted_media_ids"])
         try:
             telegram_limits.configure(supabase.raw_db["telegram_rate_limits"])
         except Exception as exc:
@@ -1612,8 +1613,7 @@ def _feature_panel_call(feature, method_name, *args):
                 markup = payload.get("reply_markup") or {}
                 if (method == "sendMessage" and not markup.get("keyboard")
                         and not payload.get("_new_task_report") and not getattr(TG_LOCAL, "opening_feature", False)
-                        and not markup.get("remove_keyboard")
-                        and payload.get("text") not in {"", "\u2063"}):
+                        and payload.get("text") not in {"", "\u2063", "...", "Keyboard dismissed."}):
                     method = "editMessageText"
                     payload = dict(payload, message_id=report_id)
         TG_LOCAL.feature_title = {"FORWARD": "COPY MESSAGES"}.get(title, title)
@@ -1631,7 +1631,7 @@ def _feature_panel_call(feature, method_name, *args):
             TG_LOCAL.feature_title = prior_title
             TG_LOCAL.task_chat = prior_task
 
-    if title == "CHANGE":
+    if title in {"CHANGE", "ANIME"}:
         panel_tg.check_worker = check_worker
     # Pass the scoped transport into modules too, so background worker threads
     # keep editing the same panel after the initial handler has returned.
@@ -1844,22 +1844,7 @@ _CAPTION_FAKE_BUTTONS = {
 }
 
 def _caption_tg_retry(method, payload):
-    """Never skip caption workflow calls on Telegram 429; wait the exact retry_after and retry."""
-    while True:
-        result = tg(method, payload)
-        if result.get("ok"):
-            return result
-        parameters = result.get("parameters") or {}
-        retry_after = parameters.get("retry_after")
-        is_flood = int(result.get("error_code") or 0) == 429 or retry_after is not None
-        if not is_flood:
-            return result
-        try:
-            wait_seconds = max(1, int(retry_after or 1))
-        except (TypeError, ValueError):
-            wait_seconds = 1
-        print(f"CAPTION FLOOD WAIT: method={method} wait={wait_seconds}s; retrying same operation", flush=True)
-        time.sleep(wait_seconds)
+    return telegram_limits.call(tg, method, payload, check=_check_current_update)
 
 
 def _caption_deliver(chat_id, parsed, media):
