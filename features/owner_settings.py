@@ -366,7 +366,8 @@ def select_chat(ui, uid, state, msg):
 
 def callback(ui, uid, mid, data):
     _, action, key, *fields = data.split(":")
-    if ui._session(uid).get("picker"):
+    # Opening a settings page clears the session before this callback.
+    if uid in getattr(ui, "PICKER_ANCHORS", {}) or ui._session(uid).get("picker"):
         ui._dismiss_native_reply_keyboard(uid)
     if key not in SETTINGS_PAGES or action == "toggle":
         # Retired controls on old Telegram panels cannot change Start visibility.
@@ -400,6 +401,7 @@ def callback(ui, uid, mid, data):
             if len(fields) == 2:
                 state["replace"] = int(fields[1])
             kb = destination_picker.keyboard(state)
+            kb.update(one_time_keyboard=True, is_persistent=False)
             kb["keyboard"] = [kb["keyboard"][0][:1 if field in ("post_chat", "links_chat") else 2]]
             result = ui.tg("sendMessage", {"chat_id": uid, "text": ui.PICKER_TEXT,
                                            "parse_mode": "HTML", "reply_markup": kb})

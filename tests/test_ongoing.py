@@ -94,6 +94,9 @@ class OngoingFeatureTests(unittest.TestCase):
                 ongoing.handle_message(self.message(1002, "{ong_invalid}"), self.fake_tg, admin, {self.uid})
             method, payload = self.calls[-1]
             self.assertEqual((method, payload["message_id"], payload["parse_mode"]), ("editMessageText", mid, "HTML"))
+            copies = [b["copy_text"]["text"] for row in payload["reply_markup"]["inline_keyboard"]
+                      for b in row if "copy_text" in b]
+            self.assertEqual(copies, ["{ong_" + key + "}" for key in ongoing.ongoing_format.KEYS])
             text = panel(payload["text"])
             self.assertEqual(re.findall(r"<code>(.*?)</code>", text),
                              ["{ong_" + key + "}" for key in ongoing.ongoing_format.KEYS])

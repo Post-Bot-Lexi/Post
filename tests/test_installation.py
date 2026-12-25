@@ -53,6 +53,16 @@ class Installation(ChatHarness):
             self.message(14, text="test-only")
             export.assert_not_called()
 
+    def test_settings_back_dismisses_chat_picker_after_session_reset(self):
+        self.message(1, text="/change_settings")
+        self.tap(401, "cfg:edit:change:change_chats")
+        anchor = bot.PICKER_ANCHORS[self.uid]
+        self.calls.clear()
+        self.tap(401, "cfg:open:change")
+        self.assertNotIn(self.uid, bot.PICKER_ANCHORS)
+        self.assertTrue(any(p.get("reply_markup", {}).get("remove_keyboard") for _, p in self.calls))
+        self.assertTrue(any(m == "deleteMessage" and p["message_id"] == anchor for m, p in self.calls))
+
     def test_mongo_save_reopen_and_permission_check(self):
         self.message(1, text="/post_settings")
         self.tap(401, "cfg:edit:post:post_chat")

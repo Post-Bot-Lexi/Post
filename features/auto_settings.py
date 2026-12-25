@@ -443,6 +443,7 @@ def _act(ui, uid, state, action):
         state.pop("request_ids", None)
         state.pop("request_id", None)
         data = destination_picker.keyboard(state)
+        data.update(one_time_keyboard=True, is_persistent=False)
         data["keyboard"] = data["keyboard"][:1]
         if k == "links_channel":
             data["keyboard"][0] = data["keyboard"][0][:1]
