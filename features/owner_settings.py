@@ -116,8 +116,6 @@ def save(ui, key, value, *, name=None):
             raise ValueError("MongoDB is unavailable. No setting was changed.")
         try:
             changes = {key: value}
-            if key in {"anime_chats", "helpers", "links_chat"}:
-                changes["verified.files"] = ""
             if name:
                 changes["chat_names." + str(name[0])] = name[1]
             _STORE.update_one(_KEY, {"$set": changes}, upsert=True)
@@ -168,19 +166,10 @@ def connected():
     return bool(session_key() and session_key() == _VERIFIED.get("session"))
 
 
-def route_key():
-    return hashlib.sha256(repr((session_key(), tuple(anime._FIXED_DESTINATIONS),
-                               tuple(links.HELPER_BOTS), links.DEFAULT_LINKS_CHANNEL)).encode()).hexdigest()
-
-
-def verified():
-    return bool(connected() and anime._FIXED_DESTINATIONS and links.HELPER_BOTS
-                and links.DEFAULT_LINKS_CHANNEL and _VERIFIED.get("files") == route_key())
-
-
 def missing(ui, key, doc=None):
     if key == "anime":
-        return [] if verified() else ["verification"]
+        if not connected():
+            return ["mtproto"]
     if key == "auto":
         from features import auto
         cfg = (doc or auto_config.load(auto._SETTINGS))["settings"]
@@ -210,96 +199,6 @@ async def verify_account():
         return str(me.id)
     finally:
         await client.disconnect()
-
-
-async def _probe_one(client, bot, channel, name):
-    async def fresh(peer, after, check):
-        while True:
-            for msg in await client.get_messages(peer, limit=20):
-                if msg.id > after and not getattr(msg, "out", False) and check(msg):
-                    return msg
-            await asyncio.sleep(0.65)
-
-    try:
-        for attempt in range(2):
-            command = await client.send_message(bot, "/anime")
-            await asyncio.wait_for(fresh(bot, command.id, lambda m:
-                "send me the anime" in links._message_text(m).lower()), 15)
-            if not attempt:
-                await client.send_message(bot, "/cancel")
-        await client.send_message(bot, "Verification test\nEpisode: 01\nQuality: 480p")
-        panel = await asyncio.wait_for(fresh(bot, command.id, lambda m:
-            re.search(r"Files added\s*:\s*1\b", links._message_text(m), re.I)
-            and any("generate links" in b.text.lower() for row in m.buttons or [] for b in row)), 30)
-        latest = await client.get_messages(channel, limit=1)
-        button = next(b for row in panel.buttons for b in row if "generate links" in b.text.lower())
-        await button.click()
-        await asyncio.wait_for(fresh(bot, command.id, lambda m:
-            re.search(r"Anime links completed\s*:\s*1\s*/\s*1\b", links._message_text(m), re.I)), 60)
-        await asyncio.wait_for(fresh(channel, latest[0].id if latest else 0, lambda m:
-            any(links.helper_link(url, [name]) for url in links._message_urls(m))), 30)
-    except Exception:
-        await client.send_message(bot, "/cancel")
-        raise
-
-
-async def probe_helpers(names, channel):
-    if not names or not channel or not links._RUN_LOCK.acquire(blocking=False):
-        raise ValueError("Check the setup and wait for active jobs to finish.")
-    client = None
-    try:
-        api_id, api_hash, session, _ = links._read_settings()
-        client = links._make_client(session, api_id, api_hash)
-        await client.connect()
-        if not await client.is_user_authorized():
-            raise ValueError("Reconnect the MTProto account.")
-        peer = await client.get_entity(channel)
-        if not getattr(peer, "broadcast", False) or getattr(peer, "left", False):
-            raise ValueError("Select a links channel this account has joined.")
-        await client.get_messages(peer, limit=1)
-        for name in names:
-            try:
-                bot = await client.get_entity("@" + name)
-                if not getattr(bot, "bot", False) or getattr(bot, "deleted", False):
-                    raise ValueError()
-                await _probe_one(client, bot, peer, name)
-            except Exception:
-                raise ValueError(f"Verification failed at @{name}. Check its replies and the links channel.") from None
-    finally:
-        try:
-            if client:
-                await client.disconnect()
-        finally:
-            links._RUN_LOCK.release()
-
-
-def test_files(ui, uid, mid):
-    route, names, channel = route_key(), links.HELPER_BOTS, links.DEFAULT_LINKS_CHANNEL
-    targets = anime._FIXED_DESTINATIONS
-    if not targets or not channel or not names:
-        return show(ui, uid, "anime", mid, "Complete setup first.")
-    save(ui, "verified", dict(_VERIFIED, files=""))
-    _panel(ui, uid, mid, "Verifying File Bots", "Waiting for each test link…", [])
-
-    def work():
-        try:
-            for target in targets:
-                if not anime._validate_target(ui.tg, target)[0]:
-                    raise ValueError("Check delivery chat permissions.")
-            asyncio.run(probe_helpers(names, channel))
-            with _LOCK:
-                if route != route_key() or not connected():
-                    raise ValueError("Setup changed. Verify again.")
-                save(ui, "verified", dict(_VERIFIED, files=route))
-            notice = f"Verified {len(names)} File Bots and the links channel."
-        except Exception as exc:
-            notice = str(exc) if type(exc) is ValueError and "@" in str(exc) else "Verification failed. Check access, account and File Bot replies."
-        if ui._active_panel_for_chat(uid) == (uid, mid):
-            show(ui, uid, "anime", mid, notice)
-        else:
-            ui.send(uid, notice)
-
-    threading.Thread(target=work, daemon=True).start()
 
 
 def show(ui, uid, key, mid=None, notice=""):
@@ -354,7 +253,6 @@ def show(ui, uid, key, mid=None, notice=""):
         return
     values = current(ui)
     if key in ("anime", "files"):
-        lines.append("Verified" if verified() else "Verification required before /anime.")
         if not connected():
             fields = ()
             lines.append("Verify the MTProto account first.")
@@ -362,8 +260,6 @@ def show(ui, uid, key, mid=None, notice=""):
             fields = ("helpers",)
         elif not values["links_chat"]:
             fields = ("helpers", "links_chat")
-        elif all(values[k] for k in FEATURES["anime"][2]):
-            buttons.insert(0, [ui.btn("Verify all File Bots", "cfg:confirm:files")])
         elif key == "files":
             buttons.append([ui.btn("Delivery chats", "cfg:open:anime")])
     controls = []
@@ -532,19 +428,9 @@ def callback(ui, uid, mid, data):
     if action == "disconnect":
         save(ui, "verified", {"disabled": session_key()})
         return show(ui, uid, key, mid, "Disconnected. Remove MT_SESSION in hosting or revoke it under Telegram Devices to sign out.")
-    if action == "confirm" and not connected():
-        return show(ui, uid, "mtproto", mid)
-    if action == "confirm" and connected():
-        return _panel(ui, uid, mid, "Verify File Bots",
-                      "This runs /anime, /cancel, then /anime with one test message per bot. Each bot will publish a test link in the links channel. Only continue if these chats are idle.\n"
-                      + ", ".join(links.HELPER_BOTS),
-                      [[ui.btn("Run test", "cfg:verify:files:" + route_key()[:12])],
-                       [ui.btn("Back", "cfg:open:anime")]])
+    if key == "files" and action in {"confirm", "verify"}:
+        return show(ui, uid, "files", mid)
     if action == "verify":
-        if key == "files":
-            if not connected() or fields != [route_key()[:12]]:
-                return show(ui, uid, "anime", mid, "Setup changed. Review and verify again.")
-            return test_files(ui, uid, mid)
         if key != "mtproto":
             return
         if not _configured():
@@ -553,8 +439,7 @@ def callback(ui, uid, mid, data):
             account = asyncio.run(verify_account())
         except Exception:
             return show(ui, uid, key, mid, "Could not verify MT_SESSION. Check connectivity and credentials. If revoked, replace the session or use New Login.")
-        save(ui, "verified", {"session": session_key(), "id": account,
-                              "files": _VERIFIED.get("files", "") if connected() else ""})
+        save(ui, "verified", {"session": session_key(), "id": account})
         return show(ui, uid, "anime", mid, "Account verified.")
     return show(ui, uid, key, mid)
 

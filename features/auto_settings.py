@@ -270,11 +270,7 @@ def _show(ui, uid, state, page):
         body = "\n".join(f"{label(k)} · {_describe(k, cfg[k])[:85]}" for k in changes)
         body = (body or "No change.") + "\n\n" + sequence(cfg)
         if changes:
-            if {"helpers", "links_channel"}.intersection(changes):
-                body += "\n\nTest sends /anime, /cancel, /anime and one sample per File Bot. Each publishes a link. Run only when idle."
-                add("Test & Save", "testsave")
-            else:
-                add("Confirm" if state.get("confirm") else "Save", "save")
+            add("Confirm" if state.get("confirm") else "Save", "save")
         if key in config.TEMPLATES + config.STICKERS + config.PHOTOS and cfg[key]:
             add("Preview", "preview")
         add("Back", "discard")
@@ -458,12 +454,7 @@ def _act(ui, uid, state, action):
             state["prompt_id"] = result["result"]["message_id"]
             ui._set_session(uid, state)
         return
-    if op in {"save", "testsave"}:
-        if any(cfg[field] != state["saved"][field] for field in ("helpers", "links_channel")):
-            import asyncio
-            from features import owner_settings
-            config.require(op == "testsave" and owner_settings.connected(), "Verify MTProto first, then Test & Save.")
-            asyncio.run(owner_settings.probe_helpers(cfg["helpers"], cfg["links_channel"]))
+    if op == "save":
         config.check_resources(ui.tg, cfg, None if state["confirm"] else state["saved"], saved=state["saved"])
         config.save(auto._SETTINGS, uid, state["revision"], cfg)
         _open_with_parent(ui, uid, state)

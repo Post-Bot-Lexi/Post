@@ -17,7 +17,7 @@ def setUpModule():
         (fake, "LINK", "https://t.me/Example"),
         (fake, "BUTTONS", [[dict(b,url="https://t.me/Example") for b in row] for row in bot._CAPTION_FAKE_BUTTONS["inline_keyboard"]]),
         (owner_settings, "mt_ready", lambda: True),
-        (owner_settings, "verified", lambda: True),
+        (owner_settings, "connected", lambda: True),
     ]:
         p = patch.object(mod, key, value)
         p.start()

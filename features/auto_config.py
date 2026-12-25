@@ -580,12 +580,12 @@ def check_resources(tg, cfg, previous=None, *, saved=None):
 
     previous = previous or {}
     validate(cfg, saved=saved or previous)
-    if any(cfg[k] != previous.get(k) for k in DESTINATIONS + ("helpers",)):
+    if any(cfg[k] != previous.get(k) for k in DESTINATIONS):
         bot_id = None
         for dest in cfg["processing"] + cfg["delivery"]:
             valid, error, _, bot_id = anime._validate_target(tg, dest, bot_id)
             require(valid, error)
-        asyncio.run(helpers.check_peers(cfg))
+        asyncio.run(helpers.check_peers(cfg, destinations_only=True))
     if any(cfg[k] != previous.get(k) for k in STICKERS + PHOTOS):
         media = [item["file_id"] for k in STICKERS for item in cfg[k] if item["kind"] != "text"]
         for file_id in media + [cfg[k] for k in PHOTOS]:
