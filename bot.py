@@ -221,6 +221,12 @@ def _process_cancel_fence(uid):
     if not supabase:
         return 0
     record = supabase.db[PROCESS_CANCEL_FENCES_COLLECTION].find_one({"uid": int(uid or 0)})
+    # Reuse the first existing Mongo read after worker startup.
+    if uid in ADMIN_IDS and uid not in PICKER_LOADED:
+        anchor = (record or {}).get("picker_message_id")
+        if isinstance(anchor, int) and anchor > 0:
+            PICKER_ANCHORS.setdefault(uid, anchor)
+        PICKER_LOADED.add(uid)
     return int((record or {}).get("cancel_message_id") or 0)
 
 def _prepare_queued_update(update):
@@ -366,6 +372,20 @@ def _content_tg(method, payload):
 TASK_FEATURES = {"change", "anime", "auto", "forward"}
 PICKER_TEXT = "<i>Select Option Below.👇</i>"
 PICKER_ANCHORS = {}
+PICKER_LOADED = set()
+
+
+def _save_picker_anchor(cid, mid):
+    if not supabase or cid not in ADMIN_IDS:
+        return
+    PICKER_LOADED.add(cid)
+    try:
+        supabase.db[PROCESS_CANCEL_FENCES_COLLECTION].update_one(
+            {"uid": cid}, {"$set": {"picker_message_id": mid}}, upsert=True
+        )
+    except Exception as exc:
+        print(f"PICKER SAVE ERROR type={type(exc).__name__}", flush=True)
+
 
 
 def _picker_markup(markup):
@@ -401,6 +421,8 @@ def _retire_picker(cid, except_id=0):
     old = PICKER_ANCHORS.get(cid)
     if old and old != except_id:
         PICKER_ANCHORS.pop(cid, None)
+        if not except_id:
+            _save_picker_anchor(cid, 0)
         tg("deleteMessage", {"chat_id": cid, "message_id": old})
 
 
@@ -550,6 +572,7 @@ def tg(method, payload=None):
         if sent and picker:
             _retire_picker(cid, sent)
             PICKER_ANCHORS[cid] = sent
+            _save_picker_anchor(cid, sent)
         elif (markup or {}).get("remove_keyboard"):
             _retire_picker(cid)
         if method != "sendMessage":

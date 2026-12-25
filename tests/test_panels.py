@@ -5,6 +5,27 @@ import bot
 
 
 class DetailsReplyKeyboardCleanupTests(unittest.TestCase):
+    def test_picker_survives_restart_until_keyboard_is_dismissed(self):
+        from core.mongo_storage import _MemoryCollection
+        store = _MemoryCollection()
+        uid = 12345
+        with (
+            patch.object(bot, "supabase", Mock(db={bot.PROCESS_CANCEL_FENCES_COLLECTION: store})),
+            patch.object(bot, "ADMIN_IDS", {uid}),
+            patch.object(bot, "PICKER_LOADED", set()),
+            patch.object(bot, "PICKER_ANCHORS", {}),
+            patch.object(bot, "tg") as tg,
+        ):
+            store.update_one({"uid": uid}, {"$set": {"cancel_message_id": 71}}, upsert=True)
+            bot._save_picker_anchor(uid, 72)
+            bot.PICKER_LOADED.clear()
+            self.assertEqual(bot._process_cancel_fence(uid), 71)
+            bot._retire_picker(uid)
+            tg.assert_called_once_with("deleteMessage", {"chat_id": uid, "message_id": 72})
+            bot.PICKER_LOADED.clear()
+            self.assertEqual(bot._process_cancel_fence(uid), 71)
+            self.assertNotIn(uid, bot.PICKER_ANCHORS)
+
     def test_keyboard_removal_helper_deletes_its_temporary_message(self):
         calls = []
         def fake_tg(method, payload):
