@@ -339,12 +339,18 @@ class OngoingFeatureTests(unittest.TestCase):
         ongoing.handle_message(self.message(3, photo=[{"file_id":"larger","width":200,"height":200}],
             caption="Caption", caption_entities=[{"type":"code","offset":0,"length":7}]),
             self.fake_tg, admin, {self.uid})
-        sent = [p for m,p in self.calls if m == "sendRichMessage"]
+        sent = [p for m,p in self.calls if m == "copyMessage"]
         self.assertEqual(len(sent), 2)
         for p in sent:
-            rich = p["rich_message"]
-            self.assertEqual(rich["html"], '<img src="tg://photo?id=ongoing_photo"/><b>Bold</b><br/><i>Italic</i><br/><code>Caption</code>')
-            self.assertEqual(rich["media"][0]["media"]["media"], "larger")
+            self.assertEqual(p["caption"], "Bold\nItalic\nCaption")
+            self.assertEqual(p["caption_entities"], [
+                {"type":"bold","offset":0,"length":4},
+                {"type":"italic","offset":5,"length":6},
+                {"type":"code","offset":12,"length":7},
+            ])
+            self.assertFalse(p["show_caption_above_media"])
+            self.assertEqual(p["message_id"], 3)
+            self.assertNotIn("rich_message", p)
             self.assertEqual(p["reply_markup"]["inline_keyboard"][0][0]["url"], "https://example.com/post")
         self.assertEqual(ongoing._STATES[self.uid]["step"], "message")
 
@@ -356,32 +362,34 @@ class OngoingFeatureTests(unittest.TestCase):
             "source_content": {"photo":[{"file_id":"photo","width":100,"height":100}],
                                "caption":caption, "caption_entities":[{"type":"blockquote","offset":2,"length":5}]}
         }
-        result = ongoing._header_delivery(state, -100101, {})
-        self.assertEqual(result["rich_message"]["html"],
-            '<img src="tg://photo?id=ongoing_photo"/><blockquote>😀 New</blockquote>'
-            '<blockquote>Title</blockquote>────<br/>Episode: 09')
+        result = ongoing._header_caption(state["header"], state["source_content"])
+        self.assertEqual(result["caption"], "😀 New\nTitle\n────\nEpisode: 09")
+        self.assertEqual(result["caption_entities"], [
+            {"type":"blockquote","offset":0,"length":6},
+            {"type":"blockquote","offset":7,"length":5},
+        ])
+        self.assertFalse(result["show_caption_above_media"])
         self.assertEqual(state["header"]["text"], header)
         self.assertEqual(state["source_content"]["caption"], caption)
 
-    def test_rich_caption_quote_boundaries_do_not_add_blank_lines(self):
-        caption = "Title\n────\nSeason: 01\nEpisode: 09\n────\nPresented By"
-        entities = [
-            {"type": "blockquote", "offset": 0, "length": 5},
-            {"type": "bold", "offset": 0, "length": 5},
-            {"type": "blockquote", "offset": caption.index("Presented By"), "length": 12},
-        ]
-        rendered = ongoing._formatted_html(caption, entities)
-        self.assertNotIn("</blockquote><br/>", rendered)
-        self.assertNotIn("<br/><blockquote", rendered)
-        self.assertIn("────<br/>Season: 01<br/>Episode: 09<br/>────", rendered)
-        self.assertIn("Presented By", rendered)
+    def test_native_caption_keeps_deliberate_internal_blank_lines(self):
+        result = ongoing._header_caption({"text":"First\nSecond", "entities":[]},
+            {"caption":"Body\n\nEnd", "caption_entities":[]})
+        self.assertEqual(result["caption"], "First\nSecond\nBody\n\nEnd")
 
-    def test_rich_caption_preserves_deliberate_blank_lines_and_quote_lines(self):
-        caption = "First\nSecond\n\nBody\n\nEnd"
-        entities = [{"type": "expandable_blockquote", "offset": 0, "length": 12}]
-        rendered = ongoing._formatted_html(caption, entities)
-        self.assertIn("First<br/>Second", rendered)
-        self.assertIn("</blockquote><br/>Body<br/><br/>End", rendered)
+    def test_oversized_caption_is_rejected_before_any_delivery(self):
+        self.save_settings()
+        settings = ongoing._load_settings(self.uid)
+        settings["header"] = {"text": "Header", "entities":[]}
+        ongoing._save_settings(self.uid, settings)
+        admin = lambda uid: True
+        ongoing.handle_message(self.message(1, "/ongoing"), self.fake_tg, admin, {self.uid})
+        ongoing.handle_message(self.message(2, "https://example.com/first"), self.fake_tg, admin, {self.uid})
+        ongoing.handle_message(self.message(3, photo=[{"file_id":"photo","width":100,"height":100}],
+            caption="x"*1024), self.fake_tg, admin, {self.uid})
+        self.assertFalse(any(m in ("copyMessage", "sendRichMessage") for m, _ in self.calls))
+        self.assertEqual(ongoing._STATES[self.uid]["step"], "message")
+        self.assertEqual(ongoing._STATES[self.uid]["pending_link"], "https://example.com/first")
 
     def test_link_first_without_header_uses_original_copy(self):
         self.save_settings()
