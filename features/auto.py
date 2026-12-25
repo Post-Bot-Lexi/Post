@@ -822,9 +822,7 @@ def _validate_configuration(tg, cfg=None):
             raise RuntimeError("Existing /anime destination {} permission check failed: {}".format(destination, error))
     from features import anime_autolinks
     anime_autolinks._read_settings()
-    defaults = policy.defaults()
-    if any(cfg[k] != defaults[k] for k in (*policy.DESTINATIONS, "helpers")):
-        asyncio.run(anime_autolinks.check_peers(cfg))
+    asyncio.run(anime_autolinks.check_peers(cfg))
     return {
         "change_destinations": change_destinations,
         "anime_destinations": anime_destinations,
@@ -1683,6 +1681,10 @@ def _run_job(tg, job):
                         checked = _validate_configuration(tg, _settings(job))
                         if not _save_job(job, configuration=checked, needs_preflight=False):
                             return
+                    if job.get("convert_document_cover"):
+                        converted = _photo_cover(tg, uid, job["details_payload"], job["cover_id"])
+                        if not _save_job(job, cover_id=str(converted), convert_document_cover=False):
+                            return
                     scanned = _scan_range(tg, job)
                 except _AutoCancelled:
                     raise
@@ -2042,11 +2044,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _panel(tg, job, "Season Details validation failed: " + str(exc))
             return True
         job["details_payload"] = _details_payload(msg, cover_id)
-        try:
-            job["cover_id"] = str(_photo_cover(tg, uid, msg, cover_id))
-        except Exception:
-            tg("sendMessage", {"chat_id": uid, "text": "Cover conversion failed. Send Season Details as a photo with caption."})
-            return True
+        job["cover_id"] = str(cover_id)
+        job["convert_document_cover"] = bool(msg.get("document") and not msg.get("photo"))
         job["anime_name"] = str(parsed.get("title") or "").strip()
         job["parsed_details"] = parsed
         try:

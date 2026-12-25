@@ -2999,7 +2999,7 @@ def _emoji_pack_display_name(pack, slug):
 
 
 def _emoji_pack_display_html(pack, slug):
-    """First Premium Emoji + clean pack title + fixed owner suffix for messages."""
+    """First Premium Emoji and clean pack title."""
     items = (pack or {}).get("emojis") or []
     first = items[0] if items and isinstance(items[0], dict) else {}
     emoji_id = str(first.get("custom_emoji_id") or "")
@@ -6816,9 +6816,9 @@ def callback(cq):
             except Exception as exc:
                 print("SETTINGS ERROR", type(exc).__name__, flush=True)
                 return send(uid, "Could not open settings. Check storage and retry.")
-        if is_admin(uid) and _auto_feature and (data.startswith(("settings_feature:",))
-                or data in {"as:open", "post", "font", "users", "nonuser_message"}):
-            _auto_feature.clear_saved(tg, uid)
+        if is_admin(uid) and (data.startswith("settings_feature:")
+                or data in {"post", "font", "users", "nonuser_message", "admin_feature:drafts"}):
+            _cancel_user_feature_workflows(uid, cid)
         if data.startswith("as:"):
             from features import auto_settings
             return auto_settings.callback(sys.modules[__name__], cq)
@@ -8063,6 +8063,9 @@ def process_message(msg):
             _track_transient(uid, mid)
         editor = _session(uid) if not command else {}
         ui = sys.modules[__name__]
+        if not is_admin(uid) and editor.get("flow") in {"password", "installation", "auto_settings"}:
+            _clear_session(uid)
+            return
         if is_admin(uid):
             if command in owner_settings.PROTECTED:
                 _cancel_user_feature_workflows(uid, uid)
@@ -8173,7 +8176,7 @@ def _process_message_impl(msg):
                 recovering = key == "auto" and _auto_feature._load_job(uid)
                 if not recovering and owner_settings.missing(ui, key):
                     return owner_settings.show(ui, uid, key, notice="Complete setup, then reopen this feature.")
-                if not recovering and key in {"auto", "add_admin"} and not owner_settings.mt_ready():
+                if not recovering and key in {"auto", "add_admin", "anime"} and not owner_settings.mt_ready():
                     return owner_settings.show(ui, uid, "mtproto")
             except Exception as exc:
                 print("FEATURE SETUP ERROR", type(exc).__name__, flush=True)
@@ -8246,16 +8249,15 @@ def _process_message_impl(msg):
             if incoming_command == "/fake_buttons":
                 send(cid, "Could not start /fake_buttons. Please check the service logs.")
 
-    if _scan_feature and not (is_slash_command and incoming_command in core_panel_commands) and not (_forwarded(msg) and incoming_text.lower().startswith("/replace_links")):
+    if (_scan_feature and not (is_slash_command and incoming_command in core_panel_commands)
+            and not incoming_text.lower().startswith("/replace_links")):
         try:
             if _feature_panel_call(_scan_feature, "handle_message", msg, tg, is_admin, ADMIN_IDS):
                 return
         except Exception as scan_exc:
             print(f"SCAN FEATURE ERROR uid={uid}: {scan_exc}", flush=True)
             traceback.print_exc()
-            if incoming_command == "/replace_links":
-                send(cid, "Could not start /replace_links. The error was logged; please try again.")
-                return
+            return
     if incoming_command == "/details":
         if str((msg.get("chat") or {}).get("type") or "") != "private" or not is_admin(uid):
             send(cid, "Use /details in the bot's private chat as an authorized admin.")

@@ -164,7 +164,7 @@ async def verify_account():
 def show(ui, uid, key, mid=None, notice=""):
     ui._clear_session(uid)
     if key == "ongoing":
-        return ui._ongoing_feature.open_settings(ui.tg, uid, mid)
+        return ui._feature_panel_call(ui._ongoing_feature, "open_settings", ui.tg, uid, mid)
     if key == "auto" and not missing(ui, key):
         from features import auto_settings
         return auto_settings._open(ui, uid, mid)

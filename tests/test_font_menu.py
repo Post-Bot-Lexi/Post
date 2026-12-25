@@ -34,7 +34,9 @@ class FontMenuTests(unittest.TestCase):
     def test_root_menu_is_shared_by_start_and_admin_entry_points(self):
         admin_rows = bot.root_menu_rows(True)
         callbacks = [button["callback_data"] for row in admin_rows for button in row]
-        self.assertIn("admin_feature:scan", callbacks)
+        self.assertNotIn("admin_feature:scan", callbacks)
+        self.assertNotIn("admin_feature:export", callbacks)
+        self.assertIn("admin_feature:auto", callbacks)
         self.assertIn("admin_feature:drafts", callbacks)
         self.assertEqual(bot.root_menu_rows(False), [
             [bot.btn("FONT", "font"), bot.btn("POST", "post")]

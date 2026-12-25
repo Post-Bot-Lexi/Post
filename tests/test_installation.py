@@ -1,0 +1,110 @@
+import os
+from unittest.mock import patch
+
+import bot
+from core.mongo_storage import _MemoryCollection
+from features import anime, auto, auto_config, change, ongoing, owner_settings as setup, scan
+from test_private_ui import ChatHarness
+
+
+class Installation(ChatHarness):
+    def setUp(self):
+        super().setUp()
+        original = dict(setup.current(bot), hidden=list(setup._HIDDEN))
+        self.addCleanup(setup.apply, bot, original)
+        self.stack.enter_context(patch.object(setup, "_STORE", _MemoryCollection()))
+        self.stack.enter_context(patch.object(setup, "_FAILURES", {}))
+        self.stack.enter_context(patch.object(auto, "_SETTINGS", _MemoryCollection()))
+        self.stack.enter_context(patch.object(ongoing, "_SETTINGS_COLLECTION", _MemoryCollection()))
+        self.stack.enter_context(patch.object(ongoing, "_STATES", {}))
+        self.stack.enter_context(patch.object(scan, "_STATES", {}))
+
+    def test_hidden_settings_and_owner_actions(self):
+        visible = {k for k, v in bot.BOT_COMMANDS}
+        self.assertFalse(any(k.endswith("settings") for k in visible))
+        self.assertFalse(visible & {"export", "replace_links"})
+        self.assertEqual(bot.BOT_COMMANDS[0], ("start", "Hᴇʟʟᴏ Wᴏʀʟᴅ ✨"))
+        self.assertTrue(set(setup.SETTINGS) <= bot.OWNER_COMMANDS)
+        self.assertTrue(setup.PROTECTED <= bot.OWNER_COMMANDS)
+        with patch.object(bot, "_export_database_data") as export, patch.dict(os.environ, OWNER_ACTION_PASSWORD="test-only"):
+            self.tap(400, "settings_feature:export")
+            self.tap(400, "admin_feature:scan")
+            self.message(1, text="/export")
+            self.message(2, text="wrong")
+            export.assert_not_called()
+            self.message(3, text="test-only")
+            export.assert_called_once_with(self.uid, self.uid)
+            self.assertNotIn(self.uid, scan._STATES)
+            self.message(4, text="/replace_links")
+            self.assertNotIn(self.uid, scan._STATES)
+            self.message(5, text="test-only")
+            self.assertIn(self.uid, scan._STATES)
+            for mid in (2, 3, 5):
+                self.assertTrue(any(m == "deleteMessage" and p["message_id"] == mid for m,p in self.calls))
+            self.assertNotIn("test-only", str(self.calls))
+
+    def test_password_expiry_and_cancel(self):
+        with patch.object(bot, "_export_database_data") as export, patch.dict(os.environ, OWNER_ACTION_PASSWORD="test-only"):
+            self.message(10, text="/export")
+            bot._set_session(self.uid, dict(bot._session(self.uid), deadline=0))
+            self.message(11, text="test-only")
+            self.message(12, text="/export")
+            self.message(13, text="/cancel")
+            self.message(14, text="test-only")
+            export.assert_not_called()
+
+    def test_mongo_save_reopen_and_permission_check(self):
+        self.message(1, text="/post_settings")
+        self.tap(401, "cfg:edit:post:post_chat")
+        with patch.object(anime, "_validate_target", return_value=(False,"No access",{},None)):
+            self.message(2, text="-1001234567890")
+        self.assertIsNone(setup._STORE.find_one({}))
+        with patch.object(anime, "_validate_target", return_value=(True,"",{"type":"channel"},7)):
+            self.message(3, text="-1001234567890")
+        self.assertEqual(bot.new_draft(self.uid)["target"], "-1001234567890")
+        bot._POST_DEFAULT = ""
+        setup.configure(bot, {"feature_settings": setup._STORE})
+        self.assertEqual(bot.new_draft(self.uid)["target"], "-1001234567890")
+        self.tap(401, "cfg:edit:post:post_chat")
+        self.message(4, text="off")
+        self.assertEqual(bot.new_draft(self.uid)["targets"], [])
+
+    def test_first_time_auto_and_settings_menu(self):
+        setup.apply(bot, dict(change_chats=[], anime_chats=[], helpers=[], links_chat=0, audio="", branding=""))
+        self.message(1, text="/auto_settings")
+        self.assertIn("cfg:edit:auto:helpers", str(self.calls))
+        for key, value in dict(change_chats=[-10010, -10011], anime_chats=[-10012], helpers=["SampleFileBot"],
+                               links_chat=-10013, audio="Dual", branding="@Example").items():
+            setup.save(bot, key, value)
+        cfg = auto_config.load(auto._SETTINGS)["settings"]
+        auto_config.validate(cfg)
+        self.assertEqual(cfg["processing"], [-10011, -10010])
+        self.assertEqual(cfg["delivery"], [-10012])
+        auto_config.save(auto._SETTINGS, self.uid, 0, cfg)
+        setup.save(bot, "change_chats", [-10014])
+        self.assertEqual(auto_config.load(auto._SETTINGS)["settings"], cfg)
+        self.message(2, text="/settings")
+        self.tap(self.last, "as:open", text="BOT SETTINGS")
+        self.assertEqual(bot._session(self.uid)["flow"], "auto_settings")
+
+    def test_ongoing_template_can_be_set_in_owner_panel(self):
+        self.message(1, text="/ong_settings")
+        self.tap(self.last, "ongoing:template")
+        self.message(2, text="{ong_name}", entities=[dict(type="bold", offset=0, length=10)])
+        self.assertEqual(ongoing._load_settings(self.uid)["template"]["text"], "{ong_name}")
+        self.tap(self.last, "ongoing:template")
+        self.tap(self.last, "ongoing:template:remove")
+        self.assertNotIn("template", ongoing._load_settings(self.uid))
+
+    def test_first_change_does_not_create_empty_task(self):
+        with patch.object(change, "_FIXED_DESTINATIONS", ()):
+            self.message(1, text="/change")
+            self.assertIn("cfg:edit:change:change_chats", str(self.calls))
+            self.assertNotIn(self.uid, change._STATES)
+
+    def test_setup_hidden_from_non_owner(self):
+        with patch.object(bot, "ADMIN_IDS", set()):
+            self.message(1, text="/caption_settings")
+            self.tap(401, "cfg:toggle:edit")
+            self.message(2, text="/export")
+        self.assertEqual(self.calls, [])

@@ -837,15 +837,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return True
         if command == "/ongoing":
             return _start_publish(tg, uid)
-        settings = _load_settings(uid)
-        if settings is None:
-            _send_html_message(tg, uid, "Ongoing settings storage is unavailable. Check the MongoDB connection.")
-            return True
-        state = {"flow": "config", "step": "home", "bot_messages": []}
         _delete_user_message(tg, uid, msg.get("message_id"))
-        with _LOCK:
-            _STATES[uid] = state
-        _render_home(tg, uid, state, settings)
+        open_settings(tg, uid)
         return True
 
     if state is None:

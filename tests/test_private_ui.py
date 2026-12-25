@@ -310,6 +310,7 @@ class TaskMessages(ChatHarness):
                            (copy_queue, ("_ITEMS", "_PREFERENCES"))]:
             for name in names:
                 self.stack.enter_context(patch.object(mod, name, _MemoryCollection()))
+        self.stack.enter_context(patch.object(anime, "_validate_target", return_value=(True, "", {"title": "Example"}, 1)))
         self.stack.enter_context(patch.object(change, "_bot_admin_check", return_value=(True, "")))
         self.stack.enter_context(patch.object(forward, "_bot_admin_check", return_value=(True, "")))
         self.stack.enter_context(patch.object(forward, "_delete_transient_async", forward._delete))
@@ -336,7 +337,9 @@ class TaskMessages(ChatHarness):
             self.forward(i, i)
             self.forward(i+1, i+1)
             self.message(i+2, photo=[{"file_id": "media"}], caption="Season Details")
+        auto._validate_configuration.assert_not_called()
         saved = auto._active_jobs(self.uid)
+        self.assertTrue(all(j["needs_preflight"] and j["cover_id"] == "media" for j in saved))
         self.assertEqual([(j["step"], j["panel_message_id"]) for j in saved], [("queued",401),("queued",402)])
         self.assertFalse(any(m == "copyMessage" for m,p in self.calls))
         self.check_controls()
@@ -355,6 +358,7 @@ class TaskMessages(ChatHarness):
             self.assertEqual(auto._load_job(self.uid)["panel_message_id"], 403)
             self.tap(403, "auto:start:" + saved[1]["job_id"])
             self.tap(403, "auto:start:" + saved[1]["job_id"])
+        self.assertEqual(auto._validate_configuration.call_count, 2)
         self.assertEqual(completed, [401,403])
         self.assertEqual(auto._active_jobs(self.uid), [])
         self.assertEqual([p["message_id"] for m,p in self.calls if "Posted episodes" in p.get("text","")],completed)
