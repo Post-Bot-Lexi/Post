@@ -680,12 +680,15 @@ def _format_prompt(tg, uid, state, error=""):
     lines = ["<u><b>CAPTION FORMAT</b></u>", ""]
     if error:
         lines.extend([html.escape(error), ""])
-    lines.extend(["Tap a variable to copy it. Paste it wherever its value should appear.", ""])
+    lines.extend(["Tap a variable or use its Copy button. Paste it wherever its value should appear.", ""])
     for key, description in ongoing_format.VARIABLES.items():
         lines.append("<code>{ong_" + key + "}</code> — " + html.escape(description))
     lines.extend(["", "Send the full caption in one message to save it. Apply bold, italics or quotes to the variables as needed.",
                   "Missing values are skipped. Remove the format to use the original caption."])
-    return _edit_or_send_panel(tg, uid, state, "\n".join(lines), [
+    buttons = [{"text": _small_caps("Copy " + key), "copy_text": {"text": "{ong_" + key + "}"}}
+               for key in ongoing_format.KEYS]
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    return _edit_or_send_panel(tg, uid, state, "\n".join(lines), rows + [
         [{"text": _small_caps("Remove format"), "callback_data": "ongoing:template:remove", "style": "danger"}],
         [{"text": _small_caps("Back"), "callback_data": "ongoing:home"}],
     ])
