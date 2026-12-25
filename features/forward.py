@@ -679,12 +679,6 @@ def handle_message(msg, tg, is_admin, admin_ids):
 
     with _LOCK:
         state = _STATES.get(uid)
-        if command == "/reset" and state:
-            state["count"] = 0
-            _delete(tg, cid, mid)
-            _prompt(tg, uid, state, "✅ Pending count variables reset.")
-            return True
-
         if command == "/copy_messages":
             if chat.get("type") != "private" or uid not in admin_ids or not is_admin(uid):
                 if chat.get("type") == "private" and cid:
@@ -717,7 +711,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
         # through, but make /cancel and /stop reliably terminate the active flow.
         if chat.get("type") != "private" or uid not in admin_ids or not is_admin(uid):
             return False
-        if command in {"/cancel", "/stop"} or text.lower() in {"cancel", "stop"}:
+        if command == "/cancel" or text.lower() in {"cancel", "stop"}:
             cancel_event = state.get("cancel_event")
             if cancel_event is not None:
                 cancel_event.set()
@@ -765,7 +759,11 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return False
 
         if state.get("step") == "destination":
-            shared_chat = msg.get("chat_shared") or {}
+            try:
+                shared_chat = _destination_picker.selection(tg, uid, state, msg)
+            except ValueError as exc:
+                tg("sendMessage", {"chat_id": uid, "text": str(exc)})
+                return True
             request_ids = state.get("request_ids") or {}
             if text.lower() == "confirm":
                 if not state.get("destinations"):

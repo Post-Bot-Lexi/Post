@@ -705,7 +705,7 @@ def _handle_config_message(msg, tg, uid, state):
 
     if state.get("step") == "button":
         if command:
-            if command in {"/cancel", "/stop"}:
+            if command == "/cancel":
                 return _cancel(tg, uid, state, msg)
             _render_prompt(tg, uid, state, "Send one post containing exactly one inline button, or use /cancel.")
             return True
@@ -723,7 +723,11 @@ def _handle_config_message(msg, tg, uid, state):
         return True
 
     if state.get("step") == "destination":
-        shared = msg.get("chat_shared") or {}
+        try:
+            shared = _destination_picker.selection(tg, uid, state, msg)
+        except ValueError as exc:
+            tg("sendMessage", {"chat_id": uid, "text": str(exc)})
+            return True
         shared_chat_id = shared.get("chat_id")
         normalized = text.casefold().strip()
         if normalized in {"confirm", "done"}:
@@ -852,7 +856,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _STATES.pop(uid, None)
         return False
 
-    if command in {"/cancel", "/stop"}:
+    if command == "/cancel":
         return _cancel(tg, uid, state, msg)
 
     if state.get("flow") == "config":

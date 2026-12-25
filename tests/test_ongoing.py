@@ -364,8 +364,7 @@ class OngoingFeatureTests(unittest.TestCase):
         self.assertEqual(out["caption"], "😀 Iceblade\n\n• 02 09 [21] Hindi #Official 480p | 720p | 1080p\n───\nPowered By: @Example")
         self.assertEqual([x["length"] for x in out["caption_entities"]], [11,11,8])
         self.assertEqual(out["caption_entities"][2]["offset"], fmt._size(out["caption"][:-8]))
-        with self.assertRaises(ValueError):
-            fmt.render(dict(text="{ong_audio}"),dict(caption="Only name"))
+        self.assertEqual(fmt.render(dict(text="{ong_audio}"),dict(caption="Only name"))["caption"], "")
         with self.assertRaises(ValueError):
             fmt.validate("{ong_typo}")
 

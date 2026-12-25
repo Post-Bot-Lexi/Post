@@ -10,25 +10,44 @@ _LABELS = {"season":"season", "episode":"episode", "audio":"audio", "audio track
            "branding":"branding", "title":"name", "anime name":"name", "name":"name"}
 
 
-def fields(text):
+_IPA = str.maketrans("ɑɓɔɗɛɸɡɦɪʝƙʟɱɴɵƥʠɹsʈʉʋʍχʏʐ", "abcdefghijklmnopqrstuvwxyz")
+_BRAND = re.compile(r"(?:https?://|tg://|(?:www\.)?(?:t\.me|telegram\.me)/)[^\s<>]+|(?<!\w)@[a-zA-Z0-9_]{3,32}", re.I)
+_LABELS.update({"ep":"episode", "episodes":"episode", "language":"audio", "resolution":"quality",
+                "anime":"name", "series":"name", "season number":"season", "episode number":"episode"})
+
+
+def _label(label):
+    clean = unicodedata.normalize("NFKD", label).casefold().translate(_SMALL).translate(_IPA)
+    clean = "".join(c for c in clean if unicodedata.category(c) not in ("Mn", "Me", "Cf"))
+    return re.sub(r"[^a-z]+", " ", clean).strip()
+
+
+def fields(text, entities=()):
     values = {}
     for raw in text.splitlines():
         raw = raw.strip()
         if not raw:
             continue
-        if len(raw) >= 3 and re.fullmatch(r"[-=_─━═⎯—–•⋆┅┄┈┉~・\s]+", raw):
+        if not any(c.isalnum() for c in raw) and (
+                any(unicodedata.category(c) in ("Pd", "Pc") or "\u2500" <= c <= "\u257f" for c in raw)
+                or re.search(r"([^\s])\1+", raw)):
             values.setdefault("divider", raw)
             continue
         line = raw.lstrip(" •‣➥◉▪➤▸➜►»●✓◆◇★✦❖")
-        parts = re.split(r"[:：]|\s+[-–—]\s+", line, maxsplit=1)
-        label = unicodedata.normalize("NFKC", parts[0]).casefold().translate(_SMALL)
-        label = " ".join(label.rstrip(" '’").split())
-        key = _LABELS.get(label)
+        parts = re.split(r"[:：︰﹕]|\s+[-–—]\s+|(?<=[^\s])[-–—](?=\s|\d)", line, maxsplit=1)
+        key = _LABELS.get(_label(parts[0]))
+        brand = _BRAND.search(line)
+        if brand:
+            values["branding"] = brand[0].rstrip(".,)]}>")
         if key and len(parts) == 2:
-            if parts[1].strip():
+            if key != "branding" and parts[1].strip():
                 values[key] = parts[1].strip()
-        elif "name" not in values and line:
+        elif not brand and "name" not in values and line:
             values["name"] = line
+    for item in reversed(entities or []):
+        if item.get("type") == "text_link" and item.get("url"):
+            values.setdefault("branding", item["url"])
+            break
     return values
 
 
@@ -46,12 +65,11 @@ def _size(text):
 def render(template, source):
     text = template["text"]
     validate(text)
-    values = fields(source.get("caption") or source.get("text") or "")
+    values = fields(source.get("caption") or source.get("text") or "",
+                    source.get("caption_entities") or source.get("entities"))
     edits, pieces, cursor = [], [], 0
     for match in TOKEN.finditer(text):
-        if not values.get(match[1]):
-            raise ValueError("Missing " + match[0] + ". Send a corrected post or change /ong_settings.")
-        value = values[match[1]]
+        value = values.get(match[1], "")
         pieces.extend((text[cursor:match.start()], value))
         edits.append((_size(text[:match.start()]), _size(text[:match.end()]), _size(value)))
         cursor = match.end()

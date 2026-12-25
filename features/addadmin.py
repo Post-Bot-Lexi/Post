@@ -210,13 +210,13 @@ def _chat_picker():
             [{
                 "text": "channel",
                 "request_chat": {
-                    "request_id": _CHANNEL_REQUEST_ID,
+                    "request_id": _CHANNEL_REQUEST_ID, "user_administrator_rights": {"can_manage_chat": True},
                     "chat_is_channel": True,
                 },
             }, {
                 "text": "group",
                 "request_chat": {
-                    "request_id": _GROUP_REQUEST_ID,
+                    "request_id": _GROUP_REQUEST_ID, "user_administrator_rights": {"can_manage_chat": True},
                     "chat_is_channel": False,
                 },
             }],
@@ -341,7 +341,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
         state = _state_get(uid)
         if not state:
             return False
-        if command in {"/cancel", "/stop"} or text.lower() == "cancel":
+        if command == "/cancel" or text.lower() == "cancel":
             _state_pop(uid)
             _send(tg, uid, "Admin promotion cancelled.", {"remove_keyboard": True})
             _remove(tg, cid, mid)
@@ -409,6 +409,13 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return True
 
         shared_chat = msg.get("chat_shared") or {}
+        if state.get("step") == "chat_picker" and not shared_chat:
+            from features.destination_picker import selection
+            try:
+                shared_chat = selection(tg, uid, {"request_ids": {"channel": _CHANNEL_REQUEST_ID, "group": _GROUP_REQUEST_ID}}, msg)
+            except ValueError as exc:
+                _send(tg, uid, str(exc), _chat_picker())
+                return True
         request_id = shared_chat.get("request_id")
         if state.get("step") == "chat_picker" and request_id in {_CHANNEL_REQUEST_ID, _GROUP_REQUEST_ID} and shared_chat.get("chat_id"):
             selected_id = int(shared_chat["chat_id"])

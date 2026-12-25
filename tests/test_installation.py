@@ -10,7 +10,7 @@ from test_private_ui import ChatHarness
 class Installation(ChatHarness):
     def setUp(self):
         super().setUp()
-        original = dict(setup.current(bot), hidden=list(setup._HIDDEN))
+        original = dict(setup.current(bot), verified=dict(setup._VERIFIED), chat_names=dict(setup._NAMES))
         self.addCleanup(setup.apply, bot, original)
         self.stack.enter_context(patch.object(setup, "_STORE", _MemoryCollection()))
         self.stack.enter_context(patch.object(setup, "_FAILURES", {}))
@@ -57,16 +57,15 @@ class Installation(ChatHarness):
         self.message(1, text="/post_settings")
         self.tap(401, "cfg:edit:post:post_chat")
         with patch.object(anime, "_validate_target", return_value=(False,"No access",{},None)):
-            self.message(2, text="-1001234567890")
+            self.message(2, chat_shared=dict(request_id=bot._session(self.uid)["request_ids"]["channel"], chat_id=-1001234567890))
         self.assertIsNone(setup._STORE.find_one({}))
         with patch.object(anime, "_validate_target", return_value=(True,"",{"type":"channel"},7)):
-            self.message(3, text="-1001234567890")
+            self.message(3, chat_shared=dict(request_id=bot._session(self.uid)["request_ids"]["channel"], chat_id=-1001234567890))
         self.assertEqual(bot.new_draft(self.uid)["target"], "-1001234567890")
         bot._POST_DEFAULT = ""
-        setup.configure(bot, {"feature_settings": setup._STORE})
+        setup.configure(bot, {k: setup._STORE for k in ("settings","feature_settings","auto_settings","ongoing_settings")})
         self.assertEqual(bot.new_draft(self.uid)["target"], "-1001234567890")
-        self.tap(401, "cfg:edit:post:post_chat")
-        self.message(4, text="off")
+        self.tap(401, "cfg:remove:post:post_chat:-1001234567890")
         self.assertEqual(bot.new_draft(self.uid)["targets"], [])
 
     def test_first_time_auto_and_settings_menu(self):
@@ -117,7 +116,7 @@ class Installation(ChatHarness):
         setup.apply(bot, dict(change_chats=[-10011], anime_chats=[-10012],
                               links_chat=-10013, helpers=["TestFileBot"], audio="Dual", branding="@Example"))
         with patch.object(setup, "mt_ready", return_value=False):
-            for feature in ("/auto", "/anime", "/add_admin"):
+            for feature in ("/auto", "/anime"):
                 self.calls.clear()
                 self.message(1, text=feature)
                 self.assertIn("cfg:verify:mtproto", str(self.calls))

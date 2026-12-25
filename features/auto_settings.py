@@ -267,7 +267,11 @@ def _show(ui, uid, state, page):
         body = "\n".join(f"{label(k)} · {_describe(k, cfg[k])[:85]}" for k in changes)
         body = (body or "No change.") + "\n\n" + sequence(cfg)
         if changes:
-            add("Confirm" if state.get("confirm") else "Save", "save")
+            if {"helpers", "links_channel"}.intersection(changes):
+                body += "\n\nTest sends /anime, /cancel, /anime and one sample per File Bot. Each publishes a link. Run only when idle."
+                add("Test & Save", "testsave")
+            else:
+                add("Confirm" if state.get("confirm") else "Save", "save")
         if key in config.TEMPLATES + config.STICKERS + config.PHOTOS and cfg[key]:
             add("Preview", "preview")
         add("Back", "discard")
@@ -441,6 +445,8 @@ def _act(ui, uid, state, action):
         state.pop("request_id", None)
         data = destination_picker.keyboard(state)
         data["keyboard"] = data["keyboard"][:1]
+        if k == "links_channel":
+            data["keyboard"][0] = data["keyboard"][0][:1]
         result = ui.tg(
             "sendMessage",
             {"chat_id": uid, "text": ui.PICKER_TEXT, "parse_mode": "HTML", "reply_markup": data},
@@ -449,7 +455,12 @@ def _act(ui, uid, state, action):
             state["prompt_id"] = result["result"]["message_id"]
             ui._set_session(uid, state)
         return
-    if op == "save":
+    if op in {"save", "testsave"}:
+        if any(cfg[field] != state["saved"][field] for field in ("helpers", "links_channel")):
+            import asyncio
+            from features import owner_settings
+            config.require(op == "testsave" and owner_settings.connected(), "Verify MTProto first, then Test & Save.")
+            asyncio.run(owner_settings.probe_helpers(cfg["helpers"], cfg["links_channel"]))
         config.check_resources(ui.tg, cfg, None if state["confirm"] else state["saved"])
         config.save(auto._SETTINGS, uid, state["revision"], cfg)
         _open_with_parent(ui, uid, state)
@@ -546,12 +557,13 @@ def _read_input(ui, uid, state, msg):
             ),
         )
     if mode == "pick":
-        shared = msg.get("chat_shared") or {}
+        shared = destination_picker.selection(ui.tg, uid, state, msg)
         config.require(
             destination_picker.selected_kind(state, shared.get("request_id")), "Use the current picker."
         )
         dest = int(shared["chat_id"])
         if k == "links_channel":
+            config.require(destination_picker.selected_kind(state, shared.get("request_id")) == "channel", "Select a channel.")
             cfg[k] = dest
         elif state["index"] == "add":
             cfg[k].append(dest)

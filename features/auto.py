@@ -30,7 +30,7 @@ _SETTINGS = None
 
 def configure_storage(db):
     global _SETTINGS, _DB_CLIENT
-    _SETTINGS = db["auto_settings"]
+    _SETTINGS = db["settings"]
     _DB_CLIENT = db.client
 
 
@@ -1342,6 +1342,14 @@ def _claim_filebots(job, destination, count):
     return True
 
 
+def _pause_connection(tg, job, resume):
+    if _save_job(job, step="mt_reconnect", mt_resume=resume,
+                 last_error="Restore the MTProto session, then reconnect to continue."):
+        _panel(tg, job, "AUTO · CONNECTION PAUSED\n" + job["last_error"],
+               [[_action("Reconnect & Continue", "reconnect")], [_action("Skip This Task", "omit")]])
+    return False
+
+
 def _run_filebots(tg, job):
     uid = int(job["uid"])
     from features.anime_autolinks import run_ids
@@ -1371,6 +1379,13 @@ def _run_filebots(tg, job):
             {"kind": "filebot", "message_id": message_id, "payload": copy.deepcopy(payload)},
         ):
             raise RuntimeError("Could not temporarily save a generated File Bot link.")
+
+    def save_progress(progress):
+        _check_cancel(uid)
+        if not _save_job(job, mt_progress=progress):
+            raise RuntimeError("Cannot save helper progress.")
+    status.progress_state = job.get("mt_progress")
+    status.save_progress = save_progress
 
     def checkpoint(allocation, before, last):
         _check_cancel(uid)
@@ -1403,6 +1418,9 @@ def _run_filebots(tg, job):
     except _AutoCancelled:
         raise
     except Exception as exc:
+        from features.anime_autolinks import connection_failure
+        if connection_failure(exc):
+            return _pause_connection(tg, job, "filebots_ready")
         job["step"] = "filebots_interrupted"
         job["last_error"] = str(exc)[:1800]
         print(f"AUTO FILE BOT ERROR job={job['job_id']} {type(exc).__name__}: {str(exc)[:240]}", flush=True)
@@ -1689,6 +1707,9 @@ def _run_job(tg, job):
                 except _AutoCancelled:
                     raise
                 except Exception as exc:
+                    from features.anime_autolinks import connection_failure
+                    if job.get("needs_preflight") and connection_failure(exc):
+                        return _pause_connection(tg, job, "scanning")
                     # No publishing has begun. Preserve the task for an explicit retry.
                     if job.get("step") not in {"scanning", "scan_failed", "missing"}:
                         raise
@@ -1931,7 +1952,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
         return False
     if str(chat.get("type") or "") != "private" or uid not in admin_ids or not is_admin(uid):
         return True
-    if command in {"/cancel", "/stop"} or text.casefold() == "cancel":
+    if command == "/cancel" or text.casefold() == "cancel":
         _cancel(tg, uid, job)
         _delete_input(tg, cid, mid)
         return True
@@ -2207,7 +2228,7 @@ def _error_action(tg, job, data):
                 _next_task(tg, uid, start=True)
         elif action == "regen" and step in _LINK_ERRORS:
             if _save_job(job, step="filebots_ready", decision=None, recheck=False,
-                         await_bounds=False, link_first_input=None, link_window=None, last_error=""):
+                         await_bounds=False, link_first_input=None, link_window=None, mt_progress=None, last_error=""):
                 _start_worker(tg, job)
         elif action == "redeliver" and step == "delivery_uncertain":
             _, items = _collections()
@@ -2350,7 +2371,9 @@ def _recovery_panel(tg, job):
     if job.get("last_error"):
         lines.append(str(job["last_error"])[:900])
     rows = []
-    if step in _LINK_ERRORS:
+    if step == "mt_reconnect":
+        rows.extend([[_action("Reconnect & Continue", "reconnect")], [_action("Skip This Task", "omit")]])
+    elif step in _LINK_ERRORS:
         if job.get("await_bounds"):
             lines.append(_link_bounds_text(job))
         else:
@@ -2427,6 +2450,18 @@ def handle_callback(cq, tg, is_admin, admin_ids):
                 _copy_check(tg, job, pending, confirm=data.startswith("auto:absent:"))
         return True
     if uid in _RUNNING and data != "auto:cancel":
+        return True
+    if data == "auto:reconnect" and job["step"] == "mt_reconnect":
+        from features import owner_settings
+        try:
+            if not owner_settings.mt_ready():
+                raise ValueError()
+            asyncio.run(owner_settings.verify_account())
+        except Exception:
+            _pause_connection(tg, job, job["mt_resume"])
+            return True
+        if _save_job(job, step=job["mt_resume"], last_error=""):
+            _start_worker(tg, job)
         return True
     if _error_action(tg, job, data):
         return True

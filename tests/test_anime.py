@@ -218,35 +218,6 @@ class AnimeCountTests(unittest.TestCase):
         self.assertEqual(stages, [2])
 
 
-    def test_reset_clears_all_per_post_count_and_quality_counters(self):
-        uid = 12345
-        state = {
-            "step": "links",
-            "posts": [{"text": "One"}, {"text": "Two"}],
-            "count": 5,
-            "quality_count": 3,
-            "post_counts": [5, 5],
-            "post_quality_counts": [3, 3],
-            "round_deliveries": {},
-            "prompt_ids": [],
-        }
-        anime._STATES[uid] = state
-        try:
-            with patch.object(anime, "_persist_state", return_value=True), \
-                 patch.object(anime, "_delete"), \
-                 patch.object(anime, "_send_prompt"):
-                handled = anime.handle_message(
-                    {"chat": {"id": uid, "type": "private"}, "from": {"id": uid}, "message_id": 91, "text": "/reset"},
-                    lambda method, payload: {"ok": True}, lambda user_id: True, {uid},
-                )
-            self.assertTrue(handled)
-            self.assertEqual(state["count"], 0)
-            self.assertEqual(state["quality_count"], 0)
-            self.assertEqual(state["post_counts"], [0, 0])
-            self.assertEqual(state["post_quality_counts"], [0, 0])
-        finally:
-            anime._STATES.pop(uid, None)
-
     def test_cancel_button_stops_anime_destination_picker(self):
         uid = 12345
         calls = []

@@ -17,23 +17,22 @@ The bot token identifies a bot. An authorized Telegram account is also required 
 1. Create an application at [Telegram](https://my.telegram.org/apps). On a private computer with the project requirements installed, run `python -m scripts.mtproto_auth`. Enter the account's API ID and API hash, phone, login code and any two-step password locally.
 2. Save `API_ID`, `API_HASH` and the resulting `MT_SESSION` as private service environment variables. Keep credentials out of chats, source control and build logs.
 3. Restart the service. In `/mtproto_settings`, choose Verify account. Give this account access to the source and File Bot output channels.
-4. Open each compatible helper bot using that account. In `/file_bots_settings`, enter the bot usernames separated by commas and the links channel ID. Configure processing destinations first, then select Check access. The access check reads Telegram metadata and recent messages. It does not run a file delivery.
+4. In /anime_settings add File Bot usernames, select their output channel and the delivery chats. Run verification only while the helpers are idle. Each receives /anime, /cancel, /anime and a test message. Check the test links before using the workflow.
 
 ## Owner settings
 
 | Command | What to set |
 | --- | --- |
-| `/post_settings` | Optional default channel for new drafts. Send `off` to choose per draft. Existing drafts retain their own destinations. |
-| `/change_settings` | Ordered processing chat IDs, comma-separated. |
-| `/anime_settings` | Final delivery IDs, shared File Bots and output channel. An existing `ANIME_DESTINATION_ID` is used until changed. |
+| `/post_settings` | Up to three optional channels. Use Remove for per-draft selection. Existing drafts retain their own destinations. |
+| `/change_settings` | Choose up to three processing chats in order. |
+| `/anime_settings` | Final delivery chats, shared File Bots and output channel. An existing `ANIME_DESTINATION_ID` is used until changed. |
 | `/caption_settings` | Destination, audio, attribution and shared quality button URL. |
-| `/fake_buttons_settings` | Same quality button URL as Caption. |
-| `/extract_settings` | Destination for extracted forwards. |
+| `/fake_buttons_settings` | Forward one post with the desired inline URL or copy buttons. |
 | `/auto_settings` | Complete any missing defaults, then review destinations, File Bots, qualities, templates, extras and delivery order. Initial processing order reverses the Change destinations. Saved Auto revisions remain independent. |
 | `/ong_settings` | Destinations, one inline button and an optional caption format. |
 | `/access_settings`, `/nonuser_message_settings` | Access and the message for people without access. |
 
-Use `/settings` for the complete catalog. Direct shortcuts for task-specific settings include `/edit_settings`, `/copy_messages_settings`, `/replace_media_settings`, `/allpromo_settings`, `/add_admin_settings`, `/font_changer_settings` and `/details_settings`. Hiding a shortcut on Start only affects that panel.
+Use `/settings` for the complete catalog. Direct shortcuts for task-specific settings include `/edit_settings`, `/copy_messages_settings`, `/replace_media_settings`, `/allpromo_settings`, `/font_changer_settings` and `/details_settings`. Select channels and groups you manage using the picker or a forwarded post with a visible source.
 
 ### Ongoing caption example
 
