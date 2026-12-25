@@ -676,6 +676,21 @@ def _finish_publish(tg, uid, state, link):
     return True
 
 
+def _format_prompt(tg, uid, state, error=""):
+    lines = ["<u><b>CAPTION FORMAT</b></u>", ""]
+    if error:
+        lines.extend([html.escape(error), ""])
+    lines.extend(["Tap a variable to copy it. Paste it wherever its value should appear.", ""])
+    for key, description in ongoing_format.VARIABLES.items():
+        lines.append("<code>{ong_" + key + "}</code> — " + html.escape(description))
+    lines.extend(["", "Send the full caption in one message to save it. Apply bold, italics or quotes to the variables as needed.",
+                  "Missing values are skipped. Remove the format to use the original caption."])
+    return _edit_or_send_panel(tg, uid, state, "\n".join(lines), [
+        [{"text": _small_caps("Remove format"), "callback_data": "ongoing:template:remove", "style": "danger"}],
+        [{"text": _small_caps("Back"), "callback_data": "ongoing:home"}],
+    ])
+
+
 def _handle_config_message(msg, tg, uid, state):
     text = str(msg.get("text") or "").strip()
     command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text.startswith("/") else ""
@@ -688,12 +703,12 @@ def _handle_config_message(msg, tg, uid, state):
     if state.get("step") == "template":
         template = _clean_template({"text": msg.get("text"), "entities": msg.get("entities")})
         if command or not template or len(template["text"]) > 1024:
-            _render_prompt(tg, uid, state, "Send formatted text (up to 1024 characters, including the final photo caption), or use /cancel.")
+            _format_prompt(tg, uid, state, "Send formatted text up to 1024 characters.")
             return True
         try:
             ongoing_format.validate(template["text"])
-        except ValueError as exc:
-            _render_prompt(tg, uid, state, str(exc))
+        except ValueError:
+            _format_prompt(tg, uid, state, "Unknown variable. Use the names below.")
             return True
         settings["template"] = template
         if not _save_settings(uid, settings):
@@ -956,12 +971,7 @@ def handle_callback(cq, tg, is_admin, admin_ids, answer=None):
     if data in {"ongoing:template", "ongoing:header"}:
         _dismiss_reply_keyboard(tg, uid, state)
         state.update({"flow": "config", "step": "template"})
-        _edit_or_send_panel(tg, uid, state,
-            "<b>CAPTION FORMAT</b>\n\nSend the full caption with your formatting. "
-            "Only values come from the source. Format the variables as you want them displayed.\n\n"
-            + "  ".join("<code>{ong_" + k + "}</code>" for k in ongoing_format.KEYS)
-            + "\n\nRemove format to copy the original caption.", [[{"text": "Remove format", "callback_data": "ongoing:template:remove", "style": "danger"}],
-             [{"text": "Back", "callback_data": "ongoing:home"}]])
+        _format_prompt(tg, uid, state)
         return True
     if data == "ongoing:template:remove":
         settings["template"] = None
