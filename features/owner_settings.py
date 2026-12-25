@@ -29,10 +29,13 @@ FEATURES = {
     "details": ("details", "Details", ()),
 }
 COMMANDS = {"/" + value[0]: key for key, value in FEATURES.items()}
+# Ongoing has a dedicated editor instead of installation fields.
+EDITABLE = {key for key, (_, _, fields) in FEATURES.items() if fields}
 SETTINGS = {"/" + name + "_settings": key for key, value in FEATURES.items()
-            for name in (key, value[0]) if key != "ongoing"}
+            if key in EDITABLE for name in (key, value[0])}
 SETTINGS.update({"/ong_settings": "ongoing", "/mtproto_settings": "mtproto",
-                 "/file_bots_settings": "files", "/copy_message_settings": "copy"})
+                 "/file_bots_settings": "files"})
+SETTINGS_PAGES = frozenset(SETTINGS.values())
 PROTECTED = {"/export", "/replace_links", "/add_admin", "/access_settings", "/nonuser_message_settings"}
 FIELDS = {
     "post_chat": ("Default channels", "Select a channel. Each new draft can override these defaults."),
@@ -129,11 +132,13 @@ def save(ui, key, value, *, name=None):
 def rows(ui, settings=False):
     actions = []
     for key, (_, label, _) in FEATURES.items():
-        if key == "details" and not settings:
-            continue
         if settings:
+            if key not in SETTINGS_PAGES:
+                continue
             callback = "as:open" if key == "auto" else "cfg:open:" + key
         else:
+            if key == "details":
+                continue
             callback = key if key in ("font", "post") else "admin_feature:" + key
         actions.append(ui.btn(label, callback))
     if settings:
@@ -299,6 +304,8 @@ def test_files(ui, uid, mid):
 
 def show(ui, uid, key, mid=None, notice=""):
     ui._clear_session(uid)
+    if key not in SETTINGS_PAGES:
+        return ui.settings_menu(uid, uid, mid)
     if key == "ongoing":
         return ui._feature_panel_call(ui._ongoing_feature, "open_settings", ui.tg, uid, mid)
     if key == "auto" and not missing(ui, key):
@@ -332,15 +339,10 @@ def show(ui, uid, key, mid=None, notice=""):
             lines.append("Complete shared defaults first. Auto uses reverse processing order initially. Saved Auto revisions remain independent.")
         if key in {"auto", "anime"}:
             buttons.append([ui.btn("MTProto setup", "cfg:open:mtproto")])
-        if key == "copy":
-            lines.append("Destination reuse lasts only until a new command starts.")
         if key == "post":
             lines.append("Applies only to new drafts. Remove or change the destination in each draft.")
         if key in {"change", "anime", "caption"}:
             lines.append("These defaults also seed first-time Auto setup. Review saved Auto routes separately.")
-        if key != "auto" and (key != "anime" or verified()):
-            buttons.append([ui.btn("Open " + FEATURES[key][1],
-                                   key if key in ("post", "font") else "admin_feature:" + key)])
     else:
         return
     values = current(ui)
@@ -463,6 +465,10 @@ def callback(ui, uid, mid, data):
     _, action, key, *fields = data.split(":")
     if ui._session(uid).get("picker"):
         ui._dismiss_native_reply_keyboard(uid)
+    if key not in SETTINGS_PAGES or action == "toggle":
+        # Retired controls on old Telegram panels cannot change Start visibility.
+        ui._clear_session(uid)
+        return ui.settings_menu(uid, uid, mid)
     allowed = ("helpers", "links_chat") if key == "files" else FEATURES.get(key, ("", "", ()))[2]
     if action in {"edit", "remove"}:
         if not fields or fields[0] not in allowed:

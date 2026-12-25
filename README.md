@@ -32,7 +32,7 @@ The bot token identifies a bot. An authorized Telegram account is also required 
 | `/ong_settings` | Destinations, one inline button and an optional caption format. |
 
 
-Use `/settings` for the complete catalog. Direct shortcuts for task-specific settings include `/edit_settings`, `/copy_messages_settings`, `/replace_media_settings`, `/allpromo_settings`, `/font_changer_settings` and `/details_settings`. Select channels and groups you manage using the picker or a forwarded post with a visible source.
+Use `/settings` to configure features. Start tasks from the main menu or their commands. Select channels and groups you manage using the picker or a forwarded post with a visible source.
 
 ### Ongoing caption example
 

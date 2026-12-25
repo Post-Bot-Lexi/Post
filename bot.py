@@ -3699,7 +3699,7 @@ def settings_menu_rows():
 def settings_menu(uid, chat_id, mid=None):
     if not is_admin(uid):
         return False
-    text = "<b><u>BOT SETTINGS</u></b>\n\n<i>Open a feature below. Each feature appears once; its sub-options stay inside that feature.</i>"
+    text = "<b><u>BOT SETTINGS</u></b>\n\n<i>Choose which settings to change.</i>"
     rows = settings_menu_rows()
     if mid:
         return edit(chat_id, mid, text, rows, uid=uid)

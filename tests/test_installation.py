@@ -236,3 +236,37 @@ class Installation(ChatHarness):
         self.assertEqual({item["type"] for item in entities}, {"bold", "text_link"})
         self.assertEqual(entities[1]["url"], "https://t.me/lexxiowner")
         self.assertEqual(text[entities[0]["offset"]:], "Lexi")
+
+    def test_settings_do_not_launch_features_or_toggle_visibility(self):
+        self.message(1, text="/settings")
+        for page in setup.SETTINGS_PAGES:
+            with self.subTest(page=page):
+                self.calls.clear()
+                self.tap(401, "as:open" if page == "auto" else "cfg:open:" + page, text="BOT SETTINGS")
+                controls = [button.get("callback_data", "") for method, payload in self.calls
+                            for row in payload.get("reply_markup", {}).get("inline_keyboard", [])
+                            for button in row]
+                self.assertTrue(controls)
+                self.assertFalse(any(data.startswith(("cfg:toggle:", "admin_feature:"))
+                                     or data in {"post", "font"} for data in controls))
+
+    def test_retired_settings_return_to_settings_without_changing_start_or_locks(self):
+        start = bot.root_menu_rows()
+        controls = {button["callback_data"] for row in start for button in row}
+        self.assertTrue({"admin_feature:edit", "admin_feature:copy", "admin_feature:replace_media",
+                         "admin_feature:allpromo", "font"} <= controls)
+        self.assertNotIn("admin_feature:details", controls)
+        visible = dict(bot.BOT_COMMANDS)
+        self.assertIn("details", visible)
+        self.assertIn("edit", visible)
+        self.assertNotIn("settings", visible)
+        self.assertNotIn("/settings", setup.PROTECTED)
+        self.assertFalse(setup.PROTECTED.intersection("/" + cmd for cmd in visible))
+        self.message(1, text="/settings")
+        for data in ("cfg:open:edit", "cfg:open:copy", "cfg:toggle:post"):
+            self.calls.clear()
+            self.tap(401, data)
+            self.assertIn("cfg:open:post", str(self.calls))
+            self.assertNotIn("admin_feature:", str(self.calls))
+        self.assertEqual(bot.root_menu_rows(), start)
+        self.assertIsNone(setup._STORE.find_one({}))
