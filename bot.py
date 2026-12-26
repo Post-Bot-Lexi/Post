@@ -3106,7 +3106,7 @@ def _save_nonuser_message(uid, value, entities=None):
 def _send_nonuser_message(chat_id):
     text,entities=_nonuser_message_payload()
     if not text:return {"ok":True}
-    payload={"chat_id":chat_id,"text":text}
+    payload={"chat_id": chat_id, "text": text, "link_preview_options": {"is_disabled": True}}
     if entities:
         payload["entities"]=entities
     elif re.search(r'<tg-emoji\b[^>]*emoji-id="\d+"[^>]*>.*?</tg-emoji>', text, re.I | re.S):

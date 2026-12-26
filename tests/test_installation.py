@@ -238,6 +238,15 @@ class Installation(ChatHarness):
             self.tap(self.last, "public_toggle")
             self.assertNotIn(self.uid, setup._GRANTS)
 
+    def test_access_message_keeps_clickable_link_without_preview(self):
+        with patch.object(bot, "_setting", return_value=None), patch.object(bot, "tg") as send:
+            text, entities = bot._nonuser_message_payload()
+            bot._send_nonuser_message(self.uid)
+            send.assert_called_once_with("sendMessage", {
+                "chat_id": self.uid, "text": text, "entities": entities,
+                "link_preview_options": {"is_disabled": True},
+            })
+
     def test_default_access_message(self):
         with patch.object(bot, "_setting", return_value=None):
             text, entities = bot._nonuser_message_payload()
