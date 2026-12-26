@@ -1920,11 +1920,14 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return True
         if existing and existing["step"] not in _DRAFT_STEPS:
             # A fresh command needs a new response before the router retires old panels.
+            old_panel = existing.get("panel_message_id")
             existing["panel_message_id"] = 0
             if existing["step"] == "queued":
-                _queue_controls(tg, existing)
+                result = _queue_controls(tg, existing)
             else:
-                _recovery_panel(tg, existing, startup=False)
+                result = _recovery_panel(tg, existing)
+            if result and result.get("ok") and existing.get("panel_message_id") != old_panel:
+                _delete_input(tg, uid, old_panel)
             _delete_input(tg, cid, mid)
             return True
         jobs, items = _collections()
@@ -1947,7 +1950,11 @@ def handle_message(msg, tg, is_admin, admin_ids):
                      "queue_index": existing.get("queue_index", 1), "step": "first",
                      "status": "active", "created_at": now, "updated_at": now,
                      "panel_message_id": panel_id, "draft_boot": _DRAFT_BOOT}
-            if not jobs.replace_one(guard, fresh).matched_count:
+            if jobs.replace_one(guard, fresh).matched_count:
+                # The command router protected this ID while it was still the active task.
+                if existing["panel_message_id"] != panel_id:
+                    _delete_input(tg, uid, existing["panel_message_id"])
+            else:
                 tg("editMessageText", {"chat_id": uid, "message_id": panel_id,
                                        "text": "The Auto task changed. Check the current task before continuing."})
             _delete_input(tg, cid, mid)
