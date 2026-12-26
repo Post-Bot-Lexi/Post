@@ -397,8 +397,15 @@ class SettingsUI(ChatHarness):
             self.assertEqual(old["step"], step)
             self.calls.clear()
             self.message(mid + 2, text="/auto")
-            self.assertEqual(self.calls[0][0], "sendMessage")
-            self.assertIn("STEP 1/3", self.calls[0][1]["text"])
+            # A previous forward may finish asynchronous cleanup during this command.
+            sends = [(n, p) for n, (m, p) in enumerate(self.calls) if m == "sendMessage"]
+            (sent_at, prompt), = sends
+            self.assertIn("STEP 1/3", prompt["text"])
+            for target in (old["panel_message_id"], mid + 2):
+                deletions = [n for n, (m, p) in enumerate(self.calls)
+                             if m in ("deleteMessage", "deleteMessages")
+                             and target in p.get("message_ids", [p.get("message_id")])]
+                self.assertTrue(deletions and min(deletions) > sent_at, (target, self.calls))
             self.assertNotIn("RECOVERY", str(self.calls))
             self.assertNotIn("saved Auto tasks", str(self.calls))
             fresh, = auto._active_jobs(self.uid)
