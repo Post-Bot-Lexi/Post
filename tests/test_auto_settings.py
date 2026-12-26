@@ -385,6 +385,66 @@ class SettingsUI(ChatHarness):
         self.press("discard")
         self.assertEqual(cfg.load(auto._SETTINGS)["settings"]["delivery"], [-100777])
 
+    def test_repeat_auto_restarts_only_unfinished_input(self):
+        self.message(1, text="/auto")
+        for i, step in enumerate(("first", "last", "details")):
+            mid = 10 + i * 10
+            if i:
+                self.forward(mid, 15)
+            if i == 2:
+                self.forward(mid + 1, 18)
+            old = auto._load_job(self.uid)
+            self.assertEqual(old["step"], step)
+            self.calls.clear()
+            self.message(mid + 2, text="/auto")
+            self.assertEqual(self.calls[0][0], "sendMessage")
+            self.assertIn("STEP 1/3", self.calls[0][1]["text"])
+            self.assertNotIn("RECOVERY", str(self.calls))
+            self.assertNotIn("saved Auto tasks", str(self.calls))
+            fresh, = auto._active_jobs(self.uid)
+            self.assertEqual(fresh["step"], "first")
+            self.assertNotEqual(fresh["panel_message_id"], old["panel_message_id"])
+            self.assertFalse({"first_id", "last_id", "source_chat_id"} & fresh.keys())
+
+    def test_auto_startup_only_recovers_previous_boot_draft(self):
+        self.message(1, text="/auto")
+        self.forward(2, 15)
+        tg = Mock(return_value={"ok": True, "result": {"message_id": 401}})
+        auto.recover_pending(tg, bot.is_admin, {self.uid})
+        tg.assert_not_called()
+        auto._STATES.clear()
+        with patch.object(auto, "_DRAFT_BOOT", "next-worker"):
+            auto.recover_pending(tg, bot.is_admin, {self.uid})
+        self.assertIn("AUTO · RECOVERY", str(tg.call_args))
+        self.assertEqual(auto._load_job(self.uid)["first_id"], 15)
+
+    def test_auto_failed_fresh_prompt_preserves_range(self):
+        self.message(1, text="/auto")
+        self.forward(2, 15)
+        before = auto._load_job(self.uid)
+        tg = Mock(return_value={"ok": False})
+        auto.handle_message({"chat": {"type": "private", "id": self.uid},
+                             "from": {"id": self.uid}, "message_id": 3, "text": "/auto"},
+                            tg, bot.is_admin, {self.uid})
+        self.assertEqual(auto._load_job(self.uid), before)
+        self.assertEqual(tg.call_count, 1)
+
+    def test_auto_repeat_keeps_queued_task_and_resets_only_next_range(self):
+        self.message(1, text="/auto")
+        self.forward(2, 3)
+        self.forward(3, 5)
+        self.message(4, caption="Sample\nSeason: 01\nEpisodes: 12\nQuality: Multi Quality",
+                     photo=[{"file_id": "test"}])
+        self.message(5, text="/auto")
+        queued, = auto._active_jobs(self.uid)
+        self.assertEqual(queued["step"], "queued")
+        self.forward(6, 20)
+        self.message(7, text="/auto")
+        first, draft = auto._active_jobs(self.uid)
+        self.assertEqual(first, queued)
+        self.assertEqual((draft["step"], draft["queue_index"]), ("first", 2))
+        self.assertNotIn("RECOVERY", str(self.calls))
+
     def test_queues_store_independent_snapshots_across_recovery(self):
         details = "Sample\nSeason: 01\nEpisodes: 12\nQuality: Multi Quality"
         with patch.object(
