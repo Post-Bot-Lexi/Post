@@ -26,6 +26,9 @@ from features import anime, change, auto_config as policy
 
 _EXPECTED_QUALITIES = policy.DEFAULT_KEYS
 _SETTINGS = None
+_DRAFT_BOOT = secrets.token_hex(12)
+_DRAFT_STEPS = {"first", "last", "details"}
+_FIRST_PROMPT = "AUTO · STEP 1/3\nForward the FIRST video in the range (any labelled quality), or send its Telegram link."
 
 
 def configure_storage(db):
@@ -1911,19 +1914,20 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 tg("sendMessage", {"chat_id": cid, "text": "Only configured admins can use /auto."})
             return True
         existing = _load_job(uid)
-        if existing:
-            if uid in _RUNNING:
-                tg("sendMessage", {"chat_id": uid, "text": "The /auto queue is already running."})
+        if uid in _RUNNING:
+            tg("sendMessage", {"chat_id": uid, "text": "The /auto queue is already running."})
+            _delete_input(tg, cid, mid)
+            return True
+        if existing and existing["step"] not in _DRAFT_STEPS:
+            # A fresh command needs a new response before the router retires old panels.
+            old_panel = existing.get("panel_message_id")
+            existing["panel_message_id"] = 0
+            if existing["step"] == "queued":
+                result = _queue_controls(tg, existing)
             else:
-                if existing.get("panel_message_id"):
-                    opened = tg("sendMessage", {"chat_id": uid, "text":
-                                "Your saved Auto tasks are available. Use the controls on the current task to continue."})
-                    if not opened.get("ok"):
-                        return True
-                if existing.get("step") == "queued":
-                    _queue_controls(tg, existing)
-                else:
-                    _recovery_panel(tg, existing)
+                result = _recovery_panel(tg, existing)
+            if result and result.get("ok") and existing.get("panel_message_id") != old_panel:
+                _delete_input(tg, uid, old_panel)
             _delete_input(tg, cid, mid)
             return True
         jobs, items = _collections()
@@ -1931,11 +1935,36 @@ def handle_message(msg, tg, is_admin, admin_ids):
             tg("sendMessage", {"chat_id": cid, "text": "MongoDB temporary storage is unavailable. /auto was not started."})
             _delete_input(tg, cid, mid)
             return True
+        if existing:
+            # Replace only the unfinished input slot, never earlier queued seasons.
+            # Keep the old draft intact if Telegram rejects the new prompt.
+            opened = tg("sendMessage", {"chat_id": uid, "text": _FIRST_PROMPT})
+            panel_id = int((opened.get("result") or {}).get("message_id") or 0)
+            if not opened.get("ok") or not panel_id:
+                return True
+            guard = {"_id": existing["_id"], "uid": uid, "status": "active",
+                     "step": existing["step"], "panel_message_id": existing["panel_message_id"],
+                     "cancel_requested": {"$ne": True}}
+            now = datetime.now(timezone.utc)
+            fresh = {"_id": existing["_id"], "job_id": existing["job_id"], "uid": uid,
+                     "queue_index": existing.get("queue_index", 1), "step": "first",
+                     "status": "active", "created_at": now, "updated_at": now,
+                     "panel_message_id": panel_id, "draft_boot": _DRAFT_BOOT}
+            if jobs.replace_one(guard, fresh).matched_count:
+                # The command router protected this ID while it was still the active task.
+                if existing["panel_message_id"] != panel_id:
+                    _delete_input(tg, uid, existing["panel_message_id"])
+            else:
+                tg("editMessageText", {"chat_id": uid, "message_id": panel_id,
+                                       "text": "The Auto task changed. Check the current task before continuing."})
+            _delete_input(tg, cid, mid)
+            return True
         job_id = secrets.token_hex(12)
         job = {
             "job_id": job_id,
             "uid": int(uid),
             "queue_index": 1,
+            "draft_boot": _DRAFT_BOOT,
             "status": "active",
             "step": "first",
             "created_at": datetime.now(timezone.utc),
@@ -1945,10 +1974,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             tg("sendMessage", {"chat_id": cid, "text": "Could not create temporary /auto job storage. Try again after checking MongoDB."})
             return True
         _STATES[int(uid)] = job_id
-        _panel(
-            tg, job,
-            "AUTO · STEP 1/3\nForward the FIRST video in the range (any labelled quality), or send its Telegram link.",
-        )
+        _panel(tg, job, _FIRST_PROMPT)
         _delete_input(tg, cid, mid)
         return True
 
@@ -1990,7 +2016,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
         resolved_first = (source_chat, source_id)
         previous = job
         job = {"job_id": secrets.token_hex(12), "uid": uid, "status": "active",
-               "step": "first", "queue_index": int(previous.get("queue_index", 1)) + 1,
+               "step": "first", "draft_boot": _DRAFT_BOOT, "queue_index": int(previous.get("queue_index", 1)) + 1,
                "created_at": datetime.now(timezone.utc), "panel_message_id": 0}
         if not _save_job(job):
             _panel(tg, previous, "Could not register the new task. The saved queue is unchanged.")
@@ -2352,12 +2378,12 @@ def _verify_copy(tg, job, msg, pending):
     _copy_check(tg, job, pending, "Could not verify this video. Forward the matching destination post or send its link.", accept=True)
 
 
-def _recovery_panel(tg, job):
+def _recovery_panel(tg, job, *, startup=False):
     uid = int(job["uid"])
     saved = _active_jobs(uid)
     step = job["step"]
-    lines = ["AUTO · RECOVERY", f"Saved tasks: {len(saved)}",
-             f"Current task: #{job.get('queue_index', 1)} · {job.get('anime_name') or 'New season'}",
+    lines = (["AUTO · RECOVERY", f"Saved tasks: {len(saved)}"] if startup else ["AUTO · TASK STATUS"])
+    lines += [f"Current task: #{job.get('queue_index', 1)} · {job.get('anime_name') or 'New season'}",
              f"Stage: {step}"]
     waiting = [str(j.get("queue_index", "?")) for j in saved if j["step"] == "filebots_ready"]
     if waiting and step not in {"queued", "filebots_ready"}:
@@ -2552,11 +2578,12 @@ def recover_pending(tg, is_admin, admin_ids):
         except Exception as exc:
             print(f"AUTO STARTUP RECOVERY READ ERROR uid={uid}: {exc}", flush=True)
             continue
-        if not job:
+        # Startup recovery can overlap the first webhook after deployment.
+        if not job or (job["step"] in _DRAFT_STEPS and job.get("draft_boot") == _DRAFT_BOOT):
             continue
         _STATES[int(uid)] = str(job.get("job_id") or job.get("_id"))
         try:
             if uid not in _RUNNING:
-                _recovery_panel(tg, job)
+                _recovery_panel(tg, job, startup=True)
         except Exception as exc:
             print(f"AUTO RECOVERY PANEL ERROR uid={uid}: {type(exc).__name__}", flush=True)
